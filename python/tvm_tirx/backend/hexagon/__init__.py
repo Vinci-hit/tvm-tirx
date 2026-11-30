@@ -18,7 +18,7 @@
 
 from importlib import import_module
 
-_LAZY_SUBMODULES = {"dma", "hvx", "linker", "op", "script", "target_tags"}
+_LAZY_SUBMODULES = {"dma", "harness", "hvx", "linker", "op", "script", "target_tags"}
 
 
 def register_backend():
@@ -55,6 +55,7 @@ def __getattr__(name: str):
 
 __all__ = [
     "dma",
+    "harness",
     "hvx",
     "linker",
     "op",

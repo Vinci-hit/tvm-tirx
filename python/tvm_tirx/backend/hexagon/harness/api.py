@@ -1,0 +1,160 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Entry points of the Hexagon correctness harness."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+import numpy as np
+
+from .. import dma
+from .interp import Interpreter, StepLimit, Stopped, Unsupported, _where
+from .report import Report
+
+#: VTCM of SM8750 (Snapdragon 8 Elite, Hexagon v79), the default chip.
+DEFAULT_VTCM_CAPACITY = 8 * 2**20
+
+
+@dataclass
+class RunResult:
+    """What one interpreted run produced."""
+
+    outputs: dict  # parameter name -> numpy array, the final tensor contents
+    report: Report
+    steps: int
+
+
+def _vtcm_capacity(func, target, vtcm_capacity):
+    if vtcm_capacity is not None:
+        return int(vtcm_capacity)
+    if target is None:
+        target = func.attrs.get("target") if func.attrs is not None else None
+    if target is not None:
+        if isinstance(target, (str, dict)):
+            from tvm_tirx.target import Target  # pylint: disable=import-outside-toplevel
+
+            target = Target(target)
+        value = target.attrs.get("vtcm-capacity")
+        if value is not None and int(value) > 0:
+            return int(value)
+    return DEFAULT_VTCM_CAPACITY
+
+
+def run(
+    func,
+    inputs: Mapping | None = None,
+    *,
+    target=None,
+    vtcm_capacity: int | None = None,
+    queue_capacity: int = dma.DEFAULT_QUEUE_CAPACITY,
+    max_steps: int = 50_000_000,
+) -> RunResult:
+    """Interpret ``func`` once on the CPU with concrete ``inputs``.
+
+    Parameters
+    ----------
+    func : PrimFunc
+        The kernel, written with ``T.hexagon.*`` DMA ops and scalar/vector code.
+    inputs : dict
+        A value for every parameter: a numpy array for a tensor, a number for a
+        scalar.  Arrays are copied; the originals are not changed.
+    target : Target, str or dict, optional
+        Supplies ``vtcm-capacity``; defaults to the function's target attribute,
+        then to SM8750 (8 MiB).
+
+    Returns
+    -------
+    RunResult
+        ``outputs`` holds every tensor parameter after the run.  ``report``
+        holds races, DMA protocol errors, bounds and VTCM errors, and coverage
+        gaps (``incomplete``) if the run reached something it cannot model.
+    """
+    report = Report("hexagon-harness")
+    interp = Interpreter(
+        func,
+        report,
+        vtcm_capacity=_vtcm_capacity(func, target, vtcm_capacity),
+        queue_capacity=queue_capacity,
+        max_steps=max_steps,
+    )
+    try:
+        interp.run(dict(inputs or {}))
+    except Unsupported as err:
+        report.add(
+            "unsupported",
+            f"the harness cannot model {err} (at `{_where(err.node)}`); the run stopped there",
+        )
+    except Stopped:
+        pass
+    except StepLimit:
+        report.add("step_limit", f"the run exceeded {max_steps} steps and was stopped")
+    return RunResult(interp.outputs(), report, interp.steps)
+
+
+def racecheck(func, inputs: Mapping | None = None, **kwargs) -> Report:
+    """Run ``func`` once and return only the ordering, protocol and memory findings."""
+    return run(func, inputs, **kwargs).report
+
+
+def check(
+    func,
+    inputs: Mapping,
+    expected: Mapping | Callable,
+    *,
+    rtol: float = 1e-3,
+    atol: float = 1e-3,
+    **kwargs,
+) -> Report:
+    """Run ``func``, then compare its outputs with a reference.
+
+    ``expected`` maps parameter names to the arrays they should hold after the
+    kernel, or is a callable that takes the inputs as keyword arguments (as
+    fresh numpy copies) and returns such a mapping.  Only the named parameters
+    are compared.  The report has the race findings of :func:`racecheck` plus a
+    ``mismatch`` finding for each output that differs.
+    """
+    result = run(func, inputs, **kwargs)
+    report = result.report
+    if callable(expected):
+        expected = expected(**{k: np.array(v, copy=True) for k, v in inputs.items()})
+    if report.verdict == "incomplete":
+        return report  # outputs of a partial run say nothing
+    for name, want in expected.items():
+        if name not in result.outputs:
+            raise ValueError(f"{name!r} is not a tensor parameter of the kernel")
+        got = result.outputs[name]
+        want = np.asarray(want)
+        if got.shape != want.shape:
+            raise ValueError(
+                f"expected {name!r} has shape {want.shape}, the kernel's is {got.shape}"
+            )
+        g, w = got.astype(np.float64), want.astype(np.float64)
+        bad = ~np.isclose(g, w, rtol=rtol, atol=atol, equal_nan=True)
+        if bad.any():
+            first = tuple(int(i) for i in np.argwhere(bad)[0])
+            err = np.abs(g - w)[bad]
+            report.add(
+                "mismatch",
+                f"{name}: {int(bad.sum())} of {bad.size} elements differ; first at {list(first)} "
+                f"(got {got[first]}, expected {want[first]}); max abs error {float(err.max()):.6g}",
+                tensor=name,
+                count=int(bad.sum()),
+                first_index=list(first),
+            )
+    return report
