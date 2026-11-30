@@ -29,7 +29,7 @@ from tvm_tirx import ir
 from tvm_tirx.backend.hexagon import hvx
 from tvm_tirx.script import tirx as T
 
-V79 = tvm_tirx.target.Target("qcom/hexagon-v79")
+SM8750 = tvm_tirx.target.Target("qcom/sm8750")
 
 
 def has_hexagon_codegen():
@@ -258,7 +258,7 @@ def lower(func, target):
 
 
 def test_lower_intrin_calls_the_llvm_intrinsics():
-    code = lower(kernel, V79)
+    code = lower(kernel, SM8750)
     assert "T.hvx." not in code and "T.hexagon." not in code
     assert re.search(
         r'T\.call_llvm_pure_intrin\("llvm\.hexagon\.V6\.vaddw\.128B", a, b, ty=T\.int32x32\)', code
@@ -266,7 +266,7 @@ def test_lower_intrin_calls_the_llvm_intrinsics():
     assert 'T.call_llvm_intrin("llvm.hexagon.V6.vS32b.qpred.ai.128B"' in code
     assert 'T.call_llvm_intrin("llvm.hexagon.Y5.l2fetch"' in code
     # Typed operands and results are bitcast to and from LLVM's v32i32.
-    code = lower(half_max, V79)
+    code = lower(half_max, SM8750)
     assert "T.reinterpret(a, ty=T.int32x32)" in code
     assert re.search(r"T\.reinterpret\(T\.call_llvm_pure_intrin\(.*vmux", code), code
 
@@ -299,7 +299,7 @@ def test_lower_intrin_checks_the_target(target, match):
 def test_lower_intrin_checks_ieee_fp():
     with pytest.raises(ValueError, match=r"Q6_Vhf_vadd_VhfVhf is an IEEE floating-point"):
         lower(_ieee_add, tvm_tirx.target.Target("qcom/hexagon-v75"))
-    lower(_ieee_add, V79)
+    lower(_ieee_add, SM8750)
 
 
 # fmt: off
@@ -328,16 +328,23 @@ def fake_hexagon_linker():
     tvm_ffi.register_global_func(name, original, override=True)
 
 
-def test_v79_tag():
-    attrs = V79.attrs
+def test_sm8750_tag():
+    attrs = SM8750.attrs
     assert attrs["mcpu"] == "hexagonv79"
     assert list(attrs["mattr"]) == ["+hvxv79", "+hvx-length128b", "+hvx-qfloat", "+hvx-ieee-fp"]
+    assert (int(attrs["vtcm-capacity"]), int(attrs["num-cores"])) == (8 * 2**20, 6)
+
+
+def test_chip_parameters_can_be_overridden():
+    target = tvm_tirx.target.Target({"tag": "qcom/sm8750", "vtcm-capacity": 4 * 2**20})
+    assert int(target.attrs["vtcm-capacity"]) == 4 * 2**20
+    assert target.attrs["mcpu"] == "hexagonv79" and int(target.attrs["num-cores"]) == 6
 
 
 @pytest.mark.skipif(not has_hexagon_codegen(), reason="need TIRx built with LLVM")
 def test_compile_emits_hvx_instructions(fake_hexagon_linker):
     mod = ir.IRModule({"main": kernel.with_attr("tirx.noalias", True)})
-    built = tvm_tirx.compile(mod, target=tvm_tirx.target.Target(V79, V79))
+    built = tvm_tirx.compile(mod, target=tvm_tirx.target.Target(SM8750, SM8750))
     llvm_ir = built.mod.imports[0].inspect_source("ll")
     for call in [
         r"call <32 x i32> @llvm\.hexagon\.V6\.vaddw\.128B\(<32 x i32> .*, <32 x i32> .*\)",

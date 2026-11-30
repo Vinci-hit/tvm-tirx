@@ -368,7 +368,7 @@ def check_target(entry: Instruction, target) -> None:
     if not versions:
         raise ValueError(
             f"{name} is an HVX instruction, but the target enables no HVX version; "
-            "add +hvxvNN to mattr, such as +hvxv79, or use a tag such as qcom/hexagon-v79"
+            "add +hvxvNN to mattr, such as +hvxv79, or use a chip tag such as qcom/sm8750"
         )
     if max(versions) < entry.arch:
         raise ValueError(f"{name} needs HVX v{entry.arch}, but the target enables v{max(versions)}")
