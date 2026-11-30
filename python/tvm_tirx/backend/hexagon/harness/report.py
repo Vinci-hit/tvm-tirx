@@ -51,6 +51,10 @@ FINDING_KINDS = {
     # Memory.
     "out_of_bounds": ("error", "an access leaves its tensor's allocation"),
     "vtcm_capacity": ("error", "VTCM allocations exceed the chip's VTCM capacity"),
+    "hvx_unaligned": (
+        "error",
+        "an aligned HVX store (vmem) uses an address that is not 128-aligned",
+    ),
     "uninitialized_read": ("review", "a read of memory that nothing has written"),
     # Numerics.
     "mismatch": ("error", "an output differs from the reference"),

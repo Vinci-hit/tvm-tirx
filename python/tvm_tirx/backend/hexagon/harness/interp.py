@@ -38,6 +38,7 @@ from tvm_tirx import ir
 from tvm_tirx.ir import prim
 
 from .. import dma
+from . import hvx_sem
 from .hb import Allocation, Event, HBState, render
 from .report import Report
 
@@ -635,9 +636,101 @@ class Interpreter:
             return self.eval(call.args[0])
         if name == "tirx.address_of":
             return self.pointer(call)
+        if name == "tirx.reinterpret":
+            return self._from_bytes(hvx_sem.raw(self.eval(call.args[0])), call)
         if dma.is_dma_call(call):
             raise Unsupported("a DMA call used as a value", call)
+        if name.startswith(("tirx.hvx.", "tirx.hexagon.")):
+            return self.eval_hvx(name.split(".", 2)[2], call)
         raise Unsupported(f"op {name}", call)
+
+    # -- HVX -----------------------------------------------------------------
+
+    def eval_hvx(self, short, call):
+        entry = _HVX_ENTRIES.get(short)
+        if entry is None:
+            raise Unsupported(f"op {call.op.name}", call)
+        if short in hvx_sem.NO_EFFECT:
+            return None
+        if short in hvx_sem.STORES:
+            return self.hvx_store(call, negate=hvx_sem.STORES[short])
+        supported, missing = hvx_sem.table()
+        fn = supported.get(short)
+        if fn is None:
+            reason = missing.get(short, "no semantics")
+            raise Unsupported(f"op {call.op.name} ({reason})", call)
+        args = []
+        for operand, arg in zip(entry.operands, call.args):
+            if operand.llvm == "ptr":
+                args.append(self.pointer(arg))
+            else:
+                args.append(self.eval(arg))
+        try:
+            with np.errstate(all="ignore"):
+                out = fn(*args)
+        except hvx_sem.NoSemantics as err:
+            raise Unsupported(f"op {call.op.name} ({err})", call) from err
+        return self._from_bytes(out, call)
+
+    def _from_bytes(self, value, expr):
+        """Reinterpret a numpy result as the IR type of ``expr``."""
+        base, lanes = _scalar_dtype(expr.ty)
+        arr = np.asarray(value)
+        if base == "bool":
+            return arr.astype(bool).reshape(-1)
+        dtype = np_dtype(base)
+        if lanes == 1:
+            if arr.dtype.kind == "b" or arr.size != 1:
+                raise Unsupported(f"vector result for scalar type {base}", expr)
+            return (
+                dtype.type(arr.reshape(-1)[0])
+                if arr.dtype == dtype
+                else arr.reshape(-1).view(np.uint8).view(dtype)[0]
+            )
+        out = np.ascontiguousarray(arr).reshape(-1).view(np.uint8).view(dtype)
+        if out.size != lanes:
+            raise Unsupported(f"{arr.nbytes}-byte result for type {base}x{lanes}", expr)
+        return out
+
+    def hvx_store(self, call, negate):
+        q, ptr_expr, value = call.args
+        mask = hvx_sem.pred(self.eval(q))
+        if negate:
+            mask = ~mask
+        data = hvx_sem.raw(self.eval(value))
+        ptr = self.pointer(ptr_expr)
+        offset = ptr.offset
+        if offset % hvx_sem.VBYTES:
+            self._once(
+                "hvx_unaligned",
+                f"vmem store at `{_where(self._stmt)}` uses byte offset {offset} of "
+                f"{ptr.alloc.name}, which is not a multiple of 128; the hardware ignores the "
+                "low 7 address bits and stores to the aligned address below",
+            )
+            offset -= offset % hvx_sem.VBYTES
+        runs = _runs(mask)
+        intervals = [(offset + s, offset + e) for s, e in runs]
+        intervals = self._access(self.thread, ptr.alloc, intervals, True, "vmem store", self._stmt)
+        for s, e in intervals:
+            ptr.alloc.data[s:e] = data[s - offset : e - offset]
+            ptr.alloc.initialized[s:e] = True
+        return None
+
+
+def _runs(mask) -> list:
+    """Contiguous runs of True in a boolean array, as (start, end) pairs."""
+    padded = np.concatenate([[False], np.asarray(mask, dtype=bool), [False]])
+    edges = np.flatnonzero(padded[1:] != padded[:-1])
+    return list(zip(edges[0::2].tolist(), edges[1::2].tolist()))
+
+
+def _hvx_entries():
+    from ..hvx.table import ENTRIES  # pylint: disable=import-outside-toplevel
+
+    return {e.name: e for e in ENTRIES}
+
+
+_HVX_ENTRIES = _hvx_entries()
 
 
 def _key(var):

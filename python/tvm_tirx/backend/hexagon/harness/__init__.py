@@ -33,9 +33,15 @@ Usage::
     report.print()
     report.require_clean()
 
+HVX intrinsics (``T.hvx.*``) are executed with the semantics in
+:mod:`.hvx_sem`, derived from the assembly syntax column of the instruction
+table; vector stores (``vmem``) are checked for 128-byte alignment and go
+through the race model like any other access.
+
 Verdicts are ``clean``, ``review``, ``incomplete`` and ``error``, as in
-Racecheck.  A run that executes something the harness cannot model (for
-example an HVX intrinsic today) is ``incomplete``, never ``clean``.
+Racecheck.  A run that executes something the harness cannot model (an HVX
+instruction without semantics, a parallel loop) is ``incomplete``, never
+``clean``.
 """
 
 from .api import DEFAULT_VTCM_CAPACITY, RunResult, check, racecheck, run
