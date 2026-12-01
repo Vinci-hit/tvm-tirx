@@ -26,6 +26,7 @@ import numpy as np
 from .. import dma
 from .interp import Interpreter, StepLimit, Stopped, Unsupported, _where
 from .report import Report
+from .threads import DEFAULT_NUM_THREADS
 
 #: VTCM of SM8750 (Snapdragon 8 Elite, Hexagon v79), the default chip.
 DEFAULT_VTCM_CAPACITY = 8 * 2**20
@@ -45,17 +46,20 @@ class RunResult:
 def _vtcm_capacity(func, target, vtcm_capacity):
     if vtcm_capacity is not None:
         return int(vtcm_capacity)
+    return _target_attr(func, target, "vtcm-capacity") or DEFAULT_VTCM_CAPACITY
+
+
+def _target_attr(func, target, name):
     if target is None:
         target = func.attrs.get("target") if func.attrs is not None else None
-    if target is not None:
-        if isinstance(target, (str, dict)):
-            from tvm_tirx.target import Target  # pylint: disable=import-outside-toplevel
+    if target is None:
+        return None
+    if isinstance(target, (str, dict)):
+        from tvm_tirx.target import Target  # pylint: disable=import-outside-toplevel
 
-            target = Target(target)
-        value = target.attrs.get("vtcm-capacity")
-        if value is not None and int(value) > 0:
-            return int(value)
-    return DEFAULT_VTCM_CAPACITY
+        target = Target(target)
+    value = target.attrs.get(name)
+    return int(value) if value is not None and int(value) > 0 else None
 
 
 def run(
@@ -64,6 +68,7 @@ def run(
     *,
     target=None,
     vtcm_capacity: int | None = None,
+    num_threads: int | None = None,
     queue_capacity: int = dma.DEFAULT_QUEUE_CAPACITY,
     max_steps: int = 50_000_000,
 ) -> RunResult:
@@ -77,8 +82,10 @@ def run(
         A value for every parameter: a numpy array for a tensor, a number for a
         scalar.  Arrays are copied; the originals are not changed.
     target : Target, str or dict, optional
-        Supplies ``vtcm-capacity``; defaults to the function's target attribute,
-        then to SM8750 (8 MiB).
+        Supplies ``vtcm-capacity`` and ``num-cores``; defaults to the function's
+        target attribute, then to SM8750 (8 MiB, 6 hardware threads).
+    num_threads : int, optional
+        Hardware threads in a ``T.parallel_launch`` team; overrides the target.
 
     Returns
     -------
@@ -94,6 +101,7 @@ def run(
         vtcm_capacity=_vtcm_capacity(func, target, vtcm_capacity),
         queue_capacity=queue_capacity,
         max_steps=max_steps,
+        num_threads=num_threads or _target_attr(func, target, "num-cores") or DEFAULT_NUM_THREADS,
     )
     stopped = True
     try:

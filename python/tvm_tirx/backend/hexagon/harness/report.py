@@ -47,6 +47,7 @@ FINDING_KINDS = {
     "dma_pop_empty": ("error", "dma_pop with no outstanding DMA job"),
     "dma_queue_overflow": ("error", "more DMA jobs outstanding than the queue holds"),
     "dma_outstanding_at_exit": ("error", "DMA jobs still outstanding when the thread finishes"),
+    "barrier_mismatch": ("error", "threads do not all meet at the same barrier"),
     "dma_descriptor": ("error", "a dma_push breaks a hardware descriptor limit"),
     # Memory.
     "out_of_bounds": ("error", "an access leaves its tensor's allocation"),

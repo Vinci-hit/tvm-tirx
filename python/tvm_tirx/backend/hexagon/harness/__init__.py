@@ -38,9 +38,13 @@ HVX intrinsics (``T.hvx.*``) are executed with the semantics in
 table; vector stores (``vmem``) are checked for 128-byte alignment and go
 through the race model like any other access.
 
+Hardware threads: ``T.parallel_launch`` / ``T.parallel`` loops run on a team
+of threads (``num-cores`` of the target, 6 on SM8750), each with its own DMA
+queue, and ``T.cpu_parallel_barrier()`` joins them; see :mod:`.threads`.
+
 Verdicts are ``clean``, ``review``, ``incomplete`` and ``error``, as in
 Racecheck.  A run that executes something the harness cannot model (an HVX
-instruction without semantics, a parallel loop) is ``incomplete``, never
+instruction without semantics, a nested parallel loop) is ``incomplete``, never
 ``clean``.
 """
 

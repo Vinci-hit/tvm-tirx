@@ -82,6 +82,7 @@ class Actor:
     kind: str  # "thread" or "dma"
     name: str
     vc: dict = field(default_factory=dict)
+    alive: bool = True  # a finished thread no longer needs to learn about other actors
 
     @property
     def clock(self) -> int:
@@ -205,10 +206,11 @@ class HBState:
             if waiter.vc.get(key, 0) < value:
                 waiter.vc[key] = value
         waiter.tick()
-        self._prune()
+        self.prune()
 
-    def _prune(self) -> None:
-        threads = [a for a in self.actors if a.kind == "thread"]
+    def prune(self) -> None:
+        """Drop asynchronous records that every live thread is ordered after."""
+        threads = [a for a in self.actors if a.kind == "thread" and a.alive]
         self._async = [
             r for r in self._async if not all(t.vc.get(r.actor.id, 0) >= r.clock for t in threads)
         ]

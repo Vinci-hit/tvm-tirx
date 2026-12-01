@@ -144,7 +144,7 @@ def test_compute_before_pop_races_with_the_dma_write():
     race = report.by_kind("write_read")[0]
     assert race.details["tensor"] == "V" and race.details["scope"] == "global.vtcm"
     assert "DMA job" in race.details["first"] and "dma write" in race.details["first"]
-    assert "thread 0 load" in race.details["second"]
+    assert "main thread load" in race.details["second"]
     assert "dma_pop" in race.details["hint"]
 
 

@@ -29,6 +29,7 @@ as well as a race in the report.
 
 from __future__ import annotations
 
+import threading
 from collections import deque
 from dataclasses import dataclass
 
@@ -41,6 +42,7 @@ from .. import dma
 from . import hvx_sem
 from .hb import Allocation, Event, HBState, render
 from .report import Report
+from .threads import DEFAULT_NUM_THREADS, Context, Team
 
 
 class Unsupported(Exception):
@@ -171,8 +173,10 @@ class Interpreter:
         vtcm_capacity: int,
         queue_capacity: int = dma.DEFAULT_QUEUE_CAPACITY,
         max_steps: int = 50_000_000,
+        num_threads: int = DEFAULT_NUM_THREADS,
     ):
         self.func = func
+        self.num_threads = num_threads
         self.report = report
         self.vtcm_capacity = vtcm_capacity
         self.queue_capacity = queue_capacity
@@ -180,13 +184,56 @@ class Interpreter:
         self.steps = 0
         self.hb = HBState(self._on_race)
         self.allocs: list[Allocation] = []
-        self.env: dict = {}
-        self.thread = self.hb.new_actor("thread", "thread 0")
-        self.queue: deque = deque()
+        self._tls = threading.local()
+        self.main = Context(env={}, thread=self.hb.new_actor("thread", "main thread"))
+        self.set_context(self.main)
         self.pushes = 0
         self.vtcm_used = 0
         self._seen: set = set()
-        self._stmt = None  # statement being executed, for events
+
+    # -- per-thread state ----------------------------------------------------
+
+    def set_context(self, ctx: Context) -> None:
+        """Make ``ctx`` the state of the calling Python thread."""
+        self._tls.ctx = ctx
+
+    @property
+    def ctx(self) -> Context:
+        return self._tls.ctx
+
+    @property
+    def env(self) -> dict:
+        return self._tls.ctx.env
+
+    @property
+    def thread(self):
+        return self._tls.ctx.thread
+
+    @property
+    def queue(self) -> deque:
+        return self._tls.ctx.queue
+
+    @property
+    def _stmt(self):
+        return self._tls.ctx.stmt
+
+    @_stmt.setter
+    def _stmt(self, stmt):
+        self._tls.ctx.stmt = stmt
+
+    def finish_thread(self, ctx: Context) -> None:
+        """Checks at the end of a thread: its DMA queue must be empty."""
+        if ctx.queue:
+            self.report.add(
+                "dma_outstanding_at_exit",
+                f"{len(ctx.queue)} DMA job(s) of {ctx.thread.name} are still outstanding when "
+                f"it finishes; the oldest was pushed at `{_where(ctx.queue[0]['node'])}`",
+                hint="Every dma_push needs a dma_pop, or a dma_flush before the thread ends. "
+                "Each hardware thread has its own queue.",
+            )
+
+    def barrier_error(self, message: str, node) -> None:
+        self._once("barrier_mismatch", f"{message} (at `{_where(node)}`)")
 
     # -- memory ------------------------------------------------------------
 
@@ -224,16 +271,20 @@ class Interpreter:
         if key in self._seen:
             return
         self._seen.add(key)
-        hint = None
+        hint = (
+            "Two hardware threads touch the same bytes with no barrier between them; "
+            "add T.cpu_parallel_barrier() or give each thread its own range."
+        )
         if first.actor.kind == "dma" or second.actor.kind == "dma":
             hint = (
                 "A DMA job's memory belongs to the job from dma_push until the dma_pop or "
-                "dma_flush that retires it; touch it only after that."
+                "dma_flush that retires it; touch it only after that. Another thread also "
+                "needs a barrier after that pop."
             )
         self.report.add(
             kind,
-            f"{alloc.name} bytes [{lo}, {hi}): {first.op} by {first.actor.kind} and "
-            f"{second.op} by {second.actor.kind} are not ordered",
+            f"{alloc.name} bytes [{lo}, {hi}): {first.op} by {_who(first.actor)} and "
+            f"{second.op} by {_who(second.actor)} are not ordered",
             first=str(first),
             second=str(second),
             tensor=alloc.name,
@@ -284,13 +335,7 @@ class Interpreter:
             self.exec(self.func.body)
         except _Return:
             pass
-        if self.queue:
-            self.report.add(
-                "dma_outstanding_at_exit",
-                f"{len(self.queue)} DMA job(s) are still outstanding when the kernel ends; "
-                f"the oldest was pushed at `{_where(self.queue[0]['node'])}`",
-                hint="Every dma_push needs a dma_pop, or a dma_flush before the kernel returns.",
-            )
+        self.finish_thread(self.main)
 
     def bind_param(self, param, inputs):
         name = param.name
@@ -337,19 +382,26 @@ class Interpreter:
             self.env[_key(stmt.var)] = self.bind_value(stmt.var, stmt.value)
         elif isinstance(stmt, ir.For):
             begin, end, step = (self.eval_int(x) for x in (stmt.begin, stmt.end, stmt.step))
+            iters = range(begin, end, step)
+            ctx = self.ctx
             if int(stmt.kind) == int(ir.ForKind.PARALLEL):
-                # Parallel loops become hardware threads; not modeled yet.
-                raise Unsupported("parallel loops (hardware threads)", stmt)
-            key = _key(stmt.var)
-            dtype = np_dtype(stmt.var.ty.dtype)
-            for i in range(begin, end, step):
-                self.env[key] = dtype.type(i)
+                if ctx.team is None:  # a bare parallel loop launches its own team
+                    self.launch(stmt, lambda _ctx: self.exec(stmt))
+                    return
+                if ctx.in_parallel_loop:
+                    raise Unsupported("nested parallel loops", stmt)
+                iters = ctx.team.chunk(ctx.worker, begin, end, step)
+                ctx.in_parallel_loop = True
                 try:
-                    self.exec(stmt.body)
-                except _Break:
-                    break
-                except _Continue:
-                    continue
+                    self._loop(stmt, iters)
+                finally:
+                    ctx.in_parallel_loop = False
+                return
+            self._loop(stmt, iters)
+        elif isinstance(stmt, ir.RegionStmt) and stmt.op.name == "tirx.parallel_launch":
+            if self.ctx.team is not None:
+                raise Unsupported("nested parallel_launch", stmt)
+            self.launch(stmt, lambda _ctx: self.exec(stmt.body))
         elif isinstance(stmt, ir.While):
             while bool(self.eval(stmt.condition)):
                 self._step()
@@ -368,6 +420,8 @@ class Interpreter:
             value = stmt.value
             if dma.is_dma_call(value):
                 self.exec_dma(value, stmt)
+            elif isinstance(value, ir.Call) and value.op.name == "tirx.cpu_parallel_barrier":
+                self.exec_barrier(stmt)
             else:
                 self.eval(value)
         elif isinstance(stmt, ir.TensorStore):
@@ -384,12 +438,51 @@ class Interpreter:
         else:
             raise Unsupported(f"statement {type(stmt).__name__}", stmt)
 
+    def _loop(self, stmt, iters):
+        key = _key(stmt.var)
+        dtype = np_dtype(stmt.var.ty.dtype)
+        for i in iters:
+            self.env[key] = dtype.type(i)
+            try:
+                self.exec(stmt.body)
+            except _Break:
+                break
+            except _Continue:
+                continue
+
+    # -- threads -------------------------------------------------------------
+
+    def launch(self, node, body) -> None:
+        """Run ``body`` on a team of hardware threads, then join them."""
+        parent = self.ctx
+        Team(self, parent, self.num_threads, node).run(body)
+        self.set_context(parent)
+
+    def exec_barrier(self, stmt) -> None:
+        ctx = self.ctx
+        if ctx.team is None:
+            self._once(
+                "barrier_mismatch",
+                f"cpu_parallel_barrier at `{_where(stmt)}` is not inside a parallel_launch "
+                "region; there are no other threads to wait for",
+            )
+            return
+        if ctx.in_parallel_loop:
+            self._once(
+                "barrier_mismatch",
+                f"cpu_parallel_barrier at `{_where(stmt)}` is inside a parallel loop; workers "
+                "with no iterations never reach it (codegen rejects this)",
+            )
+        ctx.team.barrier(ctx, stmt)
+
     def bind_value(self, var, value):
         if isinstance(value, ir.Call) and value.op.name == "tirx.alloc_tensor":
             ty = value.ty
             shape, dtype, strides = self.tensor_type_layout(ty, value)
             nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
-            alloc = self.allocate(var.name, str(ty.scope), nbytes)
+            worker = self.ctx.worker
+            name = var.name if worker is None else f"{var.name} (thread {worker})"
+            alloc = self.allocate(name, str(ty.scope), nbytes)
             return TensorValue(alloc, shape, dtype, strides)
         return self.eval(value)
 
@@ -513,7 +606,7 @@ class Interpreter:
         ]
 
         self.pushes += 1
-        job = self.hb.fork(self.thread, "dma", f"DMA job #{self.pushes}")
+        job = self.hb.fork(self.thread, "dma", f"DMA job #{self.pushes} of {self.thread.name}")
         src_rows = self._access(job, src.alloc, src_rows, False, "dma read", stmt)
         dst_rows = self._access(job, dst.alloc, dst_rows, True, "dma write", stmt)
         payload = b"".join(src.alloc.data[s:e].tobytes() for s, e in src_rows)
@@ -713,6 +806,10 @@ class Interpreter:
             ptr.alloc.data[s:e] = data[s - offset : e - offset]
             ptr.alloc.initialized[s:e] = True
         return None
+
+
+def _who(actor) -> str:
+    return actor.name
 
 
 def _runs(mask) -> list:
