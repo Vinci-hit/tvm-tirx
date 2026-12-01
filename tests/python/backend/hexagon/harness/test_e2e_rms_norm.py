@@ -113,7 +113,8 @@ def make_rms_norm(bug=None):
                 for i in range(NE0 // 32):
                     x = IN[s, r, T.Ramp(i * 32, 1, 32)]
                     xs = T.hvx.Vsf_equals_Vqf32(T.hvx.Vqf32_vmpy_VsfVsf(x, scale_v))
-                    y = T.hvx.Vsf_equals_Vqf32(T.hvx.Vqf32_vmpy_VsfVsf(xs, VW[T.Ramp(i * 32, 1, 32)]))
+                    w = VW[T.Ramp(i * 32, 1, 32)]
+                    y = T.hvx.Vsf_equals_Vqf32(T.hvx.Vqf32_vmpy_VsfVsf(xs, w))
                     OUT[o, r, T.Ramp(i * 32, 1, 32)] = T.reinterpret(y, ty="float32x32")
             T.hexagon.dma_push(T.address_of(Y[b * BLOCK, 0]), T.address_of(OUT[o, 0, 0]),
                                ROW_BYTES, ROW_BYTES, ROW_BYTES, BLOCK)
