@@ -179,22 +179,245 @@ def test_rms_norm_bugs_without_running(bug):
 # -- what symcheck does not prove -----------------------------------------------------
 
 
-def test_nested_dma_is_incomplete():
+# -- DMA in two nested loops -------------------------------------------------------------
+
+TILE = 64  # floats per DMA tile
+TILE_BYTES = TILE * 4
+
+NESTED_BUGS = {
+    None: "correct",
+    "no_next_row": "forgets to prefetch the first tile of the next row",
+    "into_current": "prefetches the next tile into the slot being summed",
+}
+
+
+def make_row_sum(bug=None):
+    """``Y[r] = sum(X[r, :])`` streaming each row tile by tile through two slots.
+
+    The prefetch of the tile after (r, kt) is (r, kt + 1), or (r + 1, 0) at the
+    end of a row: the queue runs across both loops, as in a matmul K loop.
+    """
+    assert bug in NESTED_BUGS
+    next_row = bug != "no_next_row"
+    ahead = 0 if bug == "into_current" else 1
+    m, kd = T.dynamic("m", "int32"), T.dynamic("kd", "int32")
+
     # fmt: off
     @T.function
-    def nested(X: T.Tensor((4, 4, 256), "float32")):
+    def row_sum(X: T.Tensor((m, kd), "float32"), Y: T.Tensor((m,), "float32")):
+        IN = T.alloc_tensor(ty_args=[T.Tensor((2, TILE), "float32", scope=VTCM)])
+        nk = kd // TILE
+        T.hexagon.dma_push(T.address_of(IN[0, 0]), T.address_of(X[0, 0]), 0, 0, TILE_BYTES, 1)
+        for r in range(m):
+            for kt in range(nk):
+                if kt + 1 < nk:
+                    T.hexagon.dma_push(T.address_of(IN[(kt + ahead) % 2, 0]),
+                                       T.address_of(X[r, (kt + 1) * TILE]), 0, 0, TILE_BYTES, 1)
+                if next_row:
+                    if kt + 1 == nk and r + 1 < m:
+                        T.hexagon.dma_push(T.address_of(IN[(kt + ahead) % 2, 0]),
+                                           T.address_of(X[r + 1, 0]), 0, 0, TILE_BYTES, 1)
+                T.hexagon.dma_pop()
+                if kt == 0:
+                    Y[r] = T.float32(0)
+                for i in range(TILE):
+                    Y[r] = Y[r] + IN[kt % 2, i]
+    # fmt: on
+
+    return row_sum
+
+
+def tiles_even(symbols):
+    return [symbols["kd"] % (2 * TILE) == 0]
+
+
+def test_nested_pipeline_is_proven():
+    result = harness.symcheck(make_row_sum(), assume=tiles_even)
+    assert result.proven == ["bounds", "vtcm", "dma"], result.report.format()
+
+
+def test_nested_pipeline_needs_an_even_tile_count():
+    # With an odd number of tiles per row, the next row's first tile lands in
+    # slot 1, and the prefetch of its second tile overwrites it in flight.
+    result = harness.symcheck(
+        make_row_sum(), assume=lambda s: [s["kd"] % TILE == 0], bounds={"kd": (TILE, 4096)}
+    )
+    finding = result.report.by_kind("write_write")[0]
+    cex = finding.details["counterexample"]
+    assert (cex["kd"] // TILE) % 2 == 1, finding.message
+
+
+@pytest.mark.parametrize(
+    "bug, kind", [("no_next_row", "dma_pop_empty"), ("into_current", "write_read")]
+)
+def test_nested_bug_gives_a_counterexample(bug, kind):
+    result = harness.symcheck(make_row_sum(bug), assume=tiles_even)
+    assert kind in kinds(result.report), result.report.format()
+    assert "dma" not in result.proven
+
+
+def test_nested_pipeline_runs_clean():
+    x = np.arange(3 * 4 * TILE, dtype=np.float32).reshape(3, 4 * TILE) / 100
+    report = harness.check(
+        make_row_sum(), {"X": x, "Y": np.zeros(3, np.float32)}, {"Y": x.sum(axis=1)}
+    )
+    assert report.verdict == "clean", report.format()
+
+
+def test_three_deep_dma_is_incomplete():
+    # fmt: off
+    @T.function
+    def deep(X: T.Tensor((4, 4, 4, 256), "float32")):
         V = T.alloc_tensor(ty_args=[T.Tensor((256,), "float32", scope=VTCM)])
         for a in range(4):
             for b in range(4):
-                T.hexagon.dma_push(T.address_of(V[0]), T.address_of(X[a, b, 0]), 0, 0, 1024, 1)
-                T.hexagon.dma_pop()
+                for c in range(4):
+                    T.hexagon.dma_push(T.address_of(V[0]), T.address_of(X[a, b, c, 0]),
+                                       0, 0, 1024, 1)
+                    T.hexagon.dma_pop()
     # fmt: on
-    result = harness.symcheck(nested)
+    result = harness.symcheck(deep)
     assert "dma" not in result.proven
     assert result.report.verdict == "incomplete", result.report.format()
 
 
-def test_dma_on_hardware_threads_is_incomplete():
+# -- DMA on hardware threads ---------------------------------------------------------------
+
+NT = 6
+
+MT_BUGS = {
+    None: "correct",
+    "every_thread_loads_weight": "every thread DMAs the weight into the one shared buffer",
+    "no_barrier": "threads read the weight without waiting for thread 0's load",
+    "shared_in": "the input slots are allocated outside the region, so threads share them",
+    "skip_last_pop": "a thread never pops its last block, reads it in flight, and ends with it",
+}
+
+
+def make_scale_mt(bug=None):
+    """``Y[t] = X[t] * W`` with thread t streaming its own n rows; thread 0 loads W."""
+    assert bug in MT_BUGS
+    loaders = NT if bug == "every_thread_loads_weight" else 1
+    barrier = bug != "no_barrier"
+    shared = bug == "shared_in"
+    pops = 0 if bug == "skip_last_pop" else 1
+    n = T.dynamic("n", "int32")
+
+    # fmt: off
+    @T.function
+    def scale_mt(X: T.Tensor((NT, n, NE0), "float32"), W: T.Tensor((NE0,), "float32"),
+                 Y: T.Tensor((NT, n, NE0), "float32")):
+        VW = T.alloc_tensor(ty_args=[T.Tensor((NE0,), "float32", scope=VTCM)])
+        SHARED = T.alloc_tensor(ty_args=[T.Tensor((2, BLOCK, NE0), "float32", scope=VTCM)])
+        nb = n // BLOCK
+        with T.parallel_launch():
+            PRIVATE = T.alloc_tensor(ty_args=[T.Tensor((2, BLOCK, NE0), "float32", scope=VTCM)])
+            IN = SHARED if shared else PRIVATE
+            for t in T.parallel(NT):
+                if t < loaders:
+                    T.hexagon.dma_push(T.address_of(VW[0]), T.address_of(W[0]), 0, 0,
+                                       ROW_BYTES, 1)
+                    T.hexagon.dma_pop()
+            if barrier:
+                T.cpu_parallel_barrier()
+            for t in T.parallel(NT):
+                T.hexagon.dma_push(T.address_of(IN[0, 0, 0]), T.address_of(X[t, 0, 0]),
+                                   ROW_BYTES, ROW_BYTES, ROW_BYTES, BLOCK)
+                for b in range(nb):
+                    if b + 1 < nb:
+                        T.hexagon.dma_push(T.address_of(IN[(b + 1) % 2, 0, 0]),
+                                           T.address_of(X[t, (b + 1) * BLOCK, 0]),
+                                           ROW_BYTES, ROW_BYTES, ROW_BYTES, BLOCK)
+                    if b + 1 < nb + pops:
+                        T.hexagon.dma_pop()
+                    for r in range(BLOCK):
+                        for i in range(NE0):
+                            Y[t, b * BLOCK + r, i] = IN[b % 2, r, i] * VW[i]
+    # fmt: on
+
+    return scale_mt
+
+
+def test_threaded_pipeline_is_proven():
+    result = harness.symcheck(make_scale_mt(), assume=even)
+    assert result.proven == ["bounds", "vtcm", "dma"], result.report.format()
+
+
+@pytest.mark.parametrize(
+    "bug, kind",
+    [
+        ("every_thread_loads_weight", "write_write"),
+        ("no_barrier", "write_read"),
+        ("shared_in", "write_write"),
+        ("skip_last_pop", "dma_outstanding_at_exit"),
+    ],
+)
+def test_threaded_bug_gives_a_counterexample(bug, kind):
+    result = harness.symcheck(make_scale_mt(bug), assume=even)
+    assert kind in kinds(result.report), result.report.format()
+    finding = result.report.by_kind(kind)[0]
+    assert "thread" in " ".join(finding.details["counterexample"]), finding.message
+
+
+@pytest.mark.parametrize("bug", [None, "every_thread_loads_weight", "no_barrier", "shared_in"])
+def test_threaded_findings_agree_with_the_interpreter(bug):
+    rng = np.random.default_rng(2)
+    data = {
+        "X": rng.standard_normal((NT, 4, NE0)).astype(np.float32),
+        "W": rng.standard_normal(NE0).astype(np.float32),
+        "Y": np.zeros((NT, 4, NE0), np.float32),
+    }
+    races = {"write_read", "read_write", "write_write"}
+    ran = kinds(harness.racecheck(make_scale_mt(bug), data)) & races
+    proved = kinds(harness.symcheck(make_scale_mt(bug), assume=even).report) & races
+    assert bool(ran) == bool(proved) == (bug is not None), (ran, proved)
+
+
+def make_row_sum_mt(bug=None):
+    """``row_sum`` with the rows split over the hardware threads, each row its own pipeline."""
+    ahead = 0 if bug == "into_current" else 1
+    m, kd = T.dynamic("m", "int32"), T.dynamic("kd", "int32")
+
+    # fmt: off
+    @T.function
+    def row_sum_mt(X: T.Tensor((m, kd), "float32"), Y: T.Tensor((m,), "float32")):
+        for r in T.parallel(m):
+            IN = T.alloc_tensor(ty_args=[T.Tensor((2, TILE), "float32", scope=VTCM)])
+            nk = kd // TILE
+            T.hexagon.dma_push(T.address_of(IN[0, 0]), T.address_of(X[r, 0]), 0, 0,
+                               TILE_BYTES, 1)
+            Y[r] = T.float32(0)
+            for kt in range(nk):
+                if kt + 1 < nk:
+                    T.hexagon.dma_push(T.address_of(IN[(kt + ahead) % 2, 0]),
+                                       T.address_of(X[r, (kt + 1) * TILE]), 0, 0, TILE_BYTES, 1)
+                T.hexagon.dma_pop()
+                for i in range(TILE):
+                    Y[r] = Y[r] + IN[kt % 2, i]
+    # fmt: on
+
+    return row_sum_mt
+
+
+def test_nested_pipeline_on_threads():
+    # Each thread gets a chunk of rows whose size depends on m: the counts are
+    # proven for every m and every thread.
+    def tiles(s):
+        return [s["kd"] % TILE == 0]
+
+    result = harness.symcheck(make_row_sum_mt(), assume=tiles)
+    assert result.proven == ["bounds", "vtcm", "dma"], result.report.format()
+    bad = harness.symcheck(make_row_sum_mt("into_current"), assume=tiles)
+    assert "write_read" in kinds(bad.report), bad.report.format()
+    x = np.arange(7 * 2 * TILE, dtype=np.float32).reshape(7, 2 * TILE) / 100
+    report = harness.check(
+        make_row_sum_mt(), {"X": x, "Y": np.zeros(7, np.float32)}, {"Y": x.sum(axis=1)}
+    )
+    assert report.verdict == "clean", report.format()
+
+
+def test_data_dependent_thread_id_is_incomplete():
+    # The rms_norm test reads its thread id back from memory, which symcheck cannot follow.
     result = harness.symcheck(_e2e.make_rms_norm_mt())
     assert "dma" not in result.proven
     assert result.report.verdict == "incomplete", result.report.format()
