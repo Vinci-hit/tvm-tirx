@@ -40,6 +40,7 @@ Namespaces
    :maxdepth: 1
 
    backend.hexagon.dma
+   backend.hexagon.harness
    backend.hexagon.hvx
    backend.hexagon.linker
    backend.hexagon.op
