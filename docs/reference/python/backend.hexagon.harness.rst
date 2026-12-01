@@ -32,6 +32,7 @@ Functions
    check
    racecheck
    run
+   symcheck
 
 Classes
 -------
@@ -42,4 +43,5 @@ Classes
    Report
    Finding
    RunResult
+   SymcheckResult
    CheckFailed

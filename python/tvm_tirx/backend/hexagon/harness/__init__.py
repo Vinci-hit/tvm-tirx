@@ -42,6 +42,10 @@ Hardware threads: ``T.parallel_launch`` / ``T.parallel`` loops run on a team
 of threads (``num-cores`` of the target, 6 on SM8750), each with its own DMA
 queue, and ``T.cpu_parallel_barrier()`` joins them; see :mod:`.threads`.
 
+For all shapes at once, :func:`symcheck` proves with Z3 that accesses and
+DMA rows stay in bounds, VTCM suffices, and no DMA job's bytes are touched
+while it is in flight, or returns a counterexample shape; see :mod:`.symcheck`.
+
 Verdicts are ``clean``, ``review``, ``incomplete`` and ``error``, as in
 Racecheck.  A run that executes something the harness cannot model (an HVX
 instruction without semantics, a nested parallel loop) is ``incomplete``, never
@@ -50,6 +54,7 @@ instruction without semantics, a nested parallel loop) is ``incomplete``, never
 
 from .api import DEFAULT_VTCM_CAPACITY, RunResult, check, racecheck, run
 from .report import FINDING_KINDS, CheckFailed, Finding, Report
+from .symcheck import SymcheckResult, symcheck
 
 __all__ = [
     "DEFAULT_VTCM_CAPACITY",
@@ -58,7 +63,9 @@ __all__ = [
     "Finding",
     "Report",
     "RunResult",
+    "SymcheckResult",
     "check",
     "racecheck",
     "run",
+    "symcheck",
 ]

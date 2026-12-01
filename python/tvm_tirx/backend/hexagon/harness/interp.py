@@ -344,9 +344,14 @@ class Interpreter:
             raise ValueError(f"missing input for parameter {name!r}")
         value = inputs[name]
         if hasattr(ty, "shape") and hasattr(ty, "scope"):
-            shape, dtype, strides = self.tensor_type_layout(ty)
             array = np.asarray(value)
-            if tuple(array.shape) != shape or array.dtype != dtype:
+            # A symbolic extent such as ``n`` in ``T.Tensor((n, 256))`` takes its value
+            # from the input array.
+            for dim, extent in zip(ty.shape, array.shape):
+                if isinstance(dim, ir.Var) and _key(dim) not in self.env:
+                    self.env[_key(dim)] = np_dtype(dim.ty.dtype).type(extent)
+            shape, dtype, strides = self.tensor_type_layout(ty)
+            if tuple(array.shape) != shape or array.dtype != dtype or array.ndim != len(shape):
                 raise ValueError(
                     f"input {name!r} must be {dtype}{list(shape)}, "
                     f"got {array.dtype}{list(array.shape)}"
