@@ -38,6 +38,8 @@ class RunResult:
     outputs: dict  # parameter name -> numpy array, the final tensor contents
     report: Report
     steps: int
+    #: Whether the run ended before the kernel did (an error or a coverage gap).
+    stopped: bool = False
 
 
 def _vtcm_capacity(func, target, vtcm_capacity):
@@ -93,8 +95,10 @@ def run(
         queue_capacity=queue_capacity,
         max_steps=max_steps,
     )
+    stopped = True
     try:
         interp.run(dict(inputs or {}))
+        stopped = False
     except Unsupported as err:
         report.add(
             "unsupported",
@@ -104,7 +108,7 @@ def run(
         pass
     except StepLimit:
         report.add("step_limit", f"the run exceeded {max_steps} steps and was stopped")
-    return RunResult(interp.outputs(), report, interp.steps)
+    return RunResult(interp.outputs(), report, interp.steps, stopped)
 
 
 def racecheck(func, inputs: Mapping | None = None, **kwargs) -> Report:
@@ -133,8 +137,8 @@ def check(
     report = result.report
     if callable(expected):
         expected = expected(**{k: np.array(v, copy=True) for k, v in inputs.items()})
-    if report.verdict == "incomplete":
-        return report  # outputs of a partial run say nothing
+    if result.stopped:
+        return report  # the outputs of a partial run say nothing
     for name, want in expected.items():
         if name not in result.outputs:
             raise ValueError(f"{name!r} is not a tensor parameter of the kernel")

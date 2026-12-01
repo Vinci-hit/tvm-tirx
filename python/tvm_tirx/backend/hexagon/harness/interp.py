@@ -141,22 +141,22 @@ _BINARY = {
 }
 
 _MATH = {
-    "tirx.exp": np.exp,
-    "tirx.exp2": np.exp2,
-    "tirx.log": np.log,
-    "tirx.log2": np.log2,
-    "tirx.sqrt": np.sqrt,
-    "tirx.rsqrt": lambda x: (1 / np.sqrt(x)).astype(np.asarray(x).dtype),
-    "tirx.tanh": np.tanh,
-    "tirx.sigmoid": lambda x: (1 / (1 + np.exp(-x))).astype(np.asarray(x).dtype),
-    "tirx.fabs": np.abs,
-    "tirx.abs": np.abs,
-    "tirx.floor": np.floor,
-    "tirx.ceil": np.ceil,
-    "tirx.round": np.round,
-    "tirx.trunc": np.trunc,
-    "tirx.sin": np.sin,
-    "tirx.cos": np.cos,
+    "prim.exp": np.exp,
+    "prim.exp2": np.exp2,
+    "prim.log": np.log,
+    "prim.log2": np.log2,
+    "prim.sqrt": np.sqrt,
+    "prim.rsqrt": lambda x: (1 / np.sqrt(x)).astype(np.asarray(x).dtype),
+    "prim.tanh": np.tanh,
+    "prim.sigmoid": lambda x: (1 / (1 + np.exp(-x))).astype(np.asarray(x).dtype),
+    "prim.fabs": np.abs,
+    "prim.abs": np.abs,
+    "prim.floor": np.floor,
+    "prim.ceil": np.ceil,
+    "prim.round": np.round,
+    "prim.trunc": np.trunc,
+    "prim.sin": np.sin,
+    "prim.cos": np.cos,
 }
 
 
@@ -626,13 +626,13 @@ class Interpreter:
             (x,) = (self.eval(a) for a in call.args)
             with np.errstate(all="ignore"):
                 return self._typed(_MATH[name](x), call)
-        if name == "tirx.pow":
+        if name == "prim.pow":
             a, b = (self.eval(x) for x in call.args)
             return self._typed(np.power(a, b), call)
-        if name in ("tirx.if_then_else",):
+        if name == "prim.if_then_else":
             c, t, f = call.args
             return self.eval(t) if bool(self.eval(c)) else self.eval(f)
-        if name == "tirx.likely":
+        if name == "prim.likely":
             return self.eval(call.args[0])
         if name == "tirx.address_of":
             return self.pointer(call)
@@ -680,13 +680,11 @@ class Interpreter:
             return arr.astype(bool).reshape(-1)
         dtype = np_dtype(base)
         if lanes == 1:
-            if arr.dtype.kind == "b" or arr.size != 1:
-                raise Unsupported(f"vector result for scalar type {base}", expr)
-            return (
-                dtype.type(arr.reshape(-1)[0])
-                if arr.dtype == dtype
-                else arr.reshape(-1).view(np.uint8).view(dtype)[0]
-            )
+            if arr.dtype == dtype and arr.size == 1:
+                return dtype.type(arr.reshape(-1)[0])
+            if arr.dtype == np.bool_ or arr.nbytes != dtype.itemsize:
+                raise Unsupported(f"{arr.nbytes}-byte result for scalar type {base}", expr)
+            return np.ascontiguousarray(arr).reshape(-1).view(np.uint8).view(dtype)[0]
         out = np.ascontiguousarray(arr).reshape(-1).view(np.uint8).view(dtype)
         if out.size != lanes:
             raise Unsupported(f"{arr.nbytes}-byte result for type {base}x{lanes}", expr)
