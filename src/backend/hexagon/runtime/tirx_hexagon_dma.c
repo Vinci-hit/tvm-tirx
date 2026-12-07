@@ -65,3 +65,8 @@ void tirx_hexagon_dma_pop(void) {
 }
 
 void tirx_hexagon_dma_flush(void) { dma_queue_flush(current_queue()); }
+
+void tirx_hexagon_dma_wait(uint32_t n) {
+  dma_queue* q = current_queue();
+  while (dma_queue_depth(q) > n) (void)dma_queue_pop(q);
+}

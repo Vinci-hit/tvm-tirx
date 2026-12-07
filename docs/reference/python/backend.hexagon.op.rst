@@ -32,3 +32,4 @@ Functions
    dma_push
    dma_pop
    dma_flush
+   dma_wait

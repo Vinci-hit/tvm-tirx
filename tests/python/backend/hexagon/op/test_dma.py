@@ -215,5 +215,31 @@ def test_compile_emits_shim_calls_in_hexagon_code(fake_hexagon_linker):
     assert re.search(r"call tirx_hexagon_dma_push", asm), asm
 
 
+# fmt: off
+@T.function
+def wait_one(A: T.Tensor((64, 128), "float16")):
+    V = T.alloc_tensor(ty_args=[T.Tensor((2, 8, 128), "float16", scope="global.vtcm")])
+    T.hexagon.dma_push(T.address_of(V[0, 0, 0]), T.address_of(A[0, 0]), 256, 256, 256, 8)
+    T.hexagon.dma_push(T.address_of(V[1, 0, 0]), T.address_of(A[8, 0]), 256, 256, 256, 8)
+    T.hexagon.dma_wait(1)
+    T.hexagon.dma_flush()
+# fmt: on
+
+
+def test_lower_intrin_lowers_dma_wait_to_the_shim():
+    func = wait_one.with_attr("target", tvm_tirx.target.Target(HEXAGON_V79))
+    lowered = tvm_tirx.tirx.transform.LowerIntrin()(ir.IRModule({"main": func}))["main"]
+    assert ("tirx_hexagon_dma_wait", 1) in _extern_calls(lowered)
+
+
+@pytest.mark.skipif(not has_hexagon_codegen(), reason="need TIRx built with LLVM")
+def test_compile_emits_dma_wait_call(fake_hexagon_linker):
+    mod = ir.IRModule({"main": wait_one.with_attr("tirx.noalias", True)})
+    target = tvm_tirx.target.Target(HEXAGON_V79)
+    built = tvm_tirx.compile(mod, target=tvm_tirx.target.Target(target, target))
+    llvm_ir = built.mod.imports[0].inspect_source("ll")
+    assert "call void @tirx_hexagon_dma_wait(i32 1)" in llvm_ir, llvm_ir
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

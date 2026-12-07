@@ -16,7 +16,7 @@
 # under the License.
 """Semantics of the Hexagon DMA queue operators.
 
-The operators are ``tirx.hexagon.dma_push``, ``dma_pop`` and ``dma_flush``.
+The operators are ``tirx.hexagon.dma_push``, ``dma_pop``, ``dma_flush`` and ``dma_wait``.
 
 They are registered in ``src/backend/hexagon/op/dma.cc`` and written in
 TVMScript as ``T.hexagon.dma_push(...)``. On the hexagon target, LowerIntrin
@@ -36,6 +36,8 @@ operators in llama.cpp use (``ggml/src/ggml-hexagon/htp/dma-queue.h``):
   removes it from the queue (strict FIFO).
 * ``dma_flush`` blocks until every outstanding copy has completed and empties
   the queue.  It is equivalent to calling ``dma_pop`` until the queue is empty.
+* ``dma_wait(n)`` pops the oldest copies until at most ``n`` are outstanding,
+  like ``cp.async.wait_group(n)`` in CUDA.  ``dma_wait(0)`` is ``dma_flush``.
 
 Event model (for a race checker)
 --------------------------------------------
@@ -72,6 +74,10 @@ number of earlier pushes by ``T``).
 ``dma_flush`` at ``T.k`` consumes every outstanding job, oldest first, with an
 edge ``J.end -> T.k`` for each.  Flushing an empty queue is allowed.
 
+``dma_wait(n)`` at ``T.k`` consumes the oldest outstanding jobs until at most
+``n`` remain, with an edge ``J.end -> T.k`` for each job it consumes.  Waiting
+with ``n`` or fewer jobs outstanding consumes nothing and is allowed.
+
 Protocol errors: popping an empty queue; more than ``capacity`` outstanding
 jobs (llama.cpp's push fails when the ring is full); jobs still outstanding
 when the thread finishes the kernel.
@@ -104,11 +110,12 @@ PUSH_ARGS = ("dst", "src", "dst_stride", "src_stride", "row_size", "nrows")
 DMA_PUSH = ir.Op.get("tirx.hexagon.dma_push")
 DMA_POP = ir.Op.get("tirx.hexagon.dma_pop")
 DMA_FLUSH = ir.Op.get("tirx.hexagon.dma_flush")
-DMA_OPS = (DMA_PUSH, DMA_POP, DMA_FLUSH)
+DMA_WAIT = ir.Op.get("tirx.hexagon.dma_wait")
+DMA_OPS = (DMA_PUSH, DMA_POP, DMA_FLUSH, DMA_WAIT)
 
 
 def is_dma_call(expr) -> bool:
-    """Whether ``expr`` is a call to one of the three DMA operators."""
+    """Whether ``expr`` is a call to one of the DMA operators."""
     return isinstance(expr, ir.Call) and any(expr.op.same_as(op) for op in DMA_OPS)
 
 
@@ -142,7 +149,7 @@ class Access2D:
 class DmaEvent:
     """What one DMA call does, in the terms of the module docstring."""
 
-    kind: str  # "push", "pop" or "flush"
+    kind: str  # "push", "pop", "flush" or "wait"
     call: ir.Call
     reads: Access2D | None = None  # what the job reads (push only)
     writes: Access2D | None = None  # what the job writes (push only)
@@ -182,6 +189,8 @@ def describe(call) -> DmaEvent:
         return DmaEvent("pop", call)
     if call.op.same_as(DMA_FLUSH):
         return DmaEvent("flush", call)
+    if call.op.same_as(DMA_WAIT):
+        return DmaEvent("wait", call)
     if not call.op.same_as(DMA_PUSH):
         raise ValueError(f"not a DMA call: {call.op.name}")
     dst, src, dst_stride, src_stride, row_size, nrows = call.args
@@ -207,6 +216,11 @@ def validate(call, *, allow_raw_pointers: bool = False) -> DmaEvent:
         which tensor a copy touches.
     """
     event = describe(call)
+    if event.kind == "wait":
+        n = _const_int(call.args[0])
+        if n is not None and n < 0:
+            raise ValueError(f"tirx.hexagon.dma_wait: n must not be negative, got {n}")
+        return event
     if event.kind != "push":
         return event
 

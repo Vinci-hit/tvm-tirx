@@ -575,6 +575,12 @@ class Interpreter:
                 )
                 return
             self.dma_retire(self.queue.popleft())
+        elif kind == "wait":
+            keep = self.eval_int(call.args[0])
+            if keep < 0:
+                raise Unsupported(f"dma_wait with a negative count {keep}", call)
+            while len(self.queue) > keep:
+                self.dma_retire(self.queue.popleft())
         else:
             while self.queue:
                 self.dma_retire(self.queue.popleft())

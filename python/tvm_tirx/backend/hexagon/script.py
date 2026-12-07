@@ -35,6 +35,7 @@ class HexagonNamespace:
     dma_push = staticmethod(_auto_emit_void_call(_hexagon_op.dma_push))
     dma_pop = staticmethod(_auto_emit_void_call(_hexagon_op.dma_pop))
     dma_flush = staticmethod(_auto_emit_void_call(_hexagon_op.dma_flush))
+    dma_wait = staticmethod(_auto_emit_void_call(_hexagon_op.dma_wait))
 
     def __getattr__(self, name: str):
         if name.startswith("_"):

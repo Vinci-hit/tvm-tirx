@@ -27,5 +27,6 @@ from tvm_tirx.ir._expose_api import _make_op_api
 dma_push = _make_op_api(Op.get("tirx.hexagon.dma_push"), __name__)
 dma_pop = _make_op_api(Op.get("tirx.hexagon.dma_pop"), __name__)
 dma_flush = _make_op_api(Op.get("tirx.hexagon.dma_flush"), __name__)
+dma_wait = _make_op_api(Op.get("tirx.hexagon.dma_wait"), __name__)
 
-__all__ = ["dma_flush", "dma_pop", "dma_push"]
+__all__ = ["dma_flush", "dma_pop", "dma_push", "dma_wait"]
