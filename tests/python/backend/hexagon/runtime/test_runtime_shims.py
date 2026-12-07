@@ -49,6 +49,7 @@ def driver(tmp_path_factory):
             str(Path(__file__).with_name("shim_test_main.c")),
             str(RUNTIME / "tirx_hexagon_parallel.c"),
             str(RUNTIME / "tirx_hexagon_vtcm.c"),
+            str(RUNTIME / "tirx_hexagon_hmx.c"),
             "-o",
             str(out),
         ],
@@ -73,9 +74,12 @@ def test_barrier_launch_pool_and_vtcm_layout(driver):
         ("vtcm_overflow", "kernel needs 512 bytes, 256 bound"),
         ("vtcm_unbound", "no VTCM bound"),
         ("vtcm_workers_overflow", "6 workers need 4096 bytes, 2048 bound"),
+        ("hmx_unbound", "built without TIRX_HEXAGON_HMX_ASM"),
+        ("hmx_pop_empty", "hmx_pop with no outstanding job"),
+        ("hmx_overflow", "more than 16 jobs outstanding"),
     ],
 )
-def test_vtcm_misuse_aborts_with_a_message(driver, mode, message):
+def test_misuse_aborts_with_a_message(driver, mode, message):
     proc = run(driver, mode)
     assert proc.returncode != 0
     assert message in proc.stderr

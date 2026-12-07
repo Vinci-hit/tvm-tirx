@@ -208,6 +208,12 @@ class HBState:
         waiter.tick()
         self.prune()
 
+    def join_own(self, waiter: Actor, done: Actor) -> None:
+        """``waiter`` waits for ``done``'s own accesses only, not for what ``done`` waited for."""
+        waiter.vc[done.id] = max(waiter.vc.get(done.id, 0), done.vc.get(done.id, 0))
+        waiter.tick()
+        self.prune()
+
     def prune(self) -> None:
         """Drop asynchronous records that every live thread is ordered after."""
         threads = [a for a in self.actors if a.kind == "thread" and a.alive]

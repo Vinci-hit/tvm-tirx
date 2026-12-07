@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "tirx_hexagon_hmx.h"
 #include "tirx_hexagon_parallel.h"
 #include "tirx_hexagon_vtcm.h"
 
@@ -85,8 +86,36 @@ static int serial_pool(void* pool, tirx_hexagon_job_fn job, void* data, unsigned
   return 0;
 }
 
+/* A fake HMX thread: records submitted jobs, completes them on wait. */
+static tirx_hexagon_hmx_job* submitted[64];
+static int n_submitted = 0, n_waited = 0;
+static int fake_submit(void* queue, tirx_hexagon_hmx_job* job) {
+  CHECK(queue == (void*)&n_submitted);
+  submitted[n_submitted++] = job;
+  return 0;
+}
+static void fake_wait(void* queue) {
+  CHECK(queue == (void*)&n_submitted);
+  ++n_waited;
+}
+
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "all";
+  if (strcmp(mode, "hmx_unbound") == 0) {
+    tirx_hexagon_hmx_push(NULL, NULL, NULL, NULL, 1, 1, 1);
+    return 0;
+  }
+  if (strcmp(mode, "hmx_pop_empty") == 0) {
+    tirx_hexagon_hmx_pop();
+    return 0;
+  }
+  if (strcmp(mode, "hmx_overflow") == 0) {
+    tirx_hexagon_hmx_bind(fake_submit, fake_wait, &n_submitted);
+    for (int i = 0; i <= TIRX_HEXAGON_HMX_MAX_JOBS; ++i) {
+      tirx_hexagon_hmx_push(NULL, NULL, NULL, NULL, 1, 1, 1);
+    }
+    return 0;
+  }
   if (strcmp(mode, "vtcm_overflow") == 0) {
     tirx_hexagon_vtcm_bind(vtcm, 256);
     tirx_hexagon_vtcm_acquire(512);
@@ -128,6 +157,18 @@ int main(int argc, char** argv) {
   CHECK(TVMBackendParallelLaunch(count_lambda, &count, 0) == 0);
   CHECK(atomic_load(&count) == 3 && pool_calls == 1);
   tirx_hexagon_parallel_bind(NULL, NULL, 0);
+  /* HMX: jobs go to the bound queue in order; descriptors stay valid until popped. */
+  tirx_hexagon_hmx_bind(fake_submit, fake_wait, &n_submitted);
+  int tiles[3];
+  for (int i = 0; i < 3; ++i) tirx_hexagon_hmx_push(&tiles[i], NULL, NULL, NULL, 2, 3, 4 + i);
+  CHECK(n_submitted == 3);
+  for (int i = 0; i < 3; ++i) {
+    CHECK(submitted[i]->out == &tiles[i] && submitted[i]->n_dot_tiles == (uint32_t)(4 + i));
+    CHECK(submitted[i]->n_row_tiles == 2 && submitted[i]->n_col_tiles == 3);
+  }
+  for (int i = 0; i < 3; ++i) tirx_hexagon_hmx_pop();
+  CHECK(n_waited == 3);
+  tirx_hexagon_hmx_bind(NULL, NULL, NULL);
   printf("OK\n");
   return 0;
 }

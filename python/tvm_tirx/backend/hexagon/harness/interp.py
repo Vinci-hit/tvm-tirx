@@ -38,7 +38,7 @@ import numpy as np
 from tvm_tirx import ir
 from tvm_tirx.ir import prim
 
-from .. import dma
+from .. import dma, hmx
 from . import hvx_sem
 from .hb import Allocation, Event, HBState, render
 from .report import Report
@@ -222,7 +222,28 @@ class Interpreter:
         self._tls.ctx.stmt = stmt
 
     def finish_thread(self, ctx: Context) -> None:
-        """Checks at the end of a thread: its DMA queue must be empty."""
+        """Checks at the end of a thread: its DMA queue and gather/scatter unit must be drained."""
+        if ctx.hmx_queue:
+            self.report.add(
+                "hmx_outstanding_at_exit",
+                f"{len(ctx.hmx_queue)} HMX job(s) of {ctx.thread.name} are still outstanding when "
+                f"it finishes; the oldest was pushed at `{_where(ctx.hmx_queue[0]['node'])}`",
+                hint="Every hmx_push needs an hmx_pop before its output is used or the kernel "
+                "returns.",
+            )
+        if ctx.vtcm_pending:
+            first = ctx.vtcm_pending[0]
+            self.report.add(
+                "scatter_unreleased",
+                f"{len(ctx.vtcm_pending)} vscatter/vgather operation(s) of {ctx.thread.name} are "
+                f"still outstanding when it finishes; the oldest is the {first['kind']} at "
+                f"`{_where(first['node'])}`",
+                hint="Call T.hexagon.scatter_release(addr) after the scatters and gathers, before "
+                "their bytes are DMA-ed, read by scalar code, or the kernel returns.",
+            )
+            for entry in ctx.vtcm_pending:
+                self._apply_scatter(entry)
+            ctx.vtcm_pending.clear()
         if ctx.queue:
             self.report.add(
                 "dma_outstanding_at_exit",
@@ -276,7 +297,20 @@ class Interpreter:
             "Two hardware threads touch the same bytes with no barrier between them; "
             "add T.cpu_parallel_barrier() or give each thread its own range."
         )
-        if first.actor.kind == "dma" or second.actor.kind == "dma":
+        kinds = {first.actor.kind, second.actor.kind}
+        if "hmx" in kinds:
+            hint = (
+                "An HMX job reads its tiles from hmx_push and writes its output until the "
+                "hmx_pop that retires it; touch those bytes only after that pop."
+            )
+        elif kinds & {"scatter", "gather"}:
+            hint = (
+                "vscatter and vgather run asynchronously; scalar code, DMA and other vector "
+                "accesses of their bytes need T.hexagon.scatter_release(addr) first (only a "
+                "vector load of a gather's destination waits by itself), and another thread "
+                "also needs a barrier."
+            )
+        elif "dma" in kinds:
             hint = (
                 "A DMA job's memory belongs to the job from dma_push until the dma_pop or "
                 "dma_flush that retires it; touch it only after that. Another thread also "
@@ -426,6 +460,8 @@ class Interpreter:
             value = stmt.value
             if dma.is_dma_call(value):
                 self.exec_dma(value, stmt)
+            elif hmx.is_hmx_call(value):
+                self.exec_hmx(value, stmt)
             elif isinstance(value, ir.Call) and value.op.name == "tirx.cpu_parallel_barrier":
                 self.exec_barrier(stmt)
             else:
@@ -546,6 +582,8 @@ class Interpreter:
         node = self._stmt
         tensor, offset, lanes = self.element(expr.source, expr.indices, expr)
         size = lanes * tensor.dtype.itemsize
+        if lanes > 1 and self.ctx.vtcm_pending:
+            self.vector_load_waits_for_gathers(tensor.alloc, offset, offset + size)
         self._access(self.thread, tensor.alloc, [(offset, offset + size)], False, "load", node)
         values = tensor.alloc.data[offset : offset + size].view(tensor.dtype)
         return values[0] if lanes == 1 else values.copy()
@@ -553,6 +591,8 @@ class Interpreter:
     # -- DMA -----------------------------------------------------------------
 
     def pointer(self, expr) -> Pointer:
+        if isinstance(expr, ir.Call) and expr.op.name == "tirx.reinterpret":
+            return self.pointer(expr.args[0])  # an address as an int32, for vgather/vscatter
         if isinstance(expr, ir.Call) and expr.op.name == "tirx.address_of":
             (arg,) = expr.args
             if isinstance(arg, ir.TensorLoad):
@@ -633,6 +673,75 @@ class Interpreter:
                 f"{len(self.queue)} DMA jobs outstanding at `{_where(stmt)}`; the queue holds "
                 f"{self.queue_capacity - 1}",
             )
+
+    # -- HMX ------------------------------------------------------------------
+    #
+    # An HMX job is an asynchronous actor like a DMA job: it reads its operands
+    # at the push and writes its output at the pop that retires it.
+
+    def exec_hmx(self, call, stmt):
+        if call.op.same_as(hmx.HMX_POP):
+            if not self.ctx.hmx_queue:
+                self._once(
+                    "hmx_pop_empty",
+                    f"hmx_pop at `{_where(stmt)}` has no outstanding HMX job to wait for",
+                    hint="Each hmx_push is popped exactly once, in order.",
+                )
+                return
+            entry = self.ctx.hmx_queue.popleft()
+            for (alloc, s, e), data in zip(entry["out"], entry["payload"]):
+                alloc.data[s:e] = data
+            self.hb.join(self.thread, entry["job"])
+            return
+        if self.ctx.team is not None:
+            raise Unsupported(
+                "hmx_push in a parallel region (llama.cpp drives HMX from one thread)", call
+            )
+        out, act, wt, scales = (self.pointer(a) for a in call.args[:4])
+        nr, nc, nd = (self.eval_int(a) for a in call.args[4:])
+        problems = []
+        if min(nr, nc, nd) <= 0:
+            problems.append(f"tile counts ({nr}, {nc}, {nd}) must be positive")
+        for name, ptr, align in (
+            ("out", out, hmx.TILE_BYTES),
+            ("act", act, hmx.TILE_BYTES),
+            ("wt", wt, hmx.TILE_BYTES),
+            ("scales", scales, 256),
+        ):
+            if ptr.alloc.scope != "global.vtcm":
+                problems.append(f"{name} is {ptr.alloc.name} in {ptr.alloc.scope}, not VTCM")
+            if ptr.offset % align:
+                problems.append(
+                    f"{name} is at byte {ptr.offset} of {ptr.alloc.name}, not {align}-byte aligned"
+                )
+        if problems:
+            self._once("hmx_operand", f"hmx_push at `{_where(stmt)}`: " + "; ".join(problems))
+        nr, nc, nd = max(nr, 0), max(nc, 0), max(nd, 0)
+        job = self.hb.fork(self.thread, "hmx", f"HMX job of {self.thread.name}")
+        tb = hmx.TILE_BYTES
+        spans = {
+            "act": (act, nr * nd * tb),
+            "wt": (wt, nc * nd * tb),
+            "scales": (scales, hmx.SCALES_BYTES),
+        }
+        data = {}
+        for name, (ptr, size) in spans.items():
+            got = self._access(
+                job, ptr.alloc, [(ptr.offset, ptr.offset + size)], False, f"HMX {name} read", stmt
+            )
+            if sum(e - s for s, e in got) != size:
+                raise Unsupported(f"hmx_push {name} leaves its tensor", call)
+            data[name] = ptr.alloc.data[ptr.offset : ptr.offset + size].tobytes()
+        out_span = [(out.offset, out.offset + nr * nc * tb)]
+        out_span = self._access(job, out.alloc, out_span, True, "HMX out write", stmt)
+        result = hmx.compute(data["act"], data["wt"], data["scales"], nr, nc, nd).view(np.uint8)
+        result = result.reshape(-1)
+        payload, outs = [], []
+        for s, e in out_span:
+            outs.append((out.alloc, s, e))
+            payload.append(result[s - out.offset : e - out.offset].copy())
+            out.alloc.initialized[s:e] = True
+        self.ctx.hmx_queue.append({"job": job, "out": outs, "payload": payload, "node": stmt})
 
     def dma_retire(self, entry):
         payload = np.frombuffer(entry["payload"], dtype=np.uint8)
@@ -742,9 +851,16 @@ class Interpreter:
         if name == "tirx.address_of":
             return self.pointer(call)
         if name == "tirx.reinterpret":
-            return self._from_bytes(hvx_sem.raw(self.eval(call.args[0])), call)
-        if dma.is_dma_call(call):
-            raise Unsupported("a DMA call used as a value", call)
+            value = self.eval(call.args[0])
+            if isinstance(value, Pointer):
+                return value  # an address kept as an int32 (the Rt of vgather/vscatter)
+            return self._from_bytes(hvx_sem.raw(value), call)
+        if name == "tirx.hexagon.scatter_release":
+            self.pointer(call.args[0])
+            self.scatter_release()
+            return None
+        if dma.is_dma_call(call) or hmx.is_hmx_call(call):
+            raise Unsupported("a DMA or HMX call used as a value", call)
         if name.startswith(("tirx.hvx.", "tirx.hexagon.")):
             return self.eval_hvx(name.split(".", 2)[2], call)
         raise Unsupported(f"op {name}", call)
@@ -759,6 +875,10 @@ class Interpreter:
             return None
         if short in hvx_sem.STORES:
             return self.hvx_store(call, negate=hvx_sem.STORES[short])
+        if short.startswith("vgather_"):
+            return self.hvx_gather(short, entry, call)
+        if short.startswith("vscatter"):
+            return self.hvx_scatter(short, entry, call)
         supported, missing = hvx_sem.table()
         fn = supported.get(short)
         if fn is None:
@@ -818,6 +938,187 @@ class Interpreter:
             ptr.alloc.data[s:e] = data[s - offset : e - offset]
             ptr.alloc.initialized[s:e] = True
         return None
+
+    # -- gather / scatter ---------------------------------------------------------
+    #
+    # Model (llama.cpp ggml-hexagon, hvx-base.h: "Async: call hvx_gather_sync()
+    # before DMA, HMX, or scalar access"): every vscatter and vgather is an
+    # asynchronous actor of the thread's gather/scatter unit, which runs them in
+    # order.  T.hexagon.scatter_release (llama.cpp's hvx_gather_sync) orders the
+    # thread after all of them.  Besides that, an HVX vector load of a vgather's
+    # destination stalls until that gather is done.  A scatter's bytes land in
+    # memory at the release (or when a later gather runs), so a racy load also
+    # sees stale data.
+
+    def _gather_scatter_operands(self, short, entry, call):
+        args = dict(zip([o.name for o in entry.operands], call.args))
+        elem = 4 if short.endswith(("Vw", "VwV")) else 2
+        base = self.pointer(args["Rt"])
+        region = (self.eval_int(args["Mu"]) | (elem - 1)) & 0xFFFFFFFF
+        align = base.offset - base.offset % elem
+        if "Vvv" in args:  # pair of word offsets, halfword elements: lane 2i+j from v[j].uw[i]
+            words = hvx_sem.lanes(self.eval(args["Vvv"]), "uw")
+            offsets = np.empty(64, dtype=np.int64)
+            offsets[0::2], offsets[1::2] = words[:32], words[32:]
+        else:
+            offsets = hvx_sem.lanes(self.eval(args["Vv"]), "uh" if elem == 2 else "uw").astype(
+                np.int64
+            )
+        if "Qs" in args:
+            q = hvx_sem.pred(self.eval(args["Qs"]))
+        else:
+            q = np.ones(hvx_sem.VBYTES, dtype=bool)
+        mask = q.reshape(-1, elem)[: offsets.size] & (offsets <= region)[:, None]
+        if base.alloc.scope != "global.vtcm":
+            self._once(
+                "gather_scatter_not_vtcm",
+                f"{short} at `{_where(self._stmt)}` addresses {base.alloc.name} in "
+                f"{base.alloc.scope}; the region must be in VTCM",
+            )
+        return args, elem, Pointer(base.alloc, align), offsets, mask
+
+    def hvx_gather(self, short, entry, call):
+        args, elem, base, offsets, mask = self._gather_scatter_operands(short, entry, call)
+        dst = self.pointer(args["Rs"])
+        if dst.alloc.scope != "global.vtcm":
+            self._once(
+                "gather_scatter_not_vtcm",
+                f"{short} at `{_where(self._stmt)}` writes {dst.alloc.name} in "
+                f"{dst.alloc.scope}; the destination must be in VTCM",
+            )
+        dst_off = dst.offset - dst.offset % hvx_sem.VBYTES
+        actor = self.hb.fork(self.thread, "gather", f"vgather of {self.thread.name}")
+        for earlier in self.ctx.vtcm_pending:  # the unit runs earlier operations first
+            self._apply_scatter(earlier)
+            self.hb.join(actor, earlier["actor"])
+        reads, writes, data = [], [], {}
+        for i, off in enumerate(offsets.tolist()):
+            for b in range(elem):
+                if mask[i, b]:
+                    src = base.offset + off + b
+                    reads.append((src, src + 1))
+                    writes.append((dst_off + elem * i + b, dst_off + elem * i + b + 1))
+                    data[writes[-1][0]] = src
+        reads = self._access(actor, base.alloc, _merge(reads), False, "vgather read", self._stmt)
+        writes = self._access(actor, dst.alloc, _merge(writes), True, "vgather write", self._stmt)
+        readable = set()
+        for s, e in reads:
+            readable.update(range(s, e))
+        for s, e in writes:
+            for d in range(s, e):
+                src = data.get(d)
+                if src in readable:
+                    dst.alloc.data[d] = base.alloc.data[src]
+                dst.alloc.initialized[d] = True
+        self.ctx.vtcm_pending.append(
+            {
+                "kind": "vgather",
+                "actor": actor,
+                "alloc": dst.alloc,
+                "writes": writes,
+                "node": self._stmt,
+                "applied": True,
+            }
+        )
+        return None
+
+    def vector_load_waits_for_gathers(self, alloc, lo, hi):
+        """An HVX load of a pending gather's destination stalls until the gather is done."""
+        for entry in self.ctx.vtcm_pending:
+            if entry["kind"] == "vgather" and entry["alloc"] is alloc:
+                if any(s < hi and lo < e for s, e in entry["writes"]):
+                    self.hb.join_own(self.thread, entry["actor"])
+
+    def hvx_scatter(self, short, entry, call):
+        args, elem, base, offsets, mask = self._gather_scatter_operands(short, entry, call)
+        add = short.startswith("vscatteracc")
+        value = hvx_sem.raw(self.eval(args["Vw"]))
+        if add:
+            offsets = offsets - offsets % elem
+        writes, payload, seen = [], [], {}
+        conflict = False
+        for i, off in enumerate(offsets.tolist()):
+            for b in range(elem):
+                if not mask[i, b]:
+                    continue
+                addr = base.offset + off + b
+                if addr in seen and not add:
+                    conflict = True
+                seen[addr] = i
+                writes.append((addr, addr + 1))
+                payload.append((addr, int(value[elem * i + b]), i))
+        if conflict:
+            self._once(
+                "scatter_conflict",
+                f"{short} at `{_where(self._stmt)}` has two lanes with the same offset",
+                hint="Make the offsets distinct, or use the accumulating vscatter (+=).",
+            )
+        actor = self.hb.fork(self.thread, "scatter", f"vscatter of {self.thread.name}")
+        if self.ctx.vtcm_pending:  # the unit completes its operations in order
+            self.hb.join(actor, self.ctx.vtcm_pending[-1]["actor"])
+        merged = _merge(writes)
+        if add:
+            merged = self._access(actor, base.alloc, merged, False, "vscatter+= read", self._stmt)
+        merged = self._access(actor, base.alloc, merged, True, "vscatter write", self._stmt)
+        kept = set()
+        for s, e in merged:
+            kept.update(range(s, e))
+        self.ctx.vtcm_pending.append(
+            {
+                "kind": "vscatter",
+                "actor": actor,
+                "alloc": base.alloc,
+                "payload": [p for p in payload if p[0] in kept],
+                "add": add,
+                "elem": elem,
+                "node": self._stmt,
+                "applied": False,
+            }
+        )
+        return None
+
+    def _apply_scatter(self, entry):
+        if entry.get("applied"):
+            return
+        entry["applied"] = True
+        data = entry["alloc"].data
+        if not entry["add"]:
+            for addr, byte, _ in entry["payload"]:
+                data[addr] = byte
+                entry["alloc"].initialized[addr] = True
+            return
+        # Accumulate element-wise (wrapping), lane by lane.
+        elem = entry["elem"]
+        dtype = np.dtype(np.int16 if elem == 2 else np.int32)
+        lanes_: dict = {}
+        for addr, byte, lane in entry["payload"]:
+            lanes_.setdefault(lane, {})[addr] = byte
+        for parts in lanes_.values():
+            start = min(parts)
+            if len(parts) != elem:
+                continue
+            inc = np.frombuffer(bytes(parts[start + b] for b in range(elem)), dtype=dtype)[0]
+            old = data[start : start + elem].view(dtype)[0]
+            new = np.array([old + inc], dtype=dtype)  # wraps
+            data[start : start + elem] = new.view(np.uint8)
+            entry["alloc"].initialized[start : start + elem] = True
+
+    def scatter_release(self):
+        for entry in self.ctx.vtcm_pending:
+            self._apply_scatter(entry)
+            self.hb.join(self.thread, entry["actor"])
+        self.ctx.vtcm_pending.clear()
+
+
+def _merge(intervals) -> list:
+    """Sort and merge byte intervals."""
+    out: list = []
+    for s, e in sorted(intervals):
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
 
 
 def _who(actor) -> str:

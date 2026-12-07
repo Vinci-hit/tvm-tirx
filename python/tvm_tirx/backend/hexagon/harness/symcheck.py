@@ -314,6 +314,11 @@ class _Walker:
                 return self.expr(e.args[0])
             if name == "tirx.hvx.vmem_QRIV" or name.startswith("tirx.hvx.vmem_"):
                 self.vmem_store(e)
+            if name in ("tirx.hexagon.hmx_push", "tirx.hexagon.hmx_pop"):
+                raise _Unsupported(f"{name}: the HMX queue is checked by the interpreter only")
+            if name.startswith(("tirx.hvx.vgather", "tirx.hvx.vscatter")):
+                # Data-dependent addresses: bounds are checked per run by the interpreter.
+                raise _Unsupported(f"{name}: gather/scatter addresses come from vector data")
             if str(e.ty.dtype) == "bool":
                 return _fresh_bool("call"), True
             return self.fresh("call"), True

@@ -29,15 +29,18 @@
  * - dma_push / dma_pop / dma_wait in worker i use ctx->dma[i], the queue
  *   llama.cpp's own ops use on that thread; outside a parallel region they
  *   use ctx->dma[0];
- * - global.vtcm tensors live in [ctx->vtcm_base, ctx->vtcm_base + vtcm_size).
+ * - global.vtcm tensors live in [ctx->vtcm_base, ctx->vtcm_base + vtcm_size);
+ * - hmx_push / hmx_pop go to ctx->hmx_queue, whose thread holds the HMX lock.
  *
  * Status: builds only with the Hexagon SDK and llama.cpp's htp headers (link
  * it into libggml-htp next to tirx_hexagon_dma.c). Not run on a device yet.
  */
 #include <stdint.h>
 
+#include "hmx-queue.h"
 #include "htp-ctx.h"
 #include "tirx_hexagon_dma.h"
+#include "tirx_hexagon_hmx.h"
 #include "tirx_hexagon_parallel.h"
 #include "tirx_hexagon_vtcm.h"
 #include "work-queue.h"
@@ -71,6 +74,17 @@ static int run_on_work_queue(void* pool, tirx_hexagon_job_fn job, void* data, un
   return work_queue_run((work_queue_t)pool, trampoline, &t, n) ? 0 : -1;
 }
 
+static void hmx_worker(const htp_thread_t* th, void* data) {
+  (void)th;
+  tirx_hexagon_hmx_run((const tirx_hexagon_hmx_job*)data);
+}
+
+static int hmx_submit(void* queue, tirx_hexagon_hmx_job* job) {
+  return hmx_queue_push((hmx_queue_t)queue, hmx_queue_make_desc(hmx_worker, job)) ? 0 : -1;
+}
+
+static void hmx_wait(void* queue) { (void)hmx_queue_pop((hmx_queue_t)queue); }
+
 void tirx_hexagon_llamacpp_bind(struct htp_context* ctx) {
   tirx_hexagon_parallel_bind(run_on_work_queue, ctx->hvx_queue, ctx->n_threads);
   if (&__TVMBackendParallelLaunch != NULL)
@@ -80,9 +94,11 @@ void tirx_hexagon_llamacpp_bind(struct htp_context* ctx) {
   }
   tirx_hexagon_vtcm_bind(ctx->vtcm_base, (uint32_t)ctx->vtcm_size);
   tirx_hexagon_dma_bind(ctx->dma[0]);
+  if (ctx->hmx_queue != NULL) tirx_hexagon_hmx_bind(hmx_submit, hmx_wait, ctx->hmx_queue);
 }
 
 void tirx_hexagon_llamacpp_unbind(void) {
+  tirx_hexagon_hmx_bind(NULL, NULL, NULL);
   tirx_hexagon_dma_unbind();
   tirx_hexagon_vtcm_unbind();
   tirx_hexagon_parallel_bind(NULL, NULL, 0);

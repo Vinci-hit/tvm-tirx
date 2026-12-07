@@ -36,7 +36,19 @@ Usage::
 HVX intrinsics (``T.hvx.*``) are executed with the semantics in
 :mod:`.hvx_sem`, derived from the assembly syntax column of the instruction
 table; vector stores (``vmem``) are checked for 128-byte alignment and go
-through the race model like any other access.
+through the race model like any other access.  Rows the syntax column
+cannot express (vdmpy/vmpa/vtmpy, vlut, vcvt, f8/bf16, ...) are hand-written
+in :mod:`.hvx_sem_hand`.  Lane orders are taken from the HVX reference and
+have not been checked against hexagon-sim or hardware.
+
+``vgather``/``vscatter`` run as asynchronous actors in VTCM: their bytes land
+at ``T.hexagon.scatter_release`` (or when a later gather drains them), and
+only a vector load of a gather's destination waits for it, so a scalar read,
+DMA or HMX of that data without a release is reported as a race.
+
+HMX matrix jobs (``T.hexagon.hmx_push`` / ``hmx_pop``) are async actors too:
+the job reads its VTCM tiles at the push and writes the output tiles at the
+matching pop; see :mod:`tvm_tirx.backend.hexagon.hmx` for the tile layout.
 
 Hardware threads: ``T.parallel_launch`` / ``T.parallel`` loops run on a team
 of threads (``num-cores`` of the target, 6 on SM8750), each with its own DMA

@@ -33,3 +33,6 @@ Functions
    dma_pop
    dma_flush
    dma_wait
+   scatter_release
+   hmx_push
+   hmx_pop

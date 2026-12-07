@@ -28,14 +28,18 @@ from tvm_tirx.script.ir_builder.base import auto_emit_void_call as _auto_emit_vo
 class HexagonNamespace:
     """The Hexagon intrinsics submodule.
 
-    It holds the DMA queue ops and, from the instruction table, the scalar cache
-    and prefetch instructions, such as ``T.hexagon.l2fetch_AP``.
+    It holds the DMA queue ops, the scatter release, the HMX queue ops and, from
+    the instruction table, the scalar cache and prefetch instructions, such as
+    ``T.hexagon.l2fetch_AP``.
     """
 
     dma_push = staticmethod(_auto_emit_void_call(_hexagon_op.dma_push))
     dma_pop = staticmethod(_auto_emit_void_call(_hexagon_op.dma_pop))
     dma_flush = staticmethod(_auto_emit_void_call(_hexagon_op.dma_flush))
     dma_wait = staticmethod(_auto_emit_void_call(_hexagon_op.dma_wait))
+    scatter_release = staticmethod(_auto_emit_void_call(_hexagon_op.scatter_release))
+    hmx_push = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_push))
+    hmx_pop = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_pop))
 
     def __getattr__(self, name: str):
         if name.startswith("_"):

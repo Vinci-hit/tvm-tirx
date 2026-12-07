@@ -57,6 +57,20 @@ FINDING_KINDS = {
         "an aligned HVX store (vmem) uses an address that is not 128-aligned",
     ),
     "uninitialized_read": ("review", "a read of memory that nothing has written"),
+    # HMX queue.
+    "hmx_pop_empty": ("error", "hmx_pop with no outstanding HMX job"),
+    "hmx_outstanding_at_exit": ("error", "HMX jobs still outstanding when the thread finishes"),
+    "hmx_operand": ("error", "an hmx_push operand is not in VTCM, misaligned, or empty"),
+    # HVX gather/scatter.
+    "gather_scatter_not_vtcm": ("error", "a vgather or vscatter region is not in VTCM"),
+    "scatter_conflict": (
+        "error",
+        "two lanes of one vscatter write the same bytes; which one wins is undefined",
+    ),
+    "scatter_unreleased": (
+        "error",
+        "vscatter/vgather still outstanding when the thread finishes (no scatter_release)",
+    ),
     # Numerics.
     "mismatch": ("error", "an output differs from the reference"),
     "assert_failed": ("error", "an AssertStmt in the kernel failed"),

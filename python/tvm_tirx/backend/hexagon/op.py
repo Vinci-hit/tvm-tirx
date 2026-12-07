@@ -14,9 +14,12 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Hexagon-owned TIR intrinsic builders: the per-thread DMA queue.
+"""Hexagon-owned TIR intrinsic builders: the DMA queue, the scatter release and the HMX queue.
 
-See :mod:`tvm_tirx.backend.hexagon.dma` for the semantics and event model.
+See :mod:`tvm_tirx.backend.hexagon.dma` for the semantics and event model of the DMA
+queue.  ``scatter_release(addr)`` waits for the calling thread's outstanding HVX scatters
+(``T.hvx.vscatter_*``) to VTCM, so later vector loads see their data.  ``hmx_push`` /
+``hmx_pop`` queue fp16 tile matmuls on the HMX unit; see :mod:`tvm_tirx.backend.hexagon.hmx`.
 """
 
 from __future__ import annotations
@@ -28,5 +31,16 @@ dma_push = _make_op_api(Op.get("tirx.hexagon.dma_push"), __name__)
 dma_pop = _make_op_api(Op.get("tirx.hexagon.dma_pop"), __name__)
 dma_flush = _make_op_api(Op.get("tirx.hexagon.dma_flush"), __name__)
 dma_wait = _make_op_api(Op.get("tirx.hexagon.dma_wait"), __name__)
+scatter_release = _make_op_api(Op.get("tirx.hexagon.scatter_release"), __name__)
+hmx_push = _make_op_api(Op.get("tirx.hexagon.hmx_push"), __name__)
+hmx_pop = _make_op_api(Op.get("tirx.hexagon.hmx_pop"), __name__)
 
-__all__ = ["dma_flush", "dma_pop", "dma_push", "dma_wait"]
+__all__ = [
+    "dma_flush",
+    "dma_pop",
+    "dma_push",
+    "dma_wait",
+    "hmx_pop",
+    "hmx_push",
+    "scatter_release",
+]
