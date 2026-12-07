@@ -24,7 +24,9 @@ operation, the element type of every operand (``.b .ub .h .uh .w .uw .hf .sf
 predicate (``Q``) or a scalar (``R``), and the modifiers (``:sat``, ``:rnd``,
 ``:<<1``).  :func:`semantics_for` parses that and builds a numpy function; a
 small table of hand-written functions covers data movement (``valign``,
-``vmux``, ``vshuffe``...) and stores.
+``vmux``, ``vshuffe``...) and stores, and :mod:`.hvx_sem_hand` covers the
+instructions whose syntax does not say how lanes combine (``vdmpy``, ``vlut``,
+``vcvt``, f8, bf16...).
 
 Conventions (from the Hexagon V79 HVX Programmer's Reference):
 
@@ -69,14 +71,10 @@ ELEM = {
     "qf32": np.dtype(np.float32),
 }
 
-#: Groups of instructions that have no semantics yet, and why.
+#: Groups of instructions that have no value semantics here, and why.
 SKIPPED_GROUPS = {
-    "f8, bf": "8-bit float and bfloat16 formats",
-    "vgather, vscatter": "asynchronous VTCM gather/scatter; needs actors in the event model",
-    "vdmpy, vtmpy, vmpa, v6mpy, vdsad, vrsad": "multi-tap reductions",
-    "vlut, vdelta, vrdelta, W_vdeal_VVR, W_vshuff_VVR": "permute networks",
-    "vcvt": "rounding of the vcvt family is not pinned down yet; use the '=' conversions",
-    "vmpye, vmpyo, vmpyie, vmpyieo": "split-halfword multiplies",
+    "vgather, vscatter": "executed by the interpreter as asynchronous VTCM operations",
+    "vgetqfext, vsetqfext, vmerge": "the qfloat extension bits are not modeled",
     "dczeroa, dcinva": "cache operations that change memory values",
 }
 
@@ -673,13 +671,29 @@ STORES = {
 #: The model has no caches, so clean (write-back) operations change nothing either.
 NO_EFFECT = {"dcfetch_A", "l2fetch_AR", "l2fetch_AP", "dccleana_A", "dccleaninva_A"}
 
-_SKIP_OPS = {"vcvt", "vcvt2", "vmpye", "vmpyo", "vmpyie", "vmpyieo", "vadd_vclb"}
+_SKIP_OPS = {
+    "vcvt",
+    "vcvt2",
+    "vmpye",
+    "vmpyo",
+    "vmpyie",
+    "vmpyieo",
+    "vadd_vclb",
+}  # see hvx_sem_hand
 
 
 def semantics_for(entry) -> Callable:
     """A numpy function computing ``entry``'s result bytes/lanes, or raise NoSemantics."""
     if entry.name in HANDWRITTEN:
         return HANDWRITTEN[entry.name]
+    from . import hvx_sem_hand  # pylint: disable=import-outside-toplevel
+
+    if entry.name in hvx_sem_hand.TABLE:
+        return hvx_sem_hand.TABLE[entry.name]
+    if entry.name in hvx_sem_hand.UNMODELED:
+        raise NoSemantics(hvx_sem_hand.UNMODELED[entry.name])
+    if entry.name.startswith(("vgather", "vscatter")):
+        raise NoSemantics("gather/scatter are executed by the interpreter, not as values")
     if ".f8" in entry.syntax or ".bf" in entry.syntax or "vclb" in entry.syntax:
         raise NoSemantics("f8/bf16 formats")
     if ":carry" in entry.syntax:
