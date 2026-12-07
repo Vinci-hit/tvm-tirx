@@ -945,7 +945,9 @@ class _Checker:
         total = z3.IntVal(0)
         for tensor in self.walker.tensors.values():
             if tensor.scope == "global.vtcm":
-                total = total + tensor.nbytes * (self.num_threads if tensor.threaded else 1)
+                # Each tensor sits at a 128-byte aligned offset of the arena (codegen).
+                padded = (tensor.nbytes + 127) / 128 * 128
+                total = total + padded * (self.num_threads if tensor.threaded else 1)
         res, model = self.solve(total > self.vtcm_capacity)
         if res == z3.sat:
             self.fail(

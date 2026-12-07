@@ -246,7 +246,8 @@ class Interpreter:
         alloc = Allocation(len(self.allocs), name, scope, nbytes, data, initialized)
         self.allocs.append(alloc)
         if scope == "global.vtcm":
-            self.vtcm_used += nbytes
+            # The code generator puts each VTCM tensor at a 128-byte aligned offset.
+            self.vtcm_used += -(-nbytes // 128) * 128
             if self.vtcm_used > self.vtcm_capacity:
                 self.report.add(
                     "vtcm_capacity",
