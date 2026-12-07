@@ -69,3 +69,14 @@ void* tirx_hexagon_vtcm_worker(uint32_t offset, uint32_t per_worker, int32_t tas
   }
   return base + offset + (uint64_t)per_worker * (uint64_t)task_id;
 }
+
+void tirx_hexagon_scatter_release(void* addr) {
+#if defined(__hexagon__) && defined(__HVX__)
+  __asm__ __volatile__(
+      "vmem(%0+#0):scatter_release\n"
+      "v0 = vmem(%0+#0)\n" ::"r"(addr)
+      : "v0", "memory");
+#else
+  (void)addr;
+#endif
+}

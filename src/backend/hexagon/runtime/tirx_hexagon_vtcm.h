@@ -70,6 +70,14 @@ void* tirx_hexagon_vtcm_acquire(uint32_t nbytes);
 void* tirx_hexagon_vtcm_worker(uint32_t offset, uint32_t per_worker, int32_t task_id,
                                const TVMParallelGroupEnv* penv);
 
+/*!
+ * \brief Lowered tirx.hexagon.scatter_release: wait for the calling thread's
+ *        outstanding HVX scatters, using the scatter-release store at addr and
+ *        a vector load of addr that stalls until it completes. A no-op when not
+ *        built for Hexagon HVX (host unit tests).
+ */
+void tirx_hexagon_scatter_release(void* addr);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
