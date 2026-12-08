@@ -21,6 +21,7 @@
  * \file tvm/sym/analyzer.cc
  */
 #include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/prim/expr.h>
@@ -171,12 +172,44 @@ PrimExpr PredicateTruth(const PrimExpr& expression) {
     return expression != IntImm(expression.ty(), 0);
   return expression;
 }
+
+// A binding fact is a substitution: every later expression that names the variable
+// is simplified with the value in its place. That is how index arithmetic folds.
+// A float, or an intrinsic's vector result, gains nothing from it, and when such
+// values feed each other the substitution copies every shared operand: d bindings
+// that each read their predecessor twice grow to 2^d nodes, so a long vector kernel
+// (a reduction tree feeding exp) never finishes simplifying. Like TVM's
+// CanInlineLetStmt, only constants, variables and integer values are facts, and an
+// integer vector only while it is index arithmetic (ramps and broadcasts over
+// scalars such as vscale()), not the result of a vector-valued call.
+bool IsIndexBinding(const PrimExpr& value) {
+  if (prim::IsConstNumber(value) || value.as<PrimVar>()) return true;
+  auto ty = value.ty();
+  if (!ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt, DLDataTypeCode::kDLBool))
+    return false;
+  if (ty.IsScalar()) return true;
+  bool vector_call = false;
+  ffi::StructuralVisit(
+      value,
+      [&](const CallObj* call,
+          ffi::StructuralVisitorObj* visitor) -> ffi::Expected<ffi::Optional<ffi::VisitInterrupt>> {
+        const auto* call_ty = call->ExprObj::ty.as<PrimTypeObj>();
+        if (call_ty && static_cast<int16_t>(call_ty->dtype.lanes) == 1) {
+          return visitor->DefaultVisitExpected(call);
+        }
+        vector_call = true;
+        return ffi::VisitInterrupt();
+      },
+      [](const TypeObj*, ffi::StructuralVisitorObj*)
+          -> ffi::Expected<ffi::Optional<ffi::VisitInterrupt>> { return std::nullopt; });
+  return !vector_call;
+}
 }  // namespace
 
 void AnalyzerObj::IngestConstraint(const Constraint& fact) {
   if (const auto* binding = fact.as<BindingConstraintObj>()) {
     // A captured mutable load is data, not an enduring substitution to a future load.
-    if (SideEffect(binding->value) <= CallEffectKind::kPure)
+    if (IsIndexBinding(binding->value) && SideEffect(binding->value) <= CallEffectKind::kPure)
       IngestBinding(binding->var, binding->value);
   } else if (const auto* range = fact.as<RangeConstraintObj>()) {
     if (SideEffect(range->range->begin) <= CallEffectKind::kPure &&

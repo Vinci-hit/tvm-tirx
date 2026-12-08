@@ -398,48 +398,53 @@ def test_f16_round_trip_and_widening_order():
     assert report.verdict == "clean", report.format()
 
 
-# -- the lagged stream ---------------------------------------------------------------
+# -- the staged stream ---------------------------------------------------------------
 
 
-def make_lagged_kernel(rows, depth=2, workers=2, block=2):
-    """Y = 2X + 1 through a lagged stream: compute(t) leaves X + 1 in a scratch
-    pair, finish(t) adds X once more, one iteration later."""
+def make_staged_kernel(rows, depth=3, workers=2, block=2):
+    """Y = 4X + 3 through a three-stage stream: stage 0 leaves X + 1 in a scratch
+    pair, stage 1 adds X, stage 2 doubles and adds 1, each one iteration later."""
 
     @hxl.kernel()
-    def lagged(X: hxl.Tensor((rows, 32), F32), Y: hxl.Tensor((rows, 32), F32)):
+    def staged(X: hxl.Tensor((rows, 32), F32), Y: hxl.Tensor((rows, 32), F32)):
         hxl.device_entry(workers=workers)
         blocks = hi.row_blocks(rows, block)
         xs = hxl.vtcm((block, 32), F32, stages=depth)
         ys = hxl.vtcm((block, 32), F32, stages=depth)
-        mid = hxl.vtcm((block, 32), F32, stages=2)
+        mid = hxl.vtcm((block, 32), F32, stages=2)  # stage 0 of t + 1 runs before stage 1 of t
+        one = hi.splat_f32(1.0)
 
-        def compute(t, ins, outs):
+        def plus_one(t, ins, outs):
             with hxl.serial(blocks.nrows(t)) as r:
-                one = hi.splat_f32(1.0)
                 hi.row_map(lambda v: hi.add_f32(v, one), mid[t % 2][r], [ins[0][r]])
 
-        def finish(t, ins, outs):  # ins[0] is still task t's input: its refill waits
+        def plus_x(t, ins, outs):  # ins[0] is still task t's input: its refill waits
             with hxl.serial(blocks.nrows(t)) as r:
                 hi.row_map(hi.add_f32, outs[0][r], [mid[t % 2][r], ins[0][r]])
 
+        def twice_plus_one(t, ins, outs):
+            with hxl.serial(blocks.nrows(t)) as r:
+                hi.row_map(lambda v: hi.add_f32(hi.add_f32(v, v), one), outs[0][r], [outs[0][r]])
+
+        stages = [plus_one, plus_x, twice_plus_one][: min(depth, 3)]
         hxl.stream(
             blocks.count,
             loads=[(xs, blocks.of(X))],
             stores=[(ys, blocks.of(Y))],
-            compute=compute,
-            finish=finish,
+            stages=stages,
             depth=depth,
         )
 
-    return lagged
+    return staged
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 5, 9])
 @pytest.mark.parametrize("depth", [2, 3])
-def test_lagged_stream_is_clean_for_any_task_count(rows, depth):
+def test_staged_stream_is_clean_for_any_task_count(rows, depth):
     x = np.random.default_rng(rows).standard_normal((rows, 32)).astype(np.float32)
-    report = make_lagged_kernel(rows, depth).check(
-        {"X": x, "Y": np.zeros_like(x)}, {"Y": 2 * x + 1}, rtol=1e-6, atol=1e-6
+    want = 2 * x + 1 if depth == 2 else 4 * x + 3
+    report = make_staged_kernel(rows, depth).check(
+        {"X": x, "Y": np.zeros_like(x)}, {"Y": want}, rtol=1e-6, atol=1e-6
     )
     assert report.verdict == "clean", report.format()
 
@@ -449,14 +454,14 @@ def trace_stream(**options):
     def misuse(X: hxl.Tensor((4, 32), F32)):
         hxl.device_entry(workers=1)
         xs = hxl.vtcm((1, 32), F32, stages=2)
-        hxl.stream(4, loads=[(xs, lambda t: hxl.rows(X, t, 1))], compute=lambda *_: None, **options)
+        hxl.stream(4, loads=[(xs, lambda t: hxl.rows(X, t, 1))], **options)
 
 
-def test_lagged_stream_options_are_checked():
+def test_staged_stream_options_are_checked():
     with pytest.raises(ValueError, match="depth >= 2"):
-        trace_stream(finish=lambda *_: None, depth=1)
-    with pytest.raises(ValueError, match="retire needs finish"):
-        trace_stream(retire=hxl.hexagon.hmx_pop)
+        trace_stream(stages=[lambda *_: None] * 2, depth=1)
+    with pytest.raises(ValueError, match="either compute= or stages="):
+        trace_stream(compute=lambda *_: None, stages=[lambda *_: None])
 
 
 # -- HMX tiles and jobs ----------------------------------------------------------------
@@ -492,13 +497,72 @@ def test_tiles_from_rows_is_the_hmx_tile_layout():
     assert report.verdict == "clean", report.format()
 
 
+def test_f16_rows_to_tiles_natural_and_transposed():
+    from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
+
+    rt, ct = 2, 4  # a 64 x 128 f16 matrix
+
+    @hxl.kernel()
+    def f16_tiles(
+        X: hxl.Tensor((32 * rt, 32 * ct), "float16"),
+        Tt: hxl.Tensor((rt * ct, 1024), "float16"),
+        Tn: hxl.Tensor((rt * ct, 1024), "float16"),
+    ):
+        hxl.device_entry(workers=1)
+        xv = hxl.vtcm((32 * rt, 32 * ct), "float16")
+        tt, tn = hxl.hmx_tiles(rt * ct), hxl.hmx_tiles(rt * ct)
+        hi.copy(hxl.rows(xv, 0, 32 * rt), hxl.rows(X, 0, 32 * rt))
+        hi.tiles_from_rows(tt, xv, rt, ct, transpose=True)
+        hi.tiles_from_rows(tn, xv, rt, ct, index=lambda r, c: c * rt + r)  # column major
+        hi.copy(hxl.rows(Tt, 0, rt * ct), hxl.rows(tt, 0, rt * ct))
+        hi.copy(hxl.rows(Tn, 0, rt * ct), hxl.rows(tn, 0, rt * ct))
+
+    x = np.random.default_rng(0).standard_normal((32 * rt, 32 * ct)).astype(np.float16)
+    block = lambda r, c: x[32 * r : 32 * r + 32, 32 * c : 32 * c + 32]  # noqa: E731
+    want_t = np.stack([hmx.to_tile(block(r, c).T) for r in range(rt) for c in range(ct)])
+    want_n = np.stack([hmx.to_tile(block(r, c)) for c in range(ct) for r in range(rt)])
+    zeros = np.zeros((rt * ct, 1024), np.float16)
+    report = f16_tiles.check(
+        {"X": x, "Tt": zeros, "Tn": zeros}, {"Tt": want_t, "Tn": want_n}, rtol=0, atol=0
+    )
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize("fmt", ["q4_0", "q8_0"])
+def test_dequant_tile_is_the_hmx_weight_tile(fmt):
+    from tvm_tirx.backend.hexagon import hmx, quant  # pylint: disable=import-outside-toplevel
+
+    n, k = 64, 64
+    count, size = (n // 32) * (k // 32), quant.TILE_BYTES[fmt]
+    d, q = quant.quantize(np.random.default_rng(3).standard_normal((n, k)), fmt)
+
+    @hxl.kernel()
+    def dequant(Wq: hxl.Tensor((count, size), "uint8"), W16: hxl.Tensor((count, 1024), "float16")):
+        hxl.device_entry(workers=1)
+        src, dst = hxl.vtcm((count, size), "uint8"), hxl.hmx_tiles(count)
+        hi.copy(hxl.rows(src, 0, count), hxl.rows(Wq, 0, count))
+        with hxl.serial(count) as i:
+            hi.dequant_tile(dst, i, src, i, fmt)
+        hi.copy(hxl.rows(W16, 0, count), hxl.rows(dst, 0, count))
+
+    # Weight tile (c, b) is block (b, c) of W^T: rows are k, columns the outputs n.
+    want = hmx.tiles_from_matrix(quant.dequantize(d, q).T, transpose=True)
+    report = dequant.check(
+        {"Wq": quant.tiles(d, q, fmt), "W16": np.zeros((count, 1024), np.float16)},
+        {"W16": want},
+        rtol=0,
+        atol=0,
+    )
+    assert report.verdict == "clean", report.format()
+
+
 def make_hmx_chain(schedule):
     """Three one-tile HMX jobs ``A @ W[t]`` streamed through VTCM.
 
     ``sync`` waits for each job in ``compute``; ``pipelined`` overlaps job ``t``
     with copying out job ``t - 1``; the other two are that pipeline with a bug.
     """
-    lagged = schedule != "sync"
+    staged = schedule != "sync"
     out_stages = 1 if schedule in ("sync", "one_out_buffer") else 2
 
     @hxl.kernel()
@@ -520,21 +584,24 @@ def make_hmx_chain(schedule):
             with hxl.serial(16) as p:
                 outs[0].vstore(0, 64 * p, out[t % out_stages].vload(0, 64 * p))
 
-        def compute(t, ins, outs):
+        def start(t, ins, outs):
             tiles = (out[t % out_stages].ptr(0, 0), act.ptr(0, 0), ins[0].ptr(0, 0), scales.ptr(0))
-            if lagged:
+            if staged:
                 hxl.hexagon.hmx_push(*tiles, 1, 1, 1)
             else:
                 hi.hmx_matmul(*tiles, 1, 1, 1)
                 copy_out(t, ins, outs)
 
+        def finish(t, ins, outs):
+            if schedule != "no_pop":
+                hxl.hexagon.hmx_pop()
+            copy_out(t, ins, outs)
+
         hxl.stream(
             3,
             loads=[(w, lambda t: hxl.rows(Wt, t, 1))],
             stores=[(y, lambda t: hxl.rows(Y, t, 1))],
-            compute=compute,
-            finish=copy_out if lagged else None,
-            retire=hxl.hexagon.hmx_pop if schedule in ("pipelined", "one_out_buffer") else None,
+            stages=[start, finish] if staged else [start],
         )
 
     return hmx_chain
@@ -563,7 +630,7 @@ def test_hmx_jobs_in_a_stream_are_clean(schedule):
     assert report.verdict == "clean", report.format()
 
 
-def test_one_hmx_out_buffer_in_a_lagged_stream_is_a_race():
+def test_one_hmx_out_buffer_in_a_staged_stream_is_a_race():
     # Job t overwrites the tiles finish(t - 1) is still copying.  The interpreter
     # lands HMX output at the pop, so the values even come out right: only the
     # happens-before check sees it.
@@ -572,8 +639,8 @@ def test_one_hmx_out_buffer_in_a_lagged_stream_is_a_race():
     assert "mismatch" not in kinds(report), report.format()
 
 
-def test_a_lagged_hmx_stream_without_retire_is_caught():
-    report = hmx_chain_check("no_retire")
+def test_a_staged_hmx_stream_without_its_pop_is_caught():
+    report = hmx_chain_check("no_pop")
     assert "hmx_outstanding_at_exit" in kinds(report), report.format()
 
 

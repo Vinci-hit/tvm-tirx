@@ -31,7 +31,10 @@ ggml's convention: ``W`` is ``N x K`` (weights, ``src0``), ``X`` is ``M x K``
 arrive pre-tiled (the host repack, ``htp-repack.cpp``) and stream through VTCM
 a chunk of ``nc`` column tiles at a time.  Each chunk is one HMX job; HVX
 turns the output tiles of job ``t - 1`` back into f32 rows of ``Y`` while HMX
-runs job ``t``, and the weight DMA of the next chunk overlaps both.
+runs job ``t``, and the weight DMA of the next chunk overlaps both.  Quantized
+weights (``Q4_0`` / ``Q8_0`` in llama.cpp's tiled format) stream the same way
+and HVX dequantizes each chunk into fp16 tiles before its job starts, while
+HMX still runs the previous one.
 """
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
@@ -39,6 +42,7 @@ runs job ``t``, and the weight DMA of the next chunk overlaps both.
 import numpy as np
 
 import tvm_tirx.backend.hexagon.lite as hxl
+from tvm_tirx.backend.hexagon import quant
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 
@@ -81,28 +85,50 @@ def make_kernel(m: int, n: int, k: int, *, nb: int = 8, workers: int = 6):
 TILE = 32
 
 
-def make_hmx_kernel(m: int, n: int, k: int, *, nc: int = 2, depth: int = 2):
-    """``Y (m x n) = X (m x k) @ W (n x k)^T`` on HMX: f32 activations, fp16 weights.
+WEIGHTS = ("f16", *quant.FORMATS)
 
-    ``Wt`` is ``W`` pre-tiled by the host (:func:`hmx_inputs`): ``n/32 x k/32``
-    tiles, column tile major.  ``m`` is padded up to whole 32-row tiles with
-    zero rows; ``k`` and ``n`` must be multiples of 32 (``n`` of ``32 * nc``).
-    One HVX thread drives HMX (the harness does not model HMX in a team yet).
 
-    The chunk loop is a lagged ``hxl.stream``: ``compute(t)`` pushes HMX job
-    ``t`` into output buffer ``t % 2`` and returns at once; ``retire`` pops job
-    ``t - 1`` and ``finish(t - 1)`` converts its tiles while job ``t`` runs.
+def make_hmx_kernel(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    weights: str = "f16",
+    nc: int = 2,
+    depth: int = 2,
+    w16_stages: int = 2,
+):
+    """``Y (m x n) = X (m x k) @ W (n x k)^T`` on HMX: f32 activations, fp16 or quantized weights.
+
+    ``Wt`` is ``W`` tiled by the host (:func:`hmx_inputs`): ``n/32 x k/32``
+    tiles, column tile major, either fp16 tiles in HMX layout (``weights="f16"``)
+    or llama.cpp's ``q4_0`` / ``q8_0`` tiles (``hexagon.quant``).  ``m`` is
+    padded up to whole 32-row tiles with zero rows; ``k`` and ``n`` must be
+    multiples of 32 (``n`` of ``32 * nc``).  One HVX thread drives HMX (the
+    harness does not model HMX in a team yet).
+
+    The chunk loop is a two-stage ``hxl.stream``: stage 0 of chunk ``t``
+    dequantizes its weights into fp16 tiles ``w16[t % 2]`` (quantized weights
+    only), then pushes HMX job ``t`` into output buffer ``t % 2`` and returns at
+    once; stage 1 runs one iteration later, after job ``t + 1`` has started: it
+    pops job ``t`` and converts its tiles while HMX computes the next chunk.  So
+    HMX job ``t - 1`` runs under the dequantization of chunk ``t`` and job ``t``
+    under the conversion of chunk ``t - 1``.  ``w16_stages=1`` plants the bug of
+    one dequant buffer (the harness reports it).
     """
+    if weights not in WEIGHTS:
+        raise ValueError(f"unknown weights {weights!r}; expected one of {WEIGHTS}")
     if k % TILE or n % (TILE * nc):
         raise ValueError(f"k={k} must be a multiple of 32 and n={n} of {TILE * nc}")
     mt, kt, n_chunks = -(-m // TILE), k // TILE, n // (TILE * nc)
+    quantized = weights != "f16"
+    if quantized:
+        w_type = hxl.Tensor((n // TILE * kt, quant.TILE_BYTES[weights]), "uint8")
+    else:
+        w_type = hxl.Tensor((n // TILE * kt, 1024), "float16")
 
     @hxl.kernel()
-    def matmul_hmx(
-        Wt: hxl.Tensor((n // TILE * kt, 1024), "float16"),
-        X: hxl.Tensor((m, k), "float32"),
-        Y: hxl.Tensor((m, n), "float32"),
-    ):
+    def matmul_hmx(Wt: w_type, X: hxl.Tensor((m, k), "float32"), Y: hxl.Tensor((m, n), "float32")):
         hxl.device_entry(workers=1)
         # Activations: DDR -> VTCM rows (zero padding rows) -> fp16 tiles [r][d].
         x_rows = hxl.vtcm((mt * TILE, k), "float32", name="x_rows")
@@ -115,54 +141,79 @@ def make_hmx_kernel(m: int, n: int, k: int, *, nc: int = 2, depth: int = 2):
         scales = hxl.vtcm((128,), "float16", name="scales", align=256)
         hi.hmx_scales(scales)
 
-        w_slots = hxl.hmx_tiles(nc * kt, stages=depth, name="w")
+        if quantized:
+            w_slots = hxl.vtcm(
+                (nc * kt, quant.TILE_BYTES[weights]), "uint8", stages=depth, name="wq"
+            )
+            w16 = hxl.hmx_tiles(nc * kt, stages=w16_stages, name="w16")  # job t reads w16[t % 2]
+        else:
+            w_slots = hxl.hmx_tiles(nc * kt, stages=depth, name="w")
         y_slots = hxl.vtcm((mt * TILE, nc * TILE), "float32", stages=depth, name="y")
         out = hxl.hmx_tiles(mt * nc, stages=2, name="out")  # job t writes out[t % 2]
 
-        def compute(t, ins, outs):  # start HMX job t
+        def start(t, ins, outs):  # stage 0: (dequantize, then) start HMX job t
             w = ins[0]
+            if quantized:
+                w = w16[t % w16_stages]
+                with hxl.serial(nc * kt) as i:
+                    hi.dequant_tile(w, i, ins[0], i, weights)
             hxl.hexagon.hmx_push(
                 out[t % 2].ptr(0, 0), act.ptr(0, 0), w.ptr(0, 0), scales.ptr(0), mt, nc, kt
             )
 
-        def finish(t, ins, outs):  # job t is retired: its fp16 tiles -> f32 rows
+        def finish(t, ins, outs):  # stage 1, one iteration later: job t's tiles -> f32 rows
+            hxl.hexagon.hmx_pop()
             hi.rows_from_tiles(outs[0], out[t % 2], mt, nc)
 
         hxl.stream(
             n_chunks,
             loads=[(w_slots, lambda t: hxl.rows(Wt, t * nc * kt, nc * kt))],
             stores=[(y_slots, lambda t: hxl.rows(Y, 0, m, cols=(t * nc * TILE, nc * TILE)))],
-            compute=compute,
-            finish=finish,
-            retire=hxl.hexagon.hmx_pop,
+            stages=[start, finish],
             depth=depth,
         )
 
     return matmul_hmx
 
 
-def hmx_inputs(m: int, n: int, k: int, seed: int = 0):
-    """Inputs of :func:`make_hmx_kernel`: ``W`` as fp16 and pre-tiled, as the host repacks it."""
+def hmx_inputs(m: int, n: int, k: int, seed: int = 0, *, weights: str = "f16"):
+    """Inputs of :func:`make_hmx_kernel`: ``W`` tiled as the host repacks it.
+
+    ``weights="f16"``: fp16 tiles in HMX layout; ``"q4_0"`` / ``"q8_0"``: ``W``
+    quantized with ggml's reference quantizer, in llama.cpp's tiled format.
+    """
     from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
 
     rng = np.random.default_rng(seed)
-    w = rng.standard_normal((n, k)).astype(np.float16)
+    w = rng.standard_normal((n, k))
+    if weights == "f16":
+        wt = hmx.tiles_from_matrix(w.astype(np.float16).T, transpose=True)
+    else:
+        wt = quant.tiles(*quant.quantize(w, weights), weights)
     return {
-        "Wt": hmx.tiles_from_matrix(w.T, transpose=True),
+        "Wt": wt,
         "X": rng.standard_normal((m, k)).astype(np.float32),
         "Y": np.zeros((m, n), np.float32),
     }
 
 
-def hmx_reference(Wt, X, **_):
-    """fp16 inputs, f32 accumulate, fp16 output tiles: what the HMX jobs compute."""
+def hmx_reference(Wt, X, *, weights: str = "f16", **_):
+    """fp16 inputs, f32 accumulate, fp16 output tiles: what the HMX jobs compute.
+
+    Quantized weights enter as the dequantizer leaves them, ``fp16(q * d)``.
+    """
     from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
 
-    kt = X.shape[1] // TILE
-    # Tile c * kt + d is block (d, c) of W^T, i.e. W^T[32d:32d+32, 32c:32c+32].
-    w_t = np.block(
-        [[hmx.from_tile(Wt[c * kt + d]) for c in range(Wt.shape[0] // kt)] for d in range(kt)]
-    )
+    k = X.shape[1]
+    kt = k // TILE
+    if weights == "f16":
+        # Tile c * kt + d is block (d, c) of W^T, i.e. W^T[32d:32d+32, 32c:32c+32].
+        w_t = np.block(
+            [[hmx.from_tile(Wt[c * kt + d]) for c in range(Wt.shape[0] // kt)] for d in range(kt)]
+        )
+    else:
+        n = Wt.shape[0] // kt * TILE
+        w_t = quant.dequantize(*quant.untile(Wt, weights, n, k)).T
     x16 = X.astype(np.float16).astype(np.float32)
     return {"Y": (x16 @ w_t.astype(np.float32)).astype(np.float16).astype(np.float32)}
 
