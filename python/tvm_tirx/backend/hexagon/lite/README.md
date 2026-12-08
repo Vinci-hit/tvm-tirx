@@ -113,7 +113,8 @@ floats takes 128 and its last vector never reaches the next row. `buf.vload(r, c
 and `buf.vstore(r, c, v)` are one aligned `vmem` each (the value is reinterpreted to
 the buffer's element type, so qf32 or integer results store without a cast);
 `buf.vstore(r, c, v, count=k)` writes only the first `k` elements
-(`vmem_QRIV(Q_vsetq_R(k * size), ...)`, llama.cpp's `hvx_vec_store_a`).
+(`vmem_QRIV(Q_vsetq_R(k * size), ...)`, llama.cpp's `hvx_vec_store_a`), and
+`buf.vstore(r, c, v, mask=q)` the elements that any predicate `q` names.
 `buf.vloadu(r, c)` and `buf.vstoreu(r, c, v)` are the same vector at any element,
 one `vmemu` each, for a position that the data's shape decides and not the vector
 size (see "Unaligned vectors" below).
@@ -261,11 +262,16 @@ between race on it. The harness reports each of these mistakes:
   `leading_lanes(count, dtype)` is the predicate of the first `count` lanes for a
   count that is a run-time value: a splat and a compare with the lane numbers, right
   for none of the lanes, some or all (`Q_vsetq_R` cannot say "all", `Q_vsetq2_R`
-  cannot say "none")
+  cannot say "none"). `one_lane(i, dtype)` is the predicate of lane `i` alone, the
+  same way
 - f16 <-> f32: `f16_to_f32 f32_to_f16` (element order) and
   `f16_to_f32_shuff f32_to_f16_shuff` (even and odd elements, no shuffle instruction:
   right whenever the computation in between is lane-wise)
-- reductions over the 32 lanes: `reduce_sum_f32 reduce_max_f32`
+- reductions over the 32 lanes, the result in every lane: `reduce_sum_f32
+  reduce_max_f32`, and `reduce_argmax_f32(value, index)`, the largest value with the
+  index that came with it (of equal ones the smallest index). Along the lanes:
+  `prefix_sum_f32` (lane `k` gets the sum of lanes 0 to `k`) and
+  `splat_lane_f32(v, lane)` (one lane in every lane)
 - math (ports of llama.cpp `htp/hvx-*.h`): `exp_f32 inverse_f32 rsqrt_f32 sqrt_f32
   log_f32 erf_f32 sincos_f32 floor_f32 truncate_f32 ceil_f32`, and `div_f32`, a
   multiply by `inverse_f32_guard` (a division by zero gives 0)
@@ -291,14 +297,19 @@ between race on it. The harness reports each of these mistakes:
   shuffle), next to f32 rows they are elements 0-31 and 32-63.
   `row_map(..., index=True)` calls `fn(i, *vectors)` with the row element that is in
   lane 0, for a function of the position; `row_reduce` with a tuple for `init` folds
-  several accumulators in one pass (`fn` gets the tuple and returns one).
-  `store_all(view, v)` stores one vector everywhere in a VTCM view (llama.cpp's
-  `hvx_splat_a`: the tile of a fill), `repeat_row(row, n, reps)` repeats a row's
-  first `n` elements along it with unaligned stores (`repeat_pitch(n, reps, dtype)`
-  is the row length that takes), and `fwht_row(dst, src)` is the Walsh-Hadamard
-  transform of a row of a power of two of elements
+  several accumulators in one pass (`fn` gets the tuple and returns one), and with
+  `ordered=True` it hands `fn` the row in element order, f16 rows included (a scan,
+  an argmax). `store_all(view, v)` stores one vector everywhere in a VTCM view
+  (llama.cpp's `hvx_splat_a`: the tile of a fill), `store_lane(view, i, v)` one
+  element of a row (a result that is one number per row), `repeat_row(row, n, reps)`
+  repeats a row's first `n` elements along it with unaligned stores
+  (`repeat_pitch(n, reps, dtype)` is the row length that takes), and
+  `fwht_row(dst, src)` is the Walsh-Hadamard transform of a row of a power of two of
+  elements
 - work: `split(n)`, `row_blocks(rows, block)`; `blocks.of(tensor, cols=)` is the
-  window of block `t`, all columns or a column window (one half of a GLU's rows)
+  window of block `t`, all columns or a column window (one half of a GLU's rows), and
+  `blocks.per_row(tensor)` the block's elements of a 1-D tensor with one number per
+  row
 - copies: `copy_shared(dst, src)` (worker 0 copies into shared VTCM, the team waits
   at a barrier), and three that are DMA alone, each ending in a `dma_wait(0)`:
   `copy(dst, src)` (a window from a window, in blocks of at most 65535 rows),
@@ -661,6 +672,136 @@ and the result is f32.
 | a Hadamard level with the operands of `W_vshuff_VVR` exchanged (the low half is its second) | `mismatch` |
 | a Hadamard row that is not a power of two, weight rows that do not repeat evenly, an add and a GLU together | rejected when the kernel is made |
 
+## Reductions and scans
+
+`sum_rows`, `sum` and `argmax` turn many elements into one number, and `cumsum`
+hands a number from each vector to the next. None of them needed a primitive: the
+row loops do the work, and a few idioms say what the instruction set has no word for.
+
+**A reduction is four functions of a state.** A reduction walks a *run* of
+consecutive elements and keeps a state of a few vectors. A kind is a row of
+`REDUCTIONS` in `kernels.reduce`:
+
+```python
+def _argmax_init(base):                # the empty run that starts at element `base`
+    position = H.Vw_vadd_VwVw(H.V_vsplat_R(base), hi.const_vec(range(32), "int32"))
+    return hi.splat_f32(-math.inf), hi.zero(), position   # largest, where, what comes next
+
+def _argmax_fold(state, v):            # 32 more elements
+    best, where, position = state
+    greater = H.Q_vcmp_gt_VsfVsf(v, best)
+    return (H.V_vmux_QVV(greater, v, best), H.V_vmux_QVV(greater, position, where),
+            H.Vw_vadd_VwVw(position, H.V_vsplat_R(32)))
+
+REDUCTIONS = {
+    "sum": Reduction(_sum_init, _sum_fold, _sum_merge, _sum_finish, ref=...),
+    "argmax": Reduction(_argmax_init, _argmax_fold, _argmax_merge, _argmax_finish, ref=...,
+                        accs=3, out="int32", ordered=True),
+}
+```
+
+`fold` is the function of `hi.row_reduce`, so the state is lane-wise: lane `j` has
+seen every 32nd element. `merge(state, later)` joins the states of two runs that
+follow each other, and `finish` combines the 32 lanes into the result, in every lane:
+`hi.reduce_sum_f32`, or `hi.reduce_argmax_f32(value, index)`, which keeps the largest
+value and, among equal ones, the smallest index. So `argmax` is the first of the
+largest elements, as `numpy.argmax` has it; a NaN is never greater than anything and
+is passed over. (llama.cpp's lane reduction calls two values equal when their bits
+are, so `0.0` and `-0.0` are two maxima there.)
+
+| Kind | Per f32 vector | Per 64 f16 elements | Per result |
+| --- | --- | --- | --- |
+| `sum` | 1: `Vqf32_vadd_Vqf32Vsf` | 5: widen (3), two folds | 11: convert, 5 x (rotate, add) |
+| `argmax` | 4: compare, two muxes, positions `+ 32` | 12: widen in order (4), two folds | 45: 5 x 9 |
+
+**One number per row** (`reduce.make_kernel`: `sum_rows`, `argmax` of several rows)
+is the unary stream with a narrow output. The results of a block of rows are one
+VTCM row of `block` numbers. `hi.store_lane(view, r, value)` writes row `r`'s number
+to its element with one masked `vmem` (`buf.vstore(..., mask=hi.one_lane(lane))`:
+the vector that holds the element, and the predicate of its lane), and the block
+goes back to DDR as one DMA row, which `blocks.per_row(Y)` names:
+
+```python
+def compute(t, ins, outs):
+    with hxl.serial(blocks.nrows(t)) as r:
+        state = hi.row_reduce(spec.fold, spec.init(0), [ins[0][r]],
+                              compute="float32", ordered=spec.ordered)
+        hi.store_lane(outs[0], r, spec.finish(state))
+
+hxl.stream(blocks.count, loads=[(x_slots, blocks.of(X))],
+           stores=[(y_slots, blocks.per_row(Y))], compute=compute)
+```
+
+**One number for a tensor** (`reduce.make_flat`: `sum`, `argmax` of one row such as
+the logits) reads the tensor as one run of `n` elements. Each worker streams its
+share of whole chunks, input only, and keeps its state in its own row of a
+team-shared VTCM buffer: a per-thread partial result in shared memory, in CUDA
+terms. The shares are dealt from the last worker down, so worker 0 has the end of
+the tensor: the share that may be short, and behind it the elements that fill no
+chunk, which it folds as well. After `hxl.barrier()` it merges the rows in the order
+of the elements, finishes, and writes the one number:
+
+```python
+states = hxl.vtcm((workers, 32 * spec.accs), "float32")   # before the entry: shared
+hxl.device_entry(workers=workers)
+first, count = hi.split(n // chunk, worker=workers - 1 - hxl.worker_id())
+mine = states[hxl.worker_id()]
+store(mine, spec.init(first * chunk))
+hxl.stream(count, compute=lambda t, ins, outs: store(mine, fold_chunk(load(mine), ins[0])),
+           loads=[(x_slots, lambda t: hxl.rows(X, 0, 1, cols=((first + t) * chunk, chunk)))])
+with hxl.leader():                                        # the n % chunk elements left
+    ...
+hxl.barrier()                                             # every state is written
+with hxl.leader():
+    state = load(states[workers - 1])
+    for worker in reversed(range(workers - 1)):
+        state = spec.merge(state, load(states[worker]))
+    ...                                                   # finish, one DMA row
+```
+
+`merge` takes the later run only where it is greater, so of equal maxima in two
+workers' shares the first stays. llama.cpp keeps a scalar per thread, which costs
+it the lane reduction after every chunk; here the lanes are combined once. The
+layout is llama.cpp's: one thread below 1024 elements, a share of `n / workers`
+elements for each worker, read in chunks of at most 4096. A share is equal chunks
+here (llama.cpp's are 4096 elements and what is left), so one row loop folds them
+all, and no worker folds more than llama.cpp's share and a vector per chunk.
+
+**cumsum is a scan.** Across vectors a running sum is serial: a vector needs the
+total of everything before it, the carry. Inside a vector it is five shifted
+additions, `hi.prefix_sum_f32` (`v` plus itself moved up by 1, 2, 4, 8 and 16 lanes,
+`V_vlalign_VVR`). `hi.splat_lane_f32(v, -1)` puts the vector's last lane in every
+lane (a rotation and one `V_vdelta_VV`). The row loop is `row_reduce` again, with the
+carry as its accumulator and the sums as its output:
+
+```python
+def scan(carry, v):
+    total = H.Vsf_vadd_VsfVsf(hi.prefix_sum_f32(v), carry)
+    return hi.splat_lane_f32(total, -1), total        # the carry out, the vector to store
+
+hi.row_reduce(scan, hi.zero(), [x[r]], [y[r]], compute="float32", ordered=True)
+```
+
+13 instructions per f32 vector, as llama.cpp's `hvx_prefix_scan_f32` on v79. (That is
+the kernel IR. LLVM 23 lowers the IEEE adds to qf32 adds and converts back between
+them: 18 in the compiled loop.)
+`ordered=True` is what such a function asks of the loop: the vectors in the row's
+order, each with its lanes in element order. That only changes f16 rows computed in
+f32, which a lane-wise loop widens as even and odd elements (no shuffle); an ordered
+one widens them as elements 0-31 and 32-63, with a shuffle on the way in and out.
+`argmax` is ordered for the same reason, a sum is not. The carry stays f32 for f16
+rows too; only what is stored is clamped to the f16 range and narrowed.
+
+| Mistake | Finding |
+| --- | --- |
+| worker 0 merges the states without the barrier | `read_write` on `states`: its vector load against another worker's store |
+| a merge that keeps the later run when the two are equal, or states merged in another order than the elements' | `mismatch`: the later of two equal maxima |
+| every worker counting positions from 0, or positions that never move on | `mismatch` |
+| every row's result stored to lane 0 | `mismatch`, and `uninitialized_dependency` for the rest of the block |
+| `cumsum` without the carry, or with the first lane as the carry | `mismatch` at element 32 of the row |
+| a scan of f16 rows without `ordered=True` | `mismatch` at element 1 |
+| a chunk that is not whole vectors, an `out_dtype` for an index | rejected when the kernel is made |
+
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
@@ -685,6 +826,10 @@ byte-identical to `htp-repack.cpp`. `get_rows` (`Y = W[Idx]`: same type as
 DDR -> DDR copies, f16 -> f32 through HVX) and `rope` (normal and neox, f32: a
 per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it;
 the frequencies are vector literals) take their row or position from data.
+`reduce` has the reductions of the table above, `make_kernel` for one number per
+row (`sum_rows`, `argmax`) and `make_flat` for one number of a whole tensor (`sum`,
+`argmax` of one row), from f32 or f16; `cumsum` is the running sum along each row,
+f32 or f16 on either side.
 
 The operators that only move data need little or no compute. `cpy` of one type,
 `concat`, `roll` and a circular `pad` are window copies, and `fill` and a zero `pad`
@@ -700,6 +845,12 @@ VTCM for `pad` and a same-type `set_rows`, these kernels move the same bytes wit
 DMA alone; which is faster on the device is not measured.
 
 ## Not covered yet
+
+`argsort` and `top_k` (llama.cpp sorts rows of 32 to 1024 elements, a power of two,
+with a bitonic network and every other row with scalar code), the windowed
+reductions (`pool_1d`, `pool_2d`), and reductions and scans of rows too long for
+VTCM (llama.cpp streams such a row in column chunks, for `cumsum` with the carry as
+a scalar).
 
 The other quantized formats (K-quants, IQ, MXFP4), the other gather users (`im2col`,
 `upscale`, top-k, llama.cpp's `gather_rows` packing of narrow strided rows and the

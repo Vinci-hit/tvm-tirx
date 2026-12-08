@@ -25,7 +25,7 @@ this module:
   65535 rows (its row count is 16 bits): ``hi.copy``, in such blocks;
 * another float type (``cpy_sameshape_convert``): the identity of the
   element-wise unary kernel, whose row loop converts f16 <-> f32, over blocks
-  that fill a 32 KiB VTCM slot;
+  of a worker's share of the rows, at most what fills a 32 KiB VTCM slot;
 * a transposed source (``cpy_transpose``, what ``ggml_cont`` of a permuted
   view asks for): :func:`make_transposed`.
 
@@ -88,14 +88,15 @@ def make_kernel(
     """``Y = X``, ``rows x cols``: ``X`` is ``dtype``, ``Y`` ``out_dtype`` (or ``dtype``).
 
     ``block`` is the rows per DMA descriptor: by default the descriptor's
-    limit for a plain copy, and what fills a 32 KiB slot for a converting one.
+    limit for a plain copy, and for a converting one a worker's share of the
+    rows, at most what fills a 32 KiB slot.
     ``workers`` is the team of the converting copy; a plain copy is issued by
     one thread, as llama.cpp does it.
     """
     out_dtype = out_dtype or dtype
     if out_dtype != dtype:
         row_bytes = max(padded(cols, t) * _itemsize(t) for t in (dtype, out_dtype))
-        block = block or max(1, min(rows, BLOCK_BYTES // row_bytes))
+        block = block or max(1, min(-(-rows // workers), BLOCK_BYTES // row_bytes))
         return elementwise.make_unary(
             "cpy", rows, cols, dtype=dtype, out_dtype=out_dtype, block=block, workers=workers
         )

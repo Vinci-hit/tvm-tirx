@@ -32,6 +32,7 @@ from tvm_tirx.backend.hexagon import harness
 from tvm_tirx.backend.hexagon.kernels import (
     concat,
     cpy,
+    cumsum,
     elementwise,
     fill,
     flash_attn,
@@ -41,6 +42,7 @@ from tvm_tirx.backend.hexagon.kernels import (
     matmul,
     norm,
     pad,
+    reduce,
     repeat,
     roll,
     rope,
@@ -942,12 +944,17 @@ def test_cpy_converts_through_vtcm(dtype, out_dtype, rows, cols):
 
 def test_cpy_converting_blocks_fill_a_32k_slot():
     # 33 elements pad to 64: 256-byte f32 rows, 128 of them per 32 KiB slot.
-    script = cpy.make_kernel(200, 33, dtype=F16, out_dtype=F32).func.script()
+    script = cpy.make_kernel(2000, 33, dtype=F16, out_dtype=F32).func.script()
     assert 'T.Tensor((2, 128, 64), T.float16, scope="global.vtcm")' in script
     assert 'T.Tensor((2, 128, 64), T.float32, scope="global.vtcm")' in script
-    # Few rows: one block holds them all.
+    # Fewer rows than fill the workers' slots: a block is a worker's share (llama.cpp
+    # splits the rows among the threads first), so that every worker has one.
+    script = cpy.make_kernel(200, 33, dtype=F16, out_dtype=F32).func.script()
+    assert 'T.Tensor((2, 34, 64), T.float16, scope="global.vtcm")' in script
     script = cpy.make_kernel(9, 70, dtype=F16, out_dtype=F32).func.script()
-    assert 'T.Tensor((2, 9, 128), T.float16, scope="global.vtcm")' in script
+    assert 'T.Tensor((2, 2, 128), T.float16, scope="global.vtcm")' in script
+    one = cpy.make_kernel(9, 70, dtype=F16, out_dtype=F32, workers=1).func.script()
+    assert 'T.Tensor((2, 9, 128), T.float16, scope="global.vtcm")' in one
 
 
 # llama.cpp's tile layout, and small tiles so that a tensor has several of them, short
@@ -1307,6 +1314,506 @@ def test_rope_with_a_shared_cache_is_a_race():
     assert all("cache" in f.message for f in report.findings if f.kind != "mismatch")
 
 
+# -- reductions: sum_rows, sum, argmax, cumsum ----------------------------------------
+
+
+def reduce_case(rows, cols, seed=0, **options):
+    """A reduction with its inputs and reference; ``rows=None``: all of ``X`` as one run."""
+    if rows is None:
+        kernel = reduce.make_flat(cols, **options)
+    else:
+        kernel = reduce.make_kernel(rows, cols, **options)
+    return kernel, reduce.inputs(rows, cols, seed, **options), reduce.reference(**options)
+
+
+def reduce_tolerance(data):
+    """An index is exact; a sum is as good as the f32 additions, or a few f16 ulps."""
+    kind = str(data["Y"].dtype)
+    return {"rtol": 0, "atol": 0} if kind == "int32" else norm_tolerance(kind)
+
+
+# Fewer rows than workers; blocks of a worker's share of the rows (the default); a block of
+# more rows than a vector has lanes (the results of a block are one DMA row); two blocks,
+# the second short; rows with a partial last vector.
+REDUCED_ROWS = [
+    (1, 32, None),
+    (5, 64, None),
+    (13, 100, 4),
+    (70, 37, None),
+    (70, 37, 70),
+    (70, 37, 40),
+]
+
+
+@pytest.mark.parametrize("kind", sorted(reduce.REDUCTIONS))
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize("rows, cols, block", REDUCED_ROWS)
+def test_reduction_of_rows(kind, dtype, rows, cols, block):
+    kernel, data, ref = reduce_case(rows, cols, kind=kind, dtype=dtype, block=block)
+    assert kernel.name == f"{kind}_rows" and data["Y"].shape == (rows,)
+    assert_clean(kernel.check(data, ref, **reduce_tolerance(data)))
+
+
+@pytest.mark.parametrize("dtype, out_dtype", [(F32, F16), (F16, F32)])
+@pytest.mark.parametrize("workers", [1, 6])
+def test_sum_rows_of_one_type_into_the_other(dtype, out_dtype, workers):
+    kernel, data, ref = reduce_case(70, 100, dtype=dtype, out_dtype=out_dtype, workers=workers)
+    assert_clean(kernel.check(data, ref, **reduce_tolerance(data)))
+
+
+# n, chunk, workers (None: llama.cpp's choice) and the layout that follows: whole chunks,
+# elements left for worker 0.  One thread and no whole chunk; the team with a chunk each
+# but worker 0, which has the rest; two chunks a share; more chunks than workers; no rest;
+# fewer chunks than workers.
+FLAT = [
+    (20, None, None, (0, 20)),
+    (700, None, None, (0, 700)),
+    (1500, None, None, (5, 220)),
+    (30000, None, None, (11, 2192)),
+    (1500, 64, None, (23, 28)),
+    (1536, 256, None, (6, 0)),
+    (300, 128, 3, (2, 44)),
+]
+
+
+@pytest.mark.parametrize("kind", sorted(reduce.REDUCTIONS))
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize("n, chunk, workers, layout", FLAT)
+def test_reduction_of_a_whole_tensor(kind, dtype, n, chunk, workers, layout):
+    chunk_elems, _ = reduce.flat_layout(n, dtype, chunk, workers)
+    if dtype == F32:
+        assert divmod(n, chunk_elems) == layout
+    options = {"kind": kind, "dtype": dtype, "chunk": chunk, "workers": workers}
+    kernel, data, ref = reduce_case(None, n, **options)
+    assert kernel.name == kind and data["Y"].shape == (1,)
+    assert_clean(kernel.check(data, ref, **reduce_tolerance(data)))
+
+
+def test_flat_layout_follows_llama_cpp():
+    # One thread below 1024 elements.  A worker's share is n / workers in whole vectors,
+    # read as one chunk up to 4096 elements and as equal chunks beyond.
+    assert reduce.flat_layout(700) == (704, 1)
+    assert reduce.flat_layout(1023) == (1024, 1) and reduce.flat_layout(1024) == (192, 6)
+    assert reduce.flat_layout(1500) == (256, 6)
+    assert reduce.flat_layout(1500, F16) == (256, 6)
+    assert reduce.flat_layout(24576) == (4096, 6)  # a share of 4096: one chunk
+    assert reduce.flat_layout(24577) == (2080, 6)  # of 4128: two chunks of 2080
+    assert reduce.flat_layout(150_000) == (3584, 6)  # of 25024: seven chunks
+    assert reduce.flat_layout(150_000, workers=2) == (3968, 2)
+    for chunk, dtype in ((100, F32), (32, F16), (0, F32)):
+        with pytest.raises(ValueError, match=f"chunk={chunk}: a chunk is whole vectors"):
+            reduce.flat_layout(1500, dtype, chunk)
+
+
+def flat_shares(n, dtype=F32):
+    """The elements each worker folds in the layout ``make_flat`` chooses, worker 0 first."""
+    chunk, workers = reduce.flat_layout(n, dtype)
+    whole, rest = divmod(n, chunk)
+    each = -(-whole // workers)  # hi.split: a share is ceil(whole / workers) chunks
+    behind = [workers - 1 - w for w in range(workers)]  # dealt from the last worker down
+    shares = [max(min(whole - b * each, each), 0) * chunk for b in behind]
+    shares[0] += rest
+    return shares
+
+
+def test_every_worker_folds_its_share_of_a_whole_tensor():
+    # The kernel deals the shares as flat_shares has them ...
+    script = reduce.make_flat(30000).func.script()
+    assert "begin: T.let[T.int32] = (5 - worker) * 2" in script
+    assert "count: T.let[T.int32] = T.max(T.min(11 - begin, 2), 0)" in script
+    assert flat_shares(30000) == [2528 + 2192, 5056, 5056, 5056, 5056, 5056]
+    assert flat_shares(1500) == [220, 256, 256, 256, 256, 256]
+    assert flat_shares(700) == [700]
+    # ... and no worker has more than llama.cpp's share and a vector for each of its chunks.
+    # (Chunks of 4096 dealt in the order of the workers, and the rest folded behind the
+    # barrier, gave worker 0 about twice its share of 1500 elements, and of 32000.)
+    sizes = (1, 31, 1000, 1024, 1500, 4096, 5000, 24576, 24577, 32000, 50257, 150_000)
+    for dtype, lanes in ((F32, 32), (F16, 64)):
+        for n in (*sizes, 151_936, 262_144, 1_000_000):
+            chunk, workers = reduce.flat_layout(n, dtype)
+            shares = flat_shares(n, dtype)
+            share = -(-(-(-n // workers)) // lanes) * lanes
+            assert sum(shares) == n and chunk <= 4096
+            assert max(shares) <= share + -(-share // 4096) * lanes, (n, dtype, shares)
+
+
+@pytest.mark.parametrize("out_dtype", [F32, F16])
+def test_sum_of_a_whole_tensor_into_either_type(out_dtype):
+    for dtype in (F32, F16):
+        kernel, data, ref = reduce_case(None, 1500, dtype=dtype, out_dtype=out_dtype, chunk=128)
+        assert_clean(kernel.check(data, ref, **reduce_tolerance(data)))
+
+
+def test_an_f16_sum_saturates():
+    # 100 * 1000 leaves the f16 range: the largest f16, not an infinity (llama.cpp's
+    # hvx_vec_clamp_f16_f32 in front of the narrowing).
+    rows, cols = 3, 100
+    x = np.full((rows, cols), 1000.0, F16)
+    x[1] = -1000.0
+    x[2, 50:] = -1000.0
+    want = np.array([65504.0, -65504.0, 0.0], F16)
+    kernel = reduce.make_kernel(rows, cols, dtype=F16)
+    data = {"X": x, "Y": np.zeros(rows, F16)}
+    assert_clean(kernel.check(data, {"Y": want}, rtol=0, atol=0))
+    assert_clean(kernel.check(data, reduce.reference(), rtol=0, atol=0))
+    flat = reduce.make_flat(2 * cols, dtype=F16, workers=1)
+    data = {"X": x[:2].reshape(-1)[::-1].copy(), "Y": np.zeros(1, F16)}
+    assert_clean(flat.check(data, {"Y": np.zeros(1, F16)}, rtol=0, atol=0))
+    data["X"][:] = 1000.0
+    assert_clean(flat.check(data, {"Y": np.full(1, 65504.0, F16)}, rtol=0, atol=0))
+
+
+def run_argmax(kernel, x):
+    result = kernel.run({"X": x, "Y": np.zeros(x.shape[0] if x.ndim == 2 else 1, np.int32)})
+    assert_clean(result.report)
+    return result.outputs["Y"]
+
+
+@pytest.mark.parametrize("dtype", [F32, F16])
+def test_argmax_is_the_first_of_the_largest(dtype):
+    # 366 elements in chunks of 64 on three workers: workers 2 and 1 fold two chunks
+    # each, and worker 0 the fifth and the 46 elements that are left.
+    n, chunk = 366, 64
+    kernel = reduce.make_flat(n, kind="argmax", dtype=dtype, chunk=chunk, workers=3)
+    rng = np.random.default_rng(1)
+    base = rng.standard_normal(n).astype(dtype)
+    # The largest on either side of every border (of a vector, a chunk, a worker's share,
+    # the rest), and an equal one later: in the next lane, the next vector, the same lane
+    # of the next chunk, of the next worker's, of the worker after it, in the last element.
+    for at in (0, 31, 32, 63, 64, 127, 128, 255, 256, 319, 320, 351, 352, 365):
+        for step in (1, 32, 64, 128, 256, n):
+            x = base.copy()
+            x[at] = x[min(at + step, n - 1)] = 50.0
+            assert run_argmax(kernel, x)[0] == at, (at, step)
+    # Many equal maxima.
+    for _ in range(4):
+        x = rng.integers(0, 4, n).astype(dtype)
+        assert run_argmax(kernel, x)[0] == np.argmax(x)
+    # 0.0 and -0.0 are equal (llama.cpp compares their bits and takes them for two).
+    x = np.zeros(n, dtype)
+    x[::2] = -0.0
+    assert run_argmax(kernel, x)[0] == 0
+    x = np.full(n, -1.0, dtype)
+    x[200], x[300] = -0.0, 0.0
+    assert run_argmax(kernel, x)[0] == 200
+
+
+@pytest.mark.parametrize("dtype", [F32, F16])
+def test_argmax_of_rows_is_the_first_of_the_largest(dtype):
+    rows, cols = 9, 100
+    kernel = reduce.make_kernel(rows, cols, kind="argmax", dtype=dtype, block=4, workers=2)
+    rng = np.random.default_rng(2)
+    x = rng.integers(0, 3, (rows, cols)).astype(dtype)
+    assert np.array_equal(run_argmax(kernel, x), x.argmax(axis=1))
+    # The largest in the row's last, partial vector, in its last element.
+    x = rng.standard_normal((rows, cols)).astype(dtype)
+    x[np.arange(rows), 96 + np.arange(rows) % 4] = 9.0
+    x[5, 99] = 9.0
+    assert np.array_equal(run_argmax(kernel, x), 96 + np.arange(rows) % 4)
+
+
+@pytest.mark.parametrize("dtype", [F32, F16])
+def test_argmax_passes_over_nan(dtype):
+    # A NaN is not greater than anything, so the fold never takes one: the first of the
+    # largest numbers (numpy.argmax gives the first NaN).  Nothing but NaN or -inf: 0.
+    n = 1500
+    kernel = reduce.make_flat(n, kind="argmax", dtype=dtype, chunk=128)
+    x = np.random.default_rng(3).standard_normal(n).astype(dtype)
+    x[::7] = np.nan
+    assert run_argmax(kernel, x)[0] == np.nanargmax(x)
+    for value in (np.nan, -np.inf):
+        assert run_argmax(kernel, np.full(n, value, dtype))[0] == 0
+    rows = reduce.make_kernel(3, 100, kind="argmax", dtype=dtype, workers=1)
+    x = np.full((3, 100), np.nan, dtype)
+    x[1, 98], x[2, 3] = -np.inf, 2.5
+    assert np.array_equal(run_argmax(rows, x), [0, 0, 3])
+
+
+def test_a_reduction_folds_once_per_vector_and_combines_the_lanes_once():
+    def per_vector(kernel):
+        return [len(loop) for loop in row_loops(kernel)]
+
+    # sum: one qf32 add a vector.  argmax: the compare, two muxes, the positions + 32.
+    assert per_vector(reduce.make_kernel(4, 64)) == [1]
+    assert row_loops(reduce.make_kernel(4, 64, kind="argmax")) == [
+        ["Q_vcmp_gt_VsfVsf", "V_vmux_QVV", "V_vmux_QVV", "Vw_vadd_VwVw"]
+    ]
+    # f16 rows: the widening (and for argmax the shuffle that puts the elements in order)
+    # and the fold of each half.
+    assert per_vector(reduce.make_kernel(4, 64, dtype=F16)) == [3 + 2 * 1]
+    assert per_vector(reduce.make_kernel(4, 64, kind="argmax", dtype=F16)) == [4 + 2 * 4]
+    # A whole tensor: the chunks of the stream and what is left of it, and the 32 lanes
+    # combined once, by worker 0 (llama.cpp combines them after every chunk).
+    for kind, loops, rotations in (("sum", [1, 1], 5), ("argmax", [4, 4], 10)):
+        kernel = reduce.make_flat(1500, kind=kind)
+        assert per_vector(kernel) == loops
+        assert kernel.func.script().count("T.hvx.V_vror_VR") == rotations
+
+
+def test_the_results_of_a_block_of_rows_are_one_dma_row():
+    # 70 rows in blocks of 40: each row's number is stored to its element of the block's
+    # results (one masked vmem), and the block goes to DDR as one row of 40 or 30 numbers.
+    script = reduce.make_kernel(70, 37, block=40, workers=1).func.script()
+    assert VTCM_F32.format("2, 64") in script  # 40 results pad to two vectors, twice
+    assert script.count("T.hvx.vmem_QRIV(") == 1  # per row: its sum, to its lane
+    assert re.search(r"T\.hvx\.Q_vcmp_eq_VwVw\(T\.hvx\.V_vsplat_R\(v - v_\d+\), ", script)
+    block_rows = "T.min(40, 70 - (begin + t) * 40)"
+    block_results = "T.address_of(Y[(begin + t) * 40]), T.address_of(y[t % 2, 0])"
+    assert f"T.hexagon.dma_push({block_results}, 280, 256, {block_rows} * 4, 1)" in script
+    # Up to a vector of rows needs no division: the row is the lane.
+    small = reduce.make_kernel(20, 37, workers=1).func.script()
+    assert "T.hvx.Q_vcmp_eq_VwVw(T.hvx.V_vsplat_R(v), " in small
+    assert "// 32" not in small and "= v // 32 * 32" in script
+
+
+@pytest.mark.parametrize("make", [reduce.make_kernel, cumsum.make_kernel])
+def test_a_block_of_rows_is_a_workers_share_and_at_most_a_32k_slot(make):
+    # 37 elements pad to 64: 256-byte f32 rows, 128 of them per 32 KiB slot.
+    assert VTCM_F32.format("2, 128, 64") in make(2000, 37).func.script()
+    # Fewer rows than fill the workers' slots: a block is a worker's share, so that every
+    # worker has one (llama.cpp splits the rows among the threads first).
+    assert VTCM_F32.format("2, 12, 64") in make(70, 37).func.script()
+    assert VTCM_F32.format("2, 1, 64") in make(5, 37).func.script()
+    assert VTCM_F32.format("2, 70, 64") in make(70, 37, workers=1).func.script()
+
+
+def test_a_new_reduction_is_one_row_of_the_table(monkeypatch):
+    # The largest element, which ggml reduces on the CPU: four functions of a state of
+    # one vector, and numpy.  Rows, whole tensors, f16 and the team follow.
+    largest = reduce.Reduction(
+        init=lambda base: (hi.splat_f32(-np.inf),),
+        fold=lambda state, v: (hi.max_f32(state[0], v),),
+        merge=lambda state, later: (hi.max_f32(state[0], later[0]),),
+        finish=lambda state: hi.reduce_max_f32(state[0]),
+        ref=lambda x: x.max(axis=1),
+    )
+    monkeypatch.setitem(reduce.REDUCTIONS, "max", largest)
+    for rows, cols, options in (
+        (13, 100, {}),
+        (70, 37, {"dtype": F16}),
+        (9, 64, {"dtype": F16, "out_dtype": F32}),
+        (None, 1500, {}),
+        (None, 1500, {"dtype": F16, "chunk": 128}),
+        (None, 300, {"out_dtype": F16, "workers": 1}),
+    ):
+        kernel, data, ref = reduce_case(rows, cols, kind="max", **options)
+        assert_clean(kernel.check(data, ref, **reduce_tolerance(data)))
+    assert reduce.make_kernel(5, 64, kind="max").name == "max_rows"
+    assert reduce.make_flat(64, kind="max").name == "max"
+
+
+def test_reduction_options_are_checked():
+    with pytest.raises(ValueError, match="X is float32 or float16, got 'int32'"):
+        reduce.make_kernel(5, 64, dtype="int32")
+    with pytest.raises(ValueError, match="the result of sum is float32 or float16"):
+        reduce.make_kernel(5, 64, out_dtype="int32")
+    with pytest.raises(ValueError, match="the result of argmax is int32, not float32"):
+        reduce.make_flat(640, kind="argmax", out_dtype=F32)
+    with pytest.raises(KeyError, match="median"):
+        reduce.make_kernel(5, 64, kind="median")
+    with pytest.raises(ValueError, match="a tensor of 0 elements has nothing to reduce"):
+        reduce.make_flat(0)
+    assert reduce.out_type("argmax", F16) == "int32" and reduce.out_type("sum", F16) == F16
+
+
+ARGMAX = reduce.REDUCTIONS["argmax"]
+
+
+def planted_flat_argmax(**changes):
+    """``argmax`` of 1500 elements with something changed in its row of the table."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setitem(reduce.REDUCTIONS, "argmax", ARGMAX._replace(**changes))
+        return reduce.make_flat(1500, kind="argmax")
+
+
+def _merge_taking_the_later(state, later):
+    best, where, _ = state
+    their_best, their_where, position = later
+    greater = hi.let(hxl.hvx.Q_vcmp_gt_VsfVsf(best, their_best))  # ours only if greater
+    return (
+        hi.let(hxl.hvx.V_vmux_QVV(greater, best, their_best)),
+        hi.let(hxl.hvx.V_vmux_QVV(greater, where, their_where)),
+        position,
+    )
+
+
+def _fold_without_positions(state, v):
+    best, where, _ = ARGMAX.fold(state, v)
+    return best, where, state[2]
+
+
+# What is planted in the row of the table, and the index the kernel then gives for the
+# largest at 179 and 1203 (the same lane of the first chunk and of the fifth, which are
+# two workers' shares).
+PLANTED_ARGMAX_BUGS = {
+    # Of two equal maxima the later worker's: a merge that keeps its own only if greater.
+    "later_on_ties": ({"merge": _merge_taking_the_later}, 1203),
+    # Every worker counts from 0: the position inside its own share.
+    "base_ignored": ({"init": lambda base: ARGMAX.init(0)}, 179),
+    # The positions never move on: the lane, not the element.
+    "positions_stuck": ({"fold": _fold_without_positions}, 19),
+}
+
+
+@pytest.mark.parametrize("bug", sorted(PLANTED_ARGMAX_BUGS))
+def test_planted_argmax_bug_is_caught(bug):
+    changes, got = PLANTED_ARGMAX_BUGS[bug]
+    n = 1500
+    assert reduce.flat_layout(n) == (256, 6)
+    data = reduce.inputs(None, n, kind="argmax")
+    ref = reduce.reference("argmax")
+    data["X"][[179, 1203]] = 60.0
+    assert_clean(reduce.make_flat(n, kind="argmax").check(data, ref, rtol=0, atol=0))
+    if bug == "base_ignored":  # the first of the two is at its own position in worker 0
+        data["X"][179] = 0.0
+    report = planted_flat_argmax(**changes).check(data, ref, rtol=0, atol=0)
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+    assert f"got {got}, expected {int(np.argmax(data['X']))}" in report.findings[0].message
+
+
+def test_merging_the_states_in_another_order_than_the_elements_is_caught(monkeypatch):
+    # The shares dealt in the order of the workers, the states merged from the last worker
+    # down: of two equal maxima the one in the later share stays.
+    n = 1500
+    data = reduce.inputs(None, n, kind="argmax")
+    data["X"][[179, 1203]] = 60.0
+    split = hi.split
+    monkeypatch.setattr(hi, "split", lambda n, worker=None, workers=None: split(n))
+    kernel = reduce.make_flat(n, kind="argmax")
+    report = kernel.check(data, reduce.reference("argmax"), rtol=0, atol=0)
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+    assert "got 1203, expected 179" in report.findings[0].message
+
+
+def test_merging_the_states_without_the_barrier_is_a_race(monkeypatch):
+    # Worker 0 reads every worker's state: without the barrier in front of it, while
+    # they may still be folding their chunks.
+    monkeypatch.setattr(hxl, "barrier", lambda: None)
+    kernel, data, ref = reduce_case(None, 1500)
+    report = kernel.check(data, ref, **reduce_tolerance(data))
+    kinds = {f.kind for f in report.findings}
+    assert "read_write" in kinds, report.format()
+    race = next(f for f in report.findings if f.kind == "read_write")
+    assert "states" in race.message and "thread 0" in race.message
+
+
+def test_every_row_to_one_lane_is_caught(monkeypatch):
+    # The results of a block share a vector: all of them written to lane 0 leave one.
+    kernel, data, ref = reduce_case(13, 100)
+    assert_clean(kernel.check(data, ref, **reduce_tolerance(data)))
+    monkeypatch.setattr(hi, "store_lane", lambda view, i, value: view.vstore(0, value, count=1))
+    report = reduce.make_kernel(13, 100).check(data, ref, **reduce_tolerance(data))
+    # ... and the block's other results are never written.
+    kinds = {f.kind for f in report.findings}
+    assert {"mismatch", "uninitialized_dependency"} <= kinds, report.format()
+
+
+# Rows of one vector, of several, with a partial last one; blocks of several rows.
+@pytest.mark.parametrize("dtype, out_dtype", [(F32, F32), (F16, F16), (F16, F32), (F32, F16)])
+@pytest.mark.parametrize("rows, cols, block", [(1, 32, None), (5, 64, None), (13, 100, 4)])
+def test_cumsum(dtype, out_dtype, rows, cols, block):
+    kernel = cumsum.make_kernel(rows, cols, dtype=dtype, out_dtype=out_dtype, block=block)
+    data = cumsum.inputs(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    assert_clean(kernel.check(data, cumsum.reference, **norm_tolerance(out_dtype)))
+
+
+@pytest.mark.parametrize("dtype, out_dtype", [(F32, F32), (F16, F16), (F16, F32), (F32, F16)])
+@pytest.mark.parametrize("cols", [1, 31, 33, 65, 200])
+def test_cumsum_of_any_width_is_exact_on_small_integers(dtype, out_dtype, cols):
+    rows = 7
+    x = np.random.default_rng(cols).integers(-3, 4, (rows, cols)).astype(dtype)
+    kernel = cumsum.make_kernel(rows, cols, dtype=dtype, out_dtype=out_dtype, workers=2)
+    data = {"X": x, "Y": np.zeros((rows, cols), out_dtype)}
+    want = np.cumsum(x.astype(np.float64), axis=1).astype(out_dtype)
+    assert_clean(kernel.check(data, {"Y": want}, rtol=0, atol=0))
+    assert_clean(kernel.check(data, cumsum.reference, rtol=0, atol=0))
+
+
+def test_cumsum_carries_in_f32_and_saturates_what_it_stores():
+    # 200 * 1000 leaves the f16 range on the way up and comes back: the stored sums stop
+    # at the largest f16, and the carry goes on in f32, so the way down is right again.
+    cols = 400
+    x = np.full((1, cols), 1000.0, F16)
+    x[0, 200:] = -1000.0
+    kernel = cumsum.make_kernel(1, cols, dtype=F16)
+    data = {"X": x, "Y": np.zeros((1, cols), F16)}
+    want = np.minimum(np.cumsum(x.astype(np.float64), axis=1), 65504.0).astype(F16)
+    assert want.max() == np.float16(65504.0) and want[0, -1] == 0
+    assert_clean(kernel.check(data, {"Y": want}, rtol=0, atol=0))
+    assert_clean(kernel.check(data, cumsum.reference, rtol=0, atol=0))
+
+
+def test_cumsum_is_thirteen_instructions_a_vector():
+    # hvx_prefix_scan_f32 on v79: five shifted IEEE additions, the carry added, and its
+    # last lane in every lane for the next vector (a rotation and a permute network).
+    (loop,) = row_loops(cumsum.make_kernel(4, 64))
+    assert loop == [*["Vsf_vadd_VsfVsf", "V_vlalign_VVR"] * 5, "Vsf_vadd_VsfVsf", *SPLAT_LAST]
+    # f16 rows: widened in element order and narrowed, the two halves scanned in turn.
+    (loop,) = row_loops(cumsum.make_kernel(4, 64, dtype=F16))
+    assert loop.count("V_vlalign_VVR") == 10 and loop.count("V_vdelta_VV") == 2
+    assert "Vh_vshuff_Vh" in loop and "Vh_vdeal_Vh" in loop
+
+
+#: ``hi.splat_lane_f32(v, -1)`` as the script prints it, the outer call first.
+SPLAT_LAST = ["V_vdelta_VV", "V_vror_VR"]
+
+
+PLANTED_CUMSUM_BUGS = {
+    # No carry: every vector starts from zero again.
+    "no_carry": (lambda scan: lambda carry, v: scan(hi.zero(), v), F32, [0, 32]),
+    # The carry is the vector's first lane, not its last.
+    "first_lane": (
+        lambda scan: lambda carry, v: (hi.splat_lane_f32(scan(carry, v)[1], 0), scan(carry, v)[1]),
+        F32,
+        [0, 32],
+    ),
+}
+
+
+@pytest.mark.parametrize("bug", sorted(PLANTED_CUMSUM_BUGS))
+def test_planted_cumsum_bug_is_caught(bug, monkeypatch):
+    plant, dtype, first = PLANTED_CUMSUM_BUGS[bug]
+    rows, cols = 3, 100
+    data = cumsum.inputs(rows, cols, dtype=dtype)
+    assert_clean(cumsum.make_kernel(rows, cols, dtype=dtype).check(data, cumsum.reference))
+    reduce_rows = hi.row_reduce
+
+    def planted(fn, *args, **options):
+        return reduce_rows(plant(fn), *args, **options)
+
+    monkeypatch.setattr(hi, "row_reduce", planted)
+    report = cumsum.make_kernel(rows, cols, dtype=dtype).check(data, cumsum.reference)
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+    assert report.findings[0].details["first_index"] == first, report.format()
+
+
+def test_cumsum_of_f16_rows_out_of_order_is_caught(monkeypatch):
+    # The f16 halves of a lane-wise loop are the even and the odd elements: a scan needs
+    # ordered=True (element 1 is then lane 1, not lane 0 of the second half).
+    rows, cols = 3, 100
+    data = cumsum.inputs(rows, cols, dtype=F16)
+    reduce_rows = hi.row_reduce
+
+    def unordered(*args, ordered, **options):
+        assert ordered
+        return reduce_rows(*args, ordered=False, **options)
+
+    monkeypatch.setattr(hi, "row_reduce", unordered)
+    kernel = cumsum.make_kernel(rows, cols, dtype=F16)
+    report = kernel.check(data, cumsum.reference, **norm_tolerance(F16))
+    # ... and the carry of a short last vector is a lane of the row's padding.
+    found = {f.kind: f for f in report.findings}
+    assert set(found) == {"mismatch", "uninitialized_dependency"}, report.format()
+    assert found["mismatch"].details["first_index"] == [0, 1], report.format()
+
+
+def test_cumsum_options_are_checked():
+    with pytest.raises(ValueError, match="X is float32 or float16, got 'int32'"):
+        cumsum.make_kernel(5, 64, dtype="int32")
+    with pytest.raises(ValueError, match="Y is float32 or float16, got 'int8'"):
+        cumsum.make_kernel(5, 64, out_dtype="int8")
+
+
 # -- they compile to Hexagon code ---------------------------------------------------
 
 needs_llvm = pytest.mark.skipif(
@@ -1362,6 +1869,11 @@ KERNELS = {
     "l2_norm_f16": lambda: norm.make_kernel(13, 100, kind="l2_norm", weight=None, dtype=F16),
     "tri_lower_f16": lambda: tri.make_kernel("lower", 13, 100, dtype=F16),
     "hadamard_f16": lambda: hadamard.make_kernel(13, 256, dtype=F16),
+    "sum_rows_f16": lambda: reduce.make_kernel(70, 100, dtype=F16),
+    "argmax_rows": lambda: reduce.make_kernel(70, 100, kind="argmax"),
+    "sum": lambda: reduce.make_flat(5000),
+    "argmax_f16": lambda: reduce.make_flat(5000, kind="argmax", dtype=F16),
+    "cumsum_f16_f32": lambda: cumsum.make_kernel(13, 100, dtype=F16, out_dtype=F32),
 }
 
 
@@ -1429,6 +1941,27 @@ def test_tri_and_hadamard_compile_to_the_instructions_their_idioms_name():
     assert {"vmpy.qf32.sf", "vshuffvdd", "vadd.qf32", "vsub.qf32", "vconv.sf.qf32"} <= fwht
     assert "vmpy.sf.hf" not in fwht
     assert "vmpy.sf.hf" in insns(hadamard.make_kernel(13, 256, dtype=F16))  # f16 rows widened
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_reductions_compile_to_the_instructions_their_idioms_name():
+    # One result per row: the qf32 sum, then a lane compare and a masked store.
+    rows = insns(reduce.make_kernel(70, 100))
+    assert {"vadd.qf32.mix", "vconv.sf.qf32", "vror", "veqw", "vS32b.qpred.ai"} <= rows
+    half = insns(reduce.make_kernel(70, 100, dtype=F16))
+    assert {"vmpy.sf.hf", "vmin.sf", "vmax.sf", "vconv.hf.qf32", "veqh"} <= half
+    assert "vshuffh" not in half  # a sum takes the even and the odd elements as they come
+    # argmax: compares, muxes and positions as words, and no float arithmetic at all.
+    argmax = insns(reduce.make_kernel(70, 100, kind="argmax"))
+    assert {"vgtsf", "vmux", "vaddw", "vgtw", "pred.and.n", "pred.or", "veqw"} <= argmax
+    assert not {"vadd.sf.sf", "vadd.qf32.mix", "vconv.sf.qf32"} & argmax
+    # Its f16 rows are widened in element order.
+    assert {"vshuffh", "vmpy.sf.hf"} <= insns(reduce.make_flat(5000, kind="argmax", dtype=F16))
+    # A whole tensor: the workers' partial sums are added as qf32.
+    assert {"vadd.qf32", "vadd.qf32.mix"} <= insns(reduce.make_flat(5000))
+    # cumsum: shifted IEEE additions, and the permute network that spreads the carry.
+    assert {"vlalignb", "vadd.sf.sf", "vror", "vdelta"} <= insns(cumsum.make_kernel(13, 100))
 
 
 @needs_llvm
