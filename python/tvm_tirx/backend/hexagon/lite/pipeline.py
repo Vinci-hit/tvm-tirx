@@ -74,32 +74,40 @@ writes, or reads while HVX moves on, needs its own buffer per task in flight
 (``hxl.hmx_tiles(..., stages=2)``); the harness reports a missing one.
 
 ``shared=True`` runs one stream for the whole team instead of one per worker:
-the slots are team-shared VTCM, worker 0 issues every DMA push, pop and the
-flush, and every worker runs every stage (each does its share, e.g. with
-``hxl.parallel``).  Two barriers per iteration make the leader's DMA and the
-team's compute meet, the fork and the join of llama.cpp's ``work_queue_run``::
+the slots are team-shared VTCM, worker 0 (the leader) issues every DMA push
+and pop, and every worker runs every stage and does its share of it
+(``hxl.parallel``).  A stage may name what the leader does around it,
+``hxl.stage(work, before=, after=)``: ``before`` waits for what the stage
+reads (``hmx_pop``), ``after`` starts what consumes its results
+(``hmx_push``).  The protocol puts exactly one barrier in front of each
+stage; the leader's ``before`` of that stage runs ahead of the barrier and
+the ``after`` of the stage that just ended runs behind it.  The DMA pops are
+the ``before`` of stage 0, and a task's stores and the refill of its slots
+are the ``after`` of its last stage::
 
-    for i in range(n + K - 1):
-        if i < n:
-            leader: dma_pop(); dma_pop()
-            barrier()                               # task i's loads are in
-        for each active stage k, task t = i - k:
-            f_k(t, ...)                             # every worker
-            if k == K - 1:
-                barrier()                           # task t's results are out
-                leader: dma_push(store t); dma_push(load t + depth)
+    for i in range(n + K):                          # K stages
+        for k in range(K):                          # stage k runs task t = i - k
+            leader: (k == 0: dma_pop(); dma_pop());  before_k(t)
+            barrier()
+            leader: after_(k-1)(t + 1)              # k == 0: after_(K-1)(i - K),
+                                                    #   then that task's DMA pushes
+            work_k(t)                               # every worker
     leader: dma_flush()
-    barrier()
+    barrier()                                       # the stream is over for everyone
 
-A stage that hands work to the leader or takes it back (an HMX push after
-the team's dequantization, the team's conversion after the leader's pop) puts
-its own ``hxl.barrier()`` in between.
+So the team meets once per stage, where llama.cpp's ``work_queue_run`` forks
+and joins around each one, and a kernel cannot leave out the barrier between
+the team's tiles and the leader's HMX job.  A task's DMA pushes come one
+barrier after its last stage, which is why a shared stream needs
+``depth >= K + 1``.  Everything else is the per-worker protocol: a stage
+without ``before`` / ``after`` just runs, and a stage's own ``hxl.barrier()``
+or ``hxl.leader()`` still means what it says.
 """
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 from tvm_tirx import tirx as _tx
 from tvm_tirx.script import tirx as T
@@ -140,14 +148,53 @@ def _guarded(cond, emit: Callable):
             emit()
 
 
+@dataclass(frozen=True)
+class Stage:
+    """One stage of a staged stream: see :func:`stage`."""
+
+    work: Callable | None = None
+    before: Callable | None = None
+    after: Callable | None = None
+
+
+def stage(
+    work: Callable | None = None,
+    *,
+    before: Callable | None = None,
+    after: Callable | None = None,
+) -> Stage:
+    """A stage of ``hxl.stream(stages=[...])`` with what the leader does around it.
+
+    All three take ``(t, ins, outs)`` like a plain stage function.
+
+    * ``before``: wait for what the stage reads, typically ``hmx_pop()`` of the
+      job an earlier stage of this task started.
+    * ``work``: the stage itself.
+    * ``after``: start what consumes the stage's results, typically
+      ``hmx_push(...)`` of a job a later stage of this task pops.
+
+    In a shared stream ``work`` runs on every worker and ``before`` / ``after``
+    on worker 0 only, on the far sides of the barriers that open and close the
+    stage, so the team's writes are ordered before the push and the pop before
+    the team's reads.  In a per-worker stream the three just run in order.
+    """
+    return Stage(work, before, after)
+
+
+def _between(i, lo: int, hi):
+    """``lo <= i < hi`` as a condition on the loop variable (``i >= 0`` always holds)."""
+    upper = i < hi
+    return upper if lo == 0 else _tx.And(i >= lo, upper)
+
+
 def stream(
     n,
     *,
     loads: Sequence[tuple[VBuf, Callable]] = (),
     stores: Sequence[tuple[VBuf, Callable]] = (),
-    compute: Callable | None = None,
-    stages: Sequence[Callable] | None = None,
-    depth: int = 2,
+    compute: Callable | Stage | None = None,
+    stages: Sequence[Callable | Stage] | None = None,
+    depth: int | None = None,
     shared: bool = False,
 ):
     """Run tasks ``0 .. n-1`` through a ``depth``-deep DDR->VTCM->HVX->VTCM->DDR ring.
@@ -161,20 +208,23 @@ def stream(
         DDR rows (``hxl.rows``) task ``t`` reads into ``slots[t % depth]``.
     stores : [(slots, dst)]
         ``dst(t)`` returns the DDR rows that ``slots[t % depth]`` goes to.
-    compute : (t, ins, outs) -> None
+    compute : (t, ins, outs) -> None, or hxl.stage(...)
         Emits task ``t``'s code; ``ins`` / ``outs`` are this task's stage views
         of the load / store buffers, in order.  Shorthand for ``stages=[compute]``.
-    stages : [(t, ins, outs) -> None]
+    stages : [(t, ins, outs) -> None, or hxl.stage(...)]
         A software pipeline: stage ``k`` of task ``t`` runs ``k`` iterations
         after stage 0 (see the module docstring).  The task's stores and the
         refill of its load slots follow its last stage.
     depth : int
-        Ring depth (2 = double buffering); at least the number of stages.
+        Ring depth, at least the number of stages.  Default: one more than
+        the stages (double buffering for one stage), so that a task's loads
+        run under the iteration before it.
     shared : bool
         One stream for the team (see the module docstring): team-shared
-        slots, worker 0 moves the data, every worker computes; ``n`` must be
-        the same on every worker.  Default: each worker runs its own stream
-        over its own slots.
+        slots, worker 0 moves the data, every worker computes, one barrier
+        per stage; ``n`` must be the same on every worker and ``depth`` at
+        least one more than the stages.  Default: each worker runs its own
+        stream over its own slots.
 
     Every task issues exactly one DMA job per load and per store; to skip a
     transfer return rows with ``n=0`` (a dummy job).
@@ -182,11 +232,14 @@ def stream(
     if (compute is None) == (stages is None):
         raise ValueError("stream takes either compute= or stages=")
     stages = [compute] if compute is not None else list(stages)
+    stages = [s if isinstance(s, Stage) else Stage(s) for s in stages]
     n_stages = len(stages)
     if not n_stages:
         raise ValueError("stages must not be empty")
     if not loads and not stores:
         raise ValueError("stream needs at least one load or store")
+    if depth is None:
+        depth = n_stages + 1
     if not isinstance(depth, int) or depth < 1:
         raise ValueError(f"depth must be a positive int, got {depth!r}")
     if depth < n_stages:
@@ -194,46 +247,49 @@ def stream(
             f"a {n_stages}-stage stream needs depth >= {n_stages}: a task keeps its slots "
             "from its first stage to its last"
         )
+    if shared and depth < n_stages + 1:
+        raise ValueError(
+            f"a shared {n_stages}-stage stream needs depth >= {n_stages + 1}: worker 0 pushes "
+            "a task's stores and refills its slots one barrier after its last stage"
+        )
     for slots, _ in loads:
         _check_slots("load", slots, depth, shared)
     for slots, _ in stores:
         _check_slots("store", slots, depth, shared)
-    # The DMA of a shared stream is the leader's; the barriers are no-ops for one worker.
-    lead = entry.leader if shared else contextlib.nullcontext
-    meet = entry.barrier if shared else (lambda: None)
+    last = n_stages - 1
 
-    def push_load(slots, src, t, stage):
+    def push_load(slots, src, t, slot):
         ddr = src(t)
-        dma(_slot_rows(slots[stage], ddr.width), ddr)
+        dma(_slot_rows(slots[slot], ddr.width), ddr)
 
-    def push_store(slots, dst, t, stage):
+    def push_store(slots, dst, t, slot):
         ddr = dst(t)
-        dma(ddr, _slot_rows(slots[stage], ddr.width), nrows=ddr.n)
+        dma(ddr, _slot_rows(slots[slot], ddr.width), nrows=ddr.n)
 
-    def push_dummy(slots, stage):
-        here = _slot_rows(slots[stage], slots.shape[-1])
+    def push_dummy(slots, slot):
+        here = _slot_rows(slots[slot], slots.shape[-1])
         dma(here, here, nrows=0)
 
-    def run(k, t):
-        """Stage k of task t; after the last stage, t's stores and its slots' refill."""
-        stage = t % depth if depth > 1 else 0
-        stages[k](t, [s[stage] for s, _ in loads], [s[stage] for s, _ in stores])
-        if k < n_stages - 1:
-            return
-        meet()
-        with lead():
-            for slots, dst in stores:
-                push_store(slots, dst, t, stage)
-            if loads:
+    def call(fn, t):
+        """``fn`` on task ``t``'s stage views of the load and store buffers."""
+        if fn is not None:
+            slot = t % depth if depth > 1 else 0
+            fn(t, [s[slot] for s, _ in loads], [s[slot] for s, _ in stores])
 
-                def refill():
-                    for slots, src in loads:
-                        push_load(slots, src, t + depth, stage)
+    def finish(t):
+        """Task ``t`` is done: its stores, and the refill of its load slots."""
+        slot = t % depth if depth > 1 else 0
+        for slots, dst in stores:
+            push_store(slots, dst, t, slot)
+        if loads:
 
-                _guarded(t + depth < n, refill)
+            def refill():
+                for slots, src in loads:
+                    push_load(slots, src, t + depth, slot)
 
-    # Prologue: fill the ring.
-    with lead():
+            _guarded(t + depth < n, refill)
+
+    def fill_ring():
         for b in range(depth):
 
             def fill(b=b):
@@ -245,18 +301,70 @@ def stream(
             _guarded(b < n, fill)
 
     def pops():
-        with lead():
-            for _ in range(len(stores) + len(loads)):
-                T.hexagon.dma_pop()
-        meet()
+        for _ in range(len(stores) + len(loads)):
+            T.hexagon.dma_pop()
 
+    if shared:
+        # One barrier in front of each stage.  Ahead of it the leader waits for
+        # what the stage reads; behind it the leader starts what consumes the
+        # stage that just ended (for stage 0: the last stage of iteration i - 1,
+        # whose task is then done).
+        with entry.leader():
+            fill_ring()
+        with T.serial(n + n_stages) as i:
+            IRBuilder.name("i", i)
+            for k in range(n_stages):
+                task = i - k if k else i  # stage k runs task i - k
+                active = _between(i, k, n + k)
+                if k == 0:
+                    ended = i >= n_stages  # task i - K left the last stage
+                    always = isinstance(n, int) and n >= n_stages
+                    meet = True if always else _tx.Or(active, ended)
+                else:
+                    ended = _between(i, k - 1, n + k - 1)  # stage k - 1 ran task i - k + 1
+                    meet = _between(i, k - 1, n + k)
+
+                def before(k=k, task=task):
+                    with entry.leader():
+                        if k == 0:
+                            pops()
+                        call(stages[k].before, task)
+
+                def after(k=k):
+                    with entry.leader():
+                        if k == 0:
+                            call(stages[last].after, i - n_stages)
+                            finish(i - n_stages)
+                        else:
+                            call(stages[k - 1].after, i - (k - 1) if k > 1 else i)
+
+                if k == 0 or stages[k].before is not None:
+                    _guarded(active, before)
+                _guarded(meet, entry.barrier)
+                if k == 0 or stages[k - 1].after is not None:
+                    _guarded(ended, after)
+                if stages[k].work is not None:
+                    _guarded(active, lambda k=k, task=task: call(stages[k].work, task))
+        with entry.leader():
+            T.hexagon.dma_flush()
+        entry.barrier()  # the last stores have landed, the slots are free: for every worker
+        return
+
+    def run(k, t):
+        """Stage k of task t; after the last stage, t's stores and its slots' refill."""
+        call(stages[k].before, t)
+        call(stages[k].work, t)
+        call(stages[k].after, t)
+        if k == last:
+            finish(t)
+
+    fill_ring()
     if n_stages == 1:
         with T.serial(n) as t:
             IRBuilder.name("t", t)  # reports then read `x[t % 2, ...]`
             pops()
             run(0, t)
     else:
-        last = n_stages - 1
         with T.serial(n + last) as i:
             IRBuilder.name("i", i)
             _guarded(i < n, pops)
@@ -268,9 +376,7 @@ def stream(
                 else:
                     active = _tx.And(i >= k, i < n + k)
                 _guarded(active, lambda k=k: run(k, i - k))
-    with lead():
-        T.hexagon.dma_flush()
-    meet()
+    T.hexagon.dma_flush()
 
 
 def copies(n, *, dst: Callable, src: Callable, in_flight: int = 8):

@@ -40,7 +40,9 @@ traced PTX-level DSL TIRx kernels are written in.  Same three layers::
    pipeline
        ``hxl.stream(n, loads=..., stores=..., compute= | stages=...)``: the
        FIFO DMA ring (llama.cpp's ``dma_pipe_*_run``), which owns every
-       push/pop; ``hxl.copies(n, dst=, src=)`` is the ring without slots.
+       push/pop, and with ``shared=True`` and ``hxl.stage(work, before=,
+       after=)`` every barrier between the team and the thread that drives
+       HMX; ``hxl.copies(n, dst=, src=)`` is the ring without slots.
 
 3. **``hxl.idioms``, a library**: plain functions over bare instructions,
    each documenting the sequence it expands to (``add_f32``, ``exp_f32``,
@@ -61,7 +63,7 @@ from . import idioms
 from .contract import ContractError, check_contract, inspect_contract
 from .entry import Kernel, barrier, device_entry, kernel, leader, num_workers, parallel, worker_id
 from .memory import Rows, VBuf, dma, hmx_tiles, local, rows, vtcm
-from .pipeline import copies, stream
+from .pipeline import Stage, copies, stage, stream
 
 hvx = _T.hvx
 hexagon = _T.hexagon
@@ -77,6 +79,7 @@ __all__ = [
     "ContractError",
     "Kernel",
     "Rows",
+    "Stage",
     "VBuf",
     "barrier",
     "check_contract",
@@ -94,6 +97,7 @@ __all__ = [
     "num_workers",
     "parallel",
     "rows",
+    "stage",
     "stream",
     "vtcm",
     "worker_id",

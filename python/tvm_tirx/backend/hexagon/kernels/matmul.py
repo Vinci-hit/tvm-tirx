@@ -113,15 +113,19 @@ def make_hmx_kernel(
     queue); the ``workers`` HVX threads share the conversions, as llama.cpp
     runs them with ``work_queue_run``: the activation tiles once, then per
     chunk the dequantization and the output tiles.  The chunk loop is a
-    two-stage shared ``hxl.stream``: stage 0 of chunk ``t`` dequantizes its
-    weights into fp16 tiles ``w16[t % 2]`` (quantized weights only; a barrier,
-    then worker 0 pushes HMX job ``t`` into output buffer ``t % 2`` and returns
-    at once); stage 1 runs one iteration later, after job ``t + 1`` has
-    started: worker 0 pops job ``t``, and after a barrier the team converts its
-    tiles while HMX computes the next chunk.  ``depth=3`` (one slot more than
-    the stages) lets the weight DMA of a chunk run under the iteration before
-    it.  ``w16_stages=1`` plants the bug of one dequant buffer (the harness
-    reports it).
+    two-stage shared ``hxl.stream``, one barrier per stage:
+
+    0. the team dequantizes chunk ``t`` into fp16 tiles ``w16[t % 2]``
+       (quantized weights only); behind the next barrier worker 0 pushes HMX
+       job ``t`` into output buffer ``t % 2`` and returns at once;
+    1. one iteration later worker 0 pops job ``t``; behind that barrier it
+       pushes job ``t + 1``, and the team converts job ``t``'s tiles while HMX
+       computes the next chunk.
+
+    ``depth=3`` (one slot more than the stages, the least a shared stream
+    takes) lets the weight DMA of a chunk run under the iteration before it.
+    ``w16_stages=1`` plants the bug of one dequant buffer (the harness reports
+    it).
     """
     if weights not in WEIGHTS:
         raise ValueError(f"unknown weights {weights!r}; expected one of {WEIGHTS}")
@@ -161,29 +165,30 @@ def make_hmx_kernel(
         hi.tiles_from_rows(act, x_rows, mt, kt, parallel=True)  # fp16 tiles [r][d]
         hxl.barrier()
 
-        def start(t, ins, outs):  # stage 0: (dequantize,) then start HMX job t
-            w = ins[0]
-            if quantized:
-                w = w16[t % w16_stages]
-                with hxl.parallel(nc * kt) as i:  # each worker dequantizes its tiles
-                    hi.dequant_tile(w, i, ins[0], i, weights)
-                hxl.barrier()
-            with hxl.leader():
-                hxl.hexagon.hmx_push(
-                    out[t % 2].ptr(0, 0), act.ptr(0, 0), w.ptr(0, 0), scales.ptr(0), mt, nc, kt
-                )
+        def dequantize(t, ins, outs):  # the team: chunk t's weights -> fp16 tiles
+            with hxl.parallel(nc * kt) as i:
+                hi.dequant_tile(w16[t % w16_stages], i, ins[0], i, weights)
 
-        def finish(t, ins, outs):  # stage 1, one iteration later: job t's tiles -> f32 rows
-            with hxl.leader():
-                hxl.hexagon.hmx_pop()
-            hxl.barrier()
+        def start(t, ins, outs):  # worker 0: HMX job t
+            w = w16[t % w16_stages] if quantized else ins[0]
+            hxl.hexagon.hmx_push(
+                out[t % 2].ptr(0, 0), act.ptr(0, 0), w.ptr(0, 0), scales.ptr(0), mt, nc, kt
+            )
+
+        def wait(t, ins, outs):  # worker 0, one iteration later
+            hxl.hexagon.hmx_pop()
+
+        def convert(t, ins, outs):  # the team: job t's tiles -> f32 rows
             hi.rows_from_tiles(outs[0], out[t % 2], mt, nc, parallel=True)
 
         hxl.stream(
             n_chunks,
             loads=[(w_slots, lambda t: hxl.rows(Wt, t * nc * kt, nc * kt))],
             stores=[(y_slots, lambda t: hxl.rows(Y, 0, m, cols=(t * nc * TILE, nc * TILE)))],
-            stages=[start, finish],
+            stages=[
+                hxl.stage(dequantize if quantized else None, after=start),
+                hxl.stage(convert, before=wait),
+            ],
             depth=depth,
             shared=True,
         )
