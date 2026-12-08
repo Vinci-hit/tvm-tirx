@@ -169,13 +169,24 @@ class VBuf:
         return f"<hxl.VBuf {self.name} {self.shape} {self.dtype}>"
 
 
-def vtcm(shape, dtype: str = "float32", *, stages: int | None = None, name: str | None = None):
+def vtcm(
+    shape,
+    dtype: str = "float32",
+    *,
+    stages: int | None = None,
+    name: str | None = None,
+    align: int | None = None,
+):
     """Allocate a VTCM tensor of ``shape`` (with ``stages`` copies in front).
 
     Shared by the team if allocated before ``hxl.device_entry``, private to
-    each worker after it.  The arena places it 128-byte aligned.
+    each worker after it.  The arena places it 128-byte aligned, or
+    ``align``-byte aligned (a power of two, e.g. 2048 for HMX tiles).
     """
     shape = tuple(shape)
+    if align is not None and (align < VECTOR_BYTES or align & (align - 1)):
+        raise ValueError(f"align must be a power of two >= {VECTOR_BYTES}, got {align}")
+    pad = align or VECTOR_BYTES
     if stages is not None:
         if not isinstance(stages, int) or stages < 1:
             raise ValueError(f"stages must be a positive int, got {stages!r}")
@@ -185,7 +196,7 @@ def vtcm(shape, dtype: str = "float32", *, stages: int | None = None, name: str 
         if not isinstance(d, int):
             raise TypeError(f"VTCM shapes are static; got {shape}")
         nbytes *= d
-    nbytes = (nbytes + VECTOR_BYTES - 1) // VECTOR_BYTES * VECTOR_BYTES
+    nbytes = (nbytes + pad - 1) // pad * pad + (pad - VECTOR_BYTES)  # worst-case padding
     session = entry.current(required=False)
     context = getattr(entry._TLS, "trace", None)  # pylint: disable=protected-access
     if context is None:
@@ -197,10 +208,25 @@ def vtcm(shape, dtype: str = "float32", *, stages: int | None = None, name: str 
         session.vtcm_private += nbytes
     else:
         session.vtcm_shared += nbytes
-    tensor = I.bind_(I.alloc_tensor(ty_args=[I.Tensor(shape, dtype, scope=VTCM)]), name=name)
+    ty = I.Tensor(shape, dtype, scope=VTCM, align=align or -1)
+    tensor = I.bind_(I.alloc_tensor(ty_args=[ty]), name=name)
     if shared:
         context.shared_tensors.append(tensor)
     return VBuf(tensor, name=name or "vtcm")
+
+
+#: An HMX tile: 32 x 32 fp16 with row pairs interleaved (see ``backend.hexagon.hmx``).
+HMX_TILE_ELEMS = 1024
+HMX_TILE_BYTES = 2048
+
+
+def hmx_tiles(count: int, *, stages: int | None = None, name: str | None = None):
+    """``count`` HMX tiles in VTCM: a ``(count, 1024)`` fp16 buffer, 2048-byte aligned.
+
+    ``buf.ptr(i, 0)`` is tile ``i``, the operand form ``hmx_push`` takes; a tile
+    row pair ``p`` is the vector at ``buf.vload(i, 64 * p)``.
+    """
+    return vtcm((count, HMX_TILE_ELEMS), "float16", stages=stages, name=name, align=HMX_TILE_BYTES)
 
 
 def is_shared(tensor) -> bool:

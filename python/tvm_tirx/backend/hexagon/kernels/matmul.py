@@ -26,8 +26,12 @@ ggml's convention: ``W`` is ``N x K`` (weights, ``src0``), ``X`` is ``M x K``
   ``M x nb`` result block streams back into columns ``n0 .. n0+nb`` of ``Y``
   with one strided 2-D DMA.
 
-The HMX path (``matmul-hmx-*.c``) uses the same stream with ``hmx_push`` /
-``hmx_pop`` in ``compute``; it is the next step.
+``make_hmx_kernel`` is the HMX path (``matmul-hmx-f16.c``,
+``hmx_f16_mm_2d_pipelined``): activations become fp16 tiles once, weights
+arrive pre-tiled (the host repack, ``htp-repack.cpp``) and stream through VTCM
+a chunk of ``nc`` column tiles at a time.  Each chunk is one HMX job; HVX
+turns the output tiles of job ``t - 1`` back into f32 rows of ``Y`` while HMX
+runs job ``t``, and the weight DMA of the next chunk overlaps both.
 """
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
@@ -72,6 +76,95 @@ def make_kernel(m: int, n: int, k: int, *, nb: int = 8, workers: int = 6):
         )
 
     return matmul
+
+
+TILE = 32
+
+
+def make_hmx_kernel(m: int, n: int, k: int, *, nc: int = 2, depth: int = 2):
+    """``Y (m x n) = X (m x k) @ W (n x k)^T`` on HMX: f32 activations, fp16 weights.
+
+    ``Wt`` is ``W`` pre-tiled by the host (:func:`hmx_inputs`): ``n/32 x k/32``
+    tiles, column tile major.  ``m`` is padded up to whole 32-row tiles with
+    zero rows; ``k`` and ``n`` must be multiples of 32 (``n`` of ``32 * nc``).
+    One HVX thread drives HMX (the harness does not model HMX in a team yet).
+
+    The chunk loop is a lagged ``hxl.stream``: ``compute(t)`` pushes HMX job
+    ``t`` into output buffer ``t % 2`` and returns at once; ``retire`` pops job
+    ``t - 1`` and ``finish(t - 1)`` converts its tiles while job ``t`` runs.
+    """
+    if k % TILE or n % (TILE * nc):
+        raise ValueError(f"k={k} must be a multiple of 32 and n={n} of {TILE * nc}")
+    mt, kt, n_chunks = -(-m // TILE), k // TILE, n // (TILE * nc)
+
+    @hxl.kernel()
+    def matmul_hmx(
+        Wt: hxl.Tensor((n // TILE * kt, 1024), "float16"),
+        X: hxl.Tensor((m, k), "float32"),
+        Y: hxl.Tensor((m, n), "float32"),
+    ):
+        hxl.device_entry(workers=1)
+        # Activations: DDR -> VTCM rows (zero padding rows) -> fp16 tiles [r][d].
+        x_rows = hxl.vtcm((mt * TILE, k), "float32", name="x_rows")
+        if m < mt * TILE:
+            with hxl.serial(m, mt * TILE) as i, hxl.serial(kt) as d:
+                x_rows.vstore(i, d * TILE, hi.splat_f32(0.0))
+        hi.copy(hxl.rows(x_rows, 0, m), hxl.rows(X, 0, m))
+        act = hxl.hmx_tiles(mt * kt, name="act")
+        hi.tiles_from_rows(act, x_rows, mt, kt)
+        scales = hxl.vtcm((128,), "float16", name="scales", align=256)
+        hi.hmx_scales(scales)
+
+        w_slots = hxl.hmx_tiles(nc * kt, stages=depth, name="w")
+        y_slots = hxl.vtcm((mt * TILE, nc * TILE), "float32", stages=depth, name="y")
+        out = hxl.hmx_tiles(mt * nc, stages=2, name="out")  # job t writes out[t % 2]
+
+        def compute(t, ins, outs):  # start HMX job t
+            w = ins[0]
+            hxl.hexagon.hmx_push(
+                out[t % 2].ptr(0, 0), act.ptr(0, 0), w.ptr(0, 0), scales.ptr(0), mt, nc, kt
+            )
+
+        def finish(t, ins, outs):  # job t is retired: its fp16 tiles -> f32 rows
+            hi.rows_from_tiles(outs[0], out[t % 2], mt, nc)
+
+        hxl.stream(
+            n_chunks,
+            loads=[(w_slots, lambda t: hxl.rows(Wt, t * nc * kt, nc * kt))],
+            stores=[(y_slots, lambda t: hxl.rows(Y, 0, m, cols=(t * nc * TILE, nc * TILE)))],
+            compute=compute,
+            finish=finish,
+            retire=hxl.hexagon.hmx_pop,
+            depth=depth,
+        )
+
+    return matmul_hmx
+
+
+def hmx_inputs(m: int, n: int, k: int, seed: int = 0):
+    """Inputs of :func:`make_hmx_kernel`: ``W`` as fp16 and pre-tiled, as the host repacks it."""
+    from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
+
+    rng = np.random.default_rng(seed)
+    w = rng.standard_normal((n, k)).astype(np.float16)
+    return {
+        "Wt": hmx.tiles_from_matrix(w.T, transpose=True),
+        "X": rng.standard_normal((m, k)).astype(np.float32),
+        "Y": np.zeros((m, n), np.float32),
+    }
+
+
+def hmx_reference(Wt, X, **_):
+    """fp16 inputs, f32 accumulate, fp16 output tiles: what the HMX jobs compute."""
+    from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
+
+    kt = X.shape[1] // TILE
+    # Tile c * kt + d is block (d, c) of W^T, i.e. W^T[32d:32d+32, 32c:32c+32].
+    w_t = np.block(
+        [[hmx.from_tile(Wt[c * kt + d]) for c in range(Wt.shape[0] // kt)] for d in range(kt)]
+    )
+    x16 = X.astype(np.float16).astype(np.float32)
+    return {"Y": (x16 @ w_t.astype(np.float32)).astype(np.float16).astype(np.float32)}
 
 
 def reference(W, X, **_):

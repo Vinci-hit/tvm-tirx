@@ -57,7 +57,7 @@ from tvm_tirx.script import tirx as _T
 from . import idioms
 from .contract import ContractError, check_contract, inspect_contract
 from .entry import Kernel, barrier, device_entry, kernel, num_workers, worker_id
-from .memory import Rows, VBuf, dma, local, rows, vtcm
+from .memory import Rows, VBuf, dma, hmx_tiles, local, rows, vtcm
 from .pipeline import stream
 
 hvx = _T.hvx
@@ -80,6 +80,7 @@ __all__ = [
     "device_entry",
     "dma",
     "hexagon",
+    "hmx_tiles",
     "hvx",
     "idioms",
     "inspect_contract",

@@ -17,6 +17,7 @@
 """ggml-hexagon operators written in hexagon-lite: harness-clean and compilable."""
 
 import functools
+import re
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,22 @@ def test_matmul(m, n, k):
     assert_clean(kernel.check(matmul.inputs(m, n, k), matmul.reference, rtol=1e-4, atol=1e-4))
 
 
+# m: one partial row tile, exact tiles, a partial second tile; depth 3 and one-tile chunks.
+@pytest.mark.parametrize(
+    "m, n, k, nc, depth",
+    [(1, 64, 64, 2, 2), (5, 128, 96, 2, 2), (32, 64, 32, 1, 2), (33, 192, 64, 1, 3)],
+)
+def test_matmul_hmx(m, n, k, nc, depth):
+    kernel = matmul.make_hmx_kernel(m, n, k, nc=nc, depth=depth)
+    data = matmul.hmx_inputs(m, n, k)
+    assert_clean(kernel.check(data, matmul.hmx_reference, rtol=2e-3, atol=1e-3))
+
+
+def test_matmul_hmx_needs_whole_tiles():
+    with pytest.raises(ValueError, match="multiple of 32"):
+        matmul.make_hmx_kernel(4, 64, 48)
+
+
 # -- they compile to Hexagon code ---------------------------------------------------
 
 needs_llvm = pytest.mark.skipif(
@@ -110,6 +127,21 @@ def test_kernel_compiles_for_sm8750(name):
     assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_pop" in ll
     assert "TVMBackendParallelLaunch" in ll
     assert "llvm.hexagon.V6." in ll
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_hmx_matmul_compiles_with_aligned_tiles():
+    ll = matmul.make_hmx_kernel(5, 128, 96).llvm_ir()
+    assert "tirx_hexagon_hmx_push" in ll and "tirx_hexagon_hmx_pop" in ll
+    assert "llvm.hexagon.V6." in ll
+    # VTCM arena offsets of the HMX operands: tiles 2048-byte, scales 256-byte aligned.
+    offsets = dict(
+        re.findall(r"%(act|w|out|scales) = getelementptr inbounds[^,]*, ptr %\w+, i32 (\d+)", ll)
+    )
+    assert set(offsets) == {"act", "w", "out", "scales"}, offsets
+    assert all(int(offsets[name]) % 2048 == 0 for name in ("act", "w", "out")), offsets
+    assert int(offsets["scales"]) % 256 == 0, offsets
 
 
 if __name__ == "__main__":
