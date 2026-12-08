@@ -226,3 +226,28 @@ def stream(
                     active = _tx.And(i >= k, i < n + k)
                 _guarded(active, lambda k=k: run(k, i - k))
     T.hexagon.dma_flush()
+
+
+def copies(n, *, dst: Callable, src: Callable, in_flight: int = 8):
+    """``n`` DMA copies ``dst(t) <- src(t)`` with at most ``in_flight`` outstanding.
+
+    The ring without VTCM slots: llama.cpp's push-until-full loop for copies
+    that need no compute (``get_rows`` of one type, ``cpy``, ``concat``), DDR to
+    DDR or into VTCM.  Nothing is reused, so the bound only keeps the queue
+    (255 jobs) from overflowing::
+
+        for t in range(n):
+            dma_push(dst(t) <- src(t))
+            dma_wait(in_flight)
+        dma_flush()
+
+    ``src(t)`` may read memory (a row index loaded from VTCM): that is how a
+    gather of rows is written.
+    """
+    if not 0 < in_flight < 255:
+        raise ValueError(f"in_flight={in_flight} must be in 1..254 (the queue holds 255 jobs)")
+    with T.serial(n) as t:
+        IRBuilder.name("t", t)
+        dma(dst(t), src(t))
+        T.hexagon.dma_wait(in_flight)
+    T.hexagon.dma_flush()

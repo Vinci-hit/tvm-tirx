@@ -62,7 +62,7 @@ for the chip (default `qcom/sm8750`).
 | Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
 | Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
 | Primitive: memory | `vtcm(shape, dtype, stages=, align=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
-| Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=)` | `RingState`, `Pipeline`/`PipelineState` |
+| Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
 | Library | `hxl.idioms` | `txl.idioms` |
 
 Primitives exist only for what the ISA has no word for. Everything else is either
@@ -105,7 +105,14 @@ DDR -> VTCM -> HVX -> VTCM -> DDR through a ring of `depth` slots. `src(t)` and
 `dst(t)` return the DDR rows of task `t`; `compute(t, ins, outs)` gets the stage
 views. The protocol issues every push and pop (dummy pushes keep the pops uniform),
 so a missing pop, a reused in-flight slot or a missing flush cannot be written.
-Loads only (reductions) and stores only (generators) are the same call.
+Loads only (reductions) and stores only (generators) are the same call. `src(t)`
+may read memory: `get_rows` loads its row index from VTCM inside `src`, so each DMA
+descriptor takes a data-dependent source row.
+
+`hxl.copies(n, dst=, src=, in_flight=8)` is the ring without slots, for copies that
+need no compute (same-type `get_rows`, `cpy`, `concat`): one push per task, then
+`dma_wait(in_flight)` so at most `in_flight` jobs are outstanding (the queue holds
+255), then a flush. It is llama.cpp's push-until-full loop.
 
 With `stages=[f0, f1, ...]` instead of `compute=` the stream is a software
 pipeline: stage `k` of task `t` runs in iteration `t + k`, and an iteration runs
@@ -143,7 +150,9 @@ HMX jobs per task (QK in stage 0, PV in stage 1, the f32 accumulation in stage 2
 - constants and lanes: `splat_f32 zero lane0`, `f16_to_f32 f32_to_f16`
 - reductions over the 32 lanes: `reduce_sum_f32 reduce_max_f32`
 - math (ports of llama.cpp `htp/hvx-*.h`): `exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32
-  silu_f32 floor_f32 truncate_f32`
+  silu_f32 sincos_f32 floor_f32 truncate_f32`
+- lanes: `deinterleave_f32` / `interleave_f32` (even and odd elements of 64, one
+  `vdeal` / `vshuff` of words) and `rotate_f32(x0, x1, c, s)` (rope's rotation)
 - rows: `row_map(fn, out, ins)` and `row_reduce(fn, init, ins, outs=())` loop over the
   vectors of one VTCM row
 - work and copies: `split(n)`, `row_blocks(rows, block)`, `copy(dst, src)`,
@@ -177,11 +186,17 @@ that HVX dequantizes chunk by chunk under the previous HMX job), `flash_attn` (o
 head on HMX: f32 Q and O, f16 K, V and mask, online softmax on HVX, a three-stage
 stream over the KV blocks). `tvm_tirx.backend.hexagon.quant` is the host side of the
 quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
-byte-identical to `htp-repack.cpp`.
+byte-identical to `htp-repack.cpp`. `get_rows` (`Y = W[Idx]`: same type as
+DDR -> DDR copies, f16 -> f32 through HVX) and `rope` (normal and neox, f32: a
+per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it)
+take their row or position from data.
 
 ## Not covered yet
 
 HMX driven from a thread team (the harness models HMX on one thread only, so the
 dequantization runs on the HMX thread too), the other quantized formats (K-quants,
-IQ, MXFP4), gather/scatter kernels (rope, get_rows), f16 rows on HVX, and rows that
-are not a multiple of the vector width (masked tail stores).
+IQ, MXFP4), `vgather` / `vscatter` kernels (`cpy` of permuted tensors, `im2col`,
+`upscale`), rope's YaRN scaling, partial rotation and M-RoPE, f16 rows on HVX, rows
+that are not a multiple of the vector width (masked tail stores), and constant
+tables: llama.cpp keeps lookup tables and lane-index vectors as static data, while
+here the host passes them in (rope's `Freq`).
