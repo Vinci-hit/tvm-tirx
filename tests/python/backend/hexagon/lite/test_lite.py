@@ -18,8 +18,6 @@
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
 
-import contextlib
-
 import numpy as np
 import pytest
 
@@ -209,6 +207,23 @@ def test_leader_and_parallel_are_plain_code_for_one_worker():
     assert "if " not in one and "parallel" not in one and "range(4)" in one, one
 
 
+# What only worker 0 reaches cannot be team work; one worker or six, the trace says so.
+@pytest.mark.parametrize("workers", [1, 6])
+@pytest.mark.parametrize("what", ["barrier", "parallel"])
+def test_team_calls_inside_leader_are_rejected(what, workers):
+    with pytest.raises(RuntimeError, match=rf"hxl\.{what}.* inside hxl\.leader\(\)"):
+
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((32,), F32)):
+            buf = hxl.vtcm((4, 32), F32, name="buf")
+            hxl.device_entry(workers=workers)
+            with hxl.leader():
+                if what == "barrier":
+                    hxl.barrier()
+                else:
+                    hi.tiles_from_rows(hxl.hmx_tiles(1), buf, 1, 1, parallel=True)
+
+
 # -- the DMA stream ----------------------------------------------------------------
 
 
@@ -328,11 +343,62 @@ def make_shared_copy_kernel(rows, cols=64, block=4, depth=2, workers=6):
 
 
 @pytest.mark.parametrize("rows", [1, 4, 5, 13])
-@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("depth", [2, 3, 4])
 def test_shared_stream_is_clean_for_any_task_count(rows, depth):
     x = np.random.default_rng(rows).standard_normal((rows, 64)).astype(np.float32)
     report = make_shared_copy_kernel(rows, depth=depth).check(
         {"X": x, "Y": np.zeros_like(x)}, {"Y": x + 1}, rtol=1e-6, atol=1e-6
+    )
+    assert report.verdict == "clean", report.format()
+
+
+def test_shared_stream_needs_a_slot_more_than_its_stages():
+    # Worker 0 pushes a task's stores one barrier after its last stage, when the pops
+    # of the next task are already behind it.
+    with pytest.raises(ValueError, match="shared 1-stage stream needs depth >= 2"):
+        make_shared_copy_kernel(8, depth=1)
+
+
+def test_slots_are_free_when_a_shared_stream_returns():
+    # The stream ends with worker 0's flush and a barrier, so the team may write a
+    # store slot at once: without the barrier its last DMA store could still read it.
+    rows, block = 12, 4
+
+    @hxl.kernel()
+    def reuse(
+        X: hxl.Tensor((rows, 32), F32),
+        Y: hxl.Tensor((rows, 32), F32),
+        Z: hxl.Tensor((block, 32), F32),
+    ):
+        xs = hxl.vtcm((block, 32), F32, stages=2, name="xs")
+        ys = hxl.vtcm((block, 32), F32, stages=2, name="ys")
+        hxl.device_entry(workers=6)
+        one = hi.splat_f32(1.0)
+
+        def compute(t, ins, outs):
+            with hxl.parallel(block) as r:
+                outs[0].vstore(r, 0, hi.add_f32(ins[0].vload(r, 0), one))
+
+        hxl.stream(
+            rows // block,
+            loads=[(xs, lambda t: hxl.rows(X, t * block, block))],
+            stores=[(ys, lambda t: hxl.rows(Y, t * block, block))],
+            compute=compute,
+            shared=True,
+        )
+        with hxl.parallel(block) as r:
+            ys[0].vstore(r, 0, one)
+        hxl.barrier()
+        with hxl.leader():
+            hi.copy(hxl.rows(Z, 0, block), hxl.rows(ys[0], 0, block))
+
+    x = np.random.default_rng(0).standard_normal((rows, 32)).astype(np.float32)
+    ones = np.ones((block, 32), np.float32)
+    report = reuse.check(
+        {"X": x, "Y": np.zeros_like(x), "Z": np.zeros_like(ones)},
+        {"Y": x + 1, "Z": ones},
+        rtol=1e-6,
+        atol=1e-6,
     )
     assert report.verdict == "clean", report.format()
 
@@ -753,6 +819,94 @@ def test_staged_stream_options_are_checked():
         trace_stream(compute=lambda *_: None, stages=[lambda *_: None])
 
 
+def make_hooked_kernel(n_tasks, shared, depth=3, block=4):
+    """Y = 8X + 7 through a two-stage stream whose stages have both hooks.
+
+    Six steps per block, each reading what the step before it wrote: ``before``,
+    the stage, ``after``, twice.  ``shared``: one stream for a team of six, where
+    worker 0 runs the hooks and the team shares the stages; else a stream per
+    worker, where a worker runs all six in order.
+    """
+    rows = n_tasks * block
+
+    @hxl.kernel()
+    def hooked(X: hxl.Tensor((rows, 32), F32), Y: hxl.Tensor((rows, 32), F32)):
+        def buffers():  # the DMA slots, and two scratch blocks (two tasks are in flight)
+            slots = [hxl.vtcm((block, 32), F32, stages=depth, name=name) for name in ("xs", "ys")]
+            return slots + [hxl.vtcm((block, 32), F32, stages=2, name=name) for name in "ab"]
+
+        if shared:
+            xs, ys, a, b = buffers()  # before the entry: shared by the team
+        hxl.device_entry(workers=6 if shared else 3)
+        if shared:
+            count, row0, team = n_tasks, (lambda t: t * block), hxl.parallel
+        else:
+            xs, ys, a, b = buffers()
+            blocks = hi.row_blocks(rows, block)
+            count, row0, team = blocks.count, blocks.row0, hxl.serial
+        one = hi.splat_f32(1.0)
+
+        def double(v):
+            return hi.add_f32(v, v)
+
+        def plus_one(v):
+            return hi.add_f32(v, one)
+
+        def block_map(loop, fn, dst, src):
+            with loop(block) as r:
+                dst.vstore(r, 0, fn(src.vload(r, 0)))
+
+        def from_slot(t, ins, outs):  # worker 0, before stage 0: the slot is loaded
+            block_map(hxl.serial, double, a[t % 2], ins[0])  # 2X
+
+        def stage_0(t, ins, outs):  # the team
+            block_map(team, plus_one, a[t % 2], a[t % 2])  # 2X + 1
+
+        def between(t, ins, outs):  # worker 0, after stage 0: the team's rows are written
+            block_map(hxl.serial, double, b[t % 2], a[t % 2])  # 4X + 2
+
+        def again(t, ins, outs):  # worker 0, before stage 1, an iteration later
+            block_map(hxl.serial, plus_one, b[t % 2], b[t % 2])  # 4X + 3
+
+        def stage_1(t, ins, outs):  # the team
+            block_map(team, double, outs[0], b[t % 2])  # 8X + 6
+
+        def to_slot(t, ins, outs):  # worker 0, after the last stage: then the store
+            block_map(hxl.serial, plus_one, outs[0], outs[0])  # 8X + 7
+
+        hxl.stream(
+            count,
+            loads=[(xs, lambda t: hxl.rows(X, row0(t), block))],
+            stores=[(ys, lambda t: hxl.rows(Y, row0(t), block))],
+            stages=[
+                hxl.stage(stage_0, before=from_slot, after=between),
+                hxl.stage(stage_1, before=again, after=to_slot),
+            ],
+            depth=depth,
+            shared=shared,
+        )
+
+    return hooked
+
+
+# Fewer tasks than stages, as many, and more; the least depth and one more.
+@pytest.mark.parametrize("n_tasks", [1, 2, 5])
+@pytest.mark.parametrize("shared, depth", [(True, 3), (True, 4), (False, 2), (False, 3)])
+def test_stage_hooks_run_around_their_stage(n_tasks, shared, depth):
+    x = np.random.default_rng(n_tasks).standard_normal((4 * n_tasks, 32)).astype(np.float32)
+    report = make_hooked_kernel(n_tasks, shared, depth).check(
+        {"X": x, "Y": np.zeros_like(x)}, {"Y": 8 * x + 7}, rtol=1e-6, atol=1e-5
+    )
+    assert report.verdict == "clean", report.format()
+
+
+def test_a_shared_stream_has_one_barrier_per_stage():
+    # The team meets once in front of each stage of an iteration, and once when the
+    # stream is over; a stream per worker never does.
+    assert make_hooked_kernel(5, True).func.script().count("T.cpu_parallel_barrier()") == 2 + 1
+    assert "barrier" not in make_hooked_kernel(5, False).func.script()
+
+
 # -- HMX tiles and jobs ----------------------------------------------------------------
 
 
@@ -861,7 +1015,8 @@ def make_hmx_chain(schedule):
     """Three one-tile HMX jobs ``A @ W[t]`` streamed through VTCM.
 
     ``sync`` waits for each job in ``compute``; ``pipelined`` overlaps job ``t``
-    with copying out job ``t - 1``; the other two are that pipeline with a bug.
+    with copying out job ``t - 1``, and ``hooks`` is the same pipeline with the push
+    and the pop as stage hooks; the other two are that pipeline with a bug.
     """
     staged = schedule != "sync"
     out_stages = 1 if schedule in ("sync", "one_out_buffer") else 2
@@ -898,11 +1053,17 @@ def make_hmx_chain(schedule):
                 hxl.hexagon.hmx_pop()
             copy_out(t, ins, outs)
 
+        if schedule == "hooks":  # a stage with nothing but its hook, and a hooked stage
+            wait = lambda t, ins, outs: hxl.hexagon.hmx_pop()  # noqa: E731
+            stages = [hxl.stage(after=start), hxl.stage(copy_out, before=wait)]
+        else:
+            stages = [start, finish] if staged else [start]
         hxl.stream(
             3,
             loads=[(w, lambda t: hxl.rows(Wt, t, 1))],
             stores=[(y, lambda t: hxl.rows(Y, t, 1))],
-            stages=[start, finish] if staged else [start],
+            stages=stages,
+            depth=2,  # as many slots as stages: the least a stream per worker takes
         )
 
     return hmx_chain
@@ -930,7 +1091,7 @@ def hmx_chain_check(schedule):
     return make_hmx_chain(schedule).check(data, want, rtol=2e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize("schedule", ["sync", "pipelined"])
+@pytest.mark.parametrize("schedule", ["sync", "pipelined", "hooks"])
 def test_hmx_jobs_in_a_stream_are_clean(schedule):
     report = hmx_chain_check(schedule)
     assert report.verdict == "clean", report.format()
@@ -952,13 +1113,16 @@ def test_a_staged_hmx_stream_without_its_pop_is_caught():
 
 def make_team_hmx_chain(bug=None):
     """The pipelined chain on a team of six, as the HMX matmul runs: worker 0 does the
-    DMA and drives HMX, the team copies tiles.
+    DMA and drives HMX from the stage hooks, the team copies tiles.
 
     Stage 0 of task ``t``: every worker copies its share of weight tile ``t`` into
-    ``w16[t % 2]`` (where the matmul dequantizes), a barrier, worker 0 pushes job
-    ``t``.  Stage 1: worker 0 pops it, a barrier, the team copies the result out.
-    ``bug`` plants one mistake.
+    ``w16[t % 2]`` (where the matmul dequantizes); after it worker 0 pushes job
+    ``t``.  Before stage 1 worker 0 pops the job; the team copies the result out.
+    The shared stream puts its barrier between each hook and the stage.  ``bug``
+    plants one mistake; ``own_barriers`` is the same kernel without hooks, with
+    the two barriers written by hand.
     """
+    in_stage = ("push_in_the_stage", "every_worker_drives_hmx", "own_barriers")
 
     @hxl.kernel()
     def team_chain(
@@ -969,7 +1133,7 @@ def make_team_hmx_chain(bug=None):
         act = hxl.hmx_tiles(1, name="act")
         scales = hxl.vtcm((128,), "float16", name="scales", align=256)
         w = hxl.hmx_tiles(1, stages=3, name="w")
-        w16 = hxl.hmx_tiles(1, stages=2, name="w16")
+        w16 = hxl.hmx_tiles(1, stages=1 if bug == "one_operand_buffer" else 2, name="w16")
         y = hxl.hmx_tiles(1, stages=3, name="y")
         out = hxl.hmx_tiles(1, stages=2, name="out")
         hxl.device_entry(workers=6)
@@ -977,30 +1141,35 @@ def make_team_hmx_chain(bug=None):
             hi.copy(hxl.rows(act, 0, 1), hxl.rows(A, 0, 1))
             hi.hmx_scales(scales)
         hxl.barrier()
-        drives_hmx = contextlib.nullcontext if bug == "every_worker_drives_hmx" else hxl.leader
 
         def team_copy(dst, src):  # 16 vectors, three per worker
             with hxl.parallel(16) as p:
                 dst.vstore(0, 64 * p, src.vload(0, 64 * p))
 
         def start(t, ins, outs):
-            team_copy(w16[t % 2], ins[0])
-            if bug != "no_barrier_before_push":
-                hxl.barrier()
-            with drives_hmx():
-                tiles = (out[t % 2].ptr(0, 0), act.ptr(0, 0), w16[t % 2].ptr(0, 0), scales.ptr(0))
-                hxl.hexagon.hmx_push(*tiles, 1, 1, 1)
+            tiles = (out[t % 2].ptr(0, 0), act.ptr(0, 0), w16[0].ptr(0, 0), scales.ptr(0))
+            if bug != "one_operand_buffer":
+                tiles = (tiles[0], tiles[1], w16[t % 2].ptr(0, 0), tiles[3])
+            hxl.hexagon.hmx_push(*tiles, 1, 1, 1)
 
-        def finish(t, ins, outs):
-            if bug in ("handoff", "pop_on_another_worker"):
-                if bug == "handoff":
-                    hxl.barrier()
-                with hxl.if_(hxl.worker_id() == 1), hxl.then_():
-                    hxl.hexagon.hmx_pop()
-            else:
-                with drives_hmx():
-                    hxl.hexagon.hmx_pop()
-            if bug != "no_barrier_after_pop":
+        def wait(t, ins, outs):
+            hxl.hexagon.hmx_pop()
+
+        def copy_in(t, ins, outs):
+            team_copy(w16[0 if bug == "one_operand_buffer" else t % 2], ins[0])
+            if bug == "own_barriers":
+                hxl.barrier()
+            if bug == "every_worker_drives_hmx":
+                start(t, ins, outs)
+            elif bug in in_stage:  # not in `after`: no barrier since the team's writes
+                with hxl.leader():
+                    start(t, ins, outs)
+
+        def copy_out(t, ins, outs):
+            if bug in ("pop_in_the_stage", "own_barriers"):  # not in `before`
+                with hxl.leader():
+                    wait(t, ins, outs)
+            if bug == "own_barriers":
                 hxl.barrier()
             team_copy(outs[0], out[t % 2])
 
@@ -1008,7 +1177,12 @@ def make_team_hmx_chain(bug=None):
             3,
             loads=[(w, lambda t: hxl.rows(Wt, t, 1))],
             stores=[(y, lambda t: hxl.rows(Y, t, 1))],
-            stages=[start, finish],
+            stages=[
+                hxl.stage(copy_in, after=None if bug in in_stage else start),
+                hxl.stage(
+                    copy_out, before=None if bug in ("pop_in_the_stage", "own_barriers") else wait
+                ),
+            ],
             depth=3,
             shared=True,
         )
@@ -1021,9 +1195,8 @@ def team_chain_check(bug):
     return make_team_hmx_chain(bug).check(data, want, rtol=2e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize("bug", [None, "handoff"])
+@pytest.mark.parametrize("bug", [None, "own_barriers"])
 def test_hmx_driven_by_one_worker_while_the_team_converts_is_clean(bug):
-    # "handoff": worker 1 pops what worker 0 pushed, after a barrier: legal.
     report = team_chain_check(bug)
     assert report.verdict == "clean", report.format()
 
@@ -1032,12 +1205,13 @@ def test_hmx_driven_by_one_worker_while_the_team_converts_is_clean(bug):
     "bug, expected",
     [
         # HMX job t reads w16 while workers 1-5 may still be writing their share.
-        ("no_barrier_before_push", {"read_write"}),
+        ("push_in_the_stage", {"read_write"}),
         # Workers 1-5 read the job's output that only worker 0 waited for.
-        ("no_barrier_after_pop", {"write_read"}),
-        # The one job queue used by two workers at once.
-        ("pop_on_another_worker", {"hmx_queue_race"}),
+        ("pop_in_the_stage", {"write_read"}),
+        # The one job queue used by six workers at once.
         ("every_worker_drives_hmx", {"hmx_queue_race"}),
+        # The team writes tile t + 1 over the operand that job t is still reading.
+        ("one_operand_buffer", {"read_write"}),
     ],
 )
 def test_planted_team_hmx_bug_is_caught(bug, expected):

@@ -62,6 +62,8 @@ class Session:
         self.workers = workers
         self.vtcm_capacity = vtcm_capacity
         self.worker_id = None
+        #: How many ``with hxl.leader():`` blocks the trace is inside.
+        self.leader_depth = 0
         #: VTCM bytes of buffers shared by the team, and per worker.
         self.vtcm_shared = 0
         self.vtcm_private = 0
@@ -280,12 +282,22 @@ def num_workers() -> int:
     return current().workers
 
 
+def _not_in_leader(session: Session, what: str, why: str):
+    if session.leader_depth:
+        raise RuntimeError(
+            f"{what} inside hxl.leader() (or a stream stage's before= / after=): {why}"
+        )
+
+
 def barrier():
     """Wait until every worker of the team arrives (``__syncthreads()``).
 
-    Lowers to ``TVMBackendParallelBarrier``.  Not valid inside ``hxl.parallel``.
+    Lowers to ``TVMBackendParallelBarrier``.  Not valid inside ``hxl.parallel``
+    or ``hxl.leader()``.
     """
-    if current().workers > 1:
+    session = current()
+    _not_in_leader(session, "hxl.barrier()", "only worker 0 would arrive at it")
+    if session.workers > 1:
         from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
 
         T.cpu_parallel_barrier()
@@ -299,17 +311,22 @@ def leader():
     what one thread does for the team: shared DMA (``copy_shared``, a
     ``stream(..., shared=True)``) and driving HMX, whose one job queue must
     not be used by two workers at once.  Put ``hxl.barrier()`` between what
-    the leader does and what the others read.
+    the leader does and what the others read (not inside the block: the team
+    never gets there, and neither does its share of an ``hxl.parallel``).
     """
     from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
 
     session = current()
-    if session.workers == 1:
-        yield
-        return
-    with T.if_(session.worker_id == 0):
-        with T.then_():
+    session.leader_depth += 1
+    try:
+        if session.workers == 1:
             yield
+        else:
+            with T.if_(session.worker_id == 0):
+                with T.then_():
+                    yield
+    finally:
+        session.leader_depth -= 1
 
 
 def parallel(n):
@@ -320,10 +337,12 @@ def parallel(n):
     inside a parallel region or llama.cpp's per-thread range from ``ith`` /
     ``nth``.  ``T.parallel`` inside the device region; a serial loop for one
     worker.  No barrier at the end, and none allowed inside.  Every worker must
-    reach it with the same ``n``.
+    reach it with the same ``n``, so it is not valid inside ``hxl.leader()``.
     """
     from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
 
-    if current().workers == 1:
+    session = current()
+    _not_in_leader(session, "hxl.parallel", "only worker 0 would run its share of the loop")
+    if session.workers == 1:
         return T.serial(n)
     return T.parallel(n)

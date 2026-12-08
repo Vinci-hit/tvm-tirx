@@ -139,18 +139,19 @@ def test_matmul(m, n, k):
     assert_clean(kernel.check(matmul.inputs(m, n, k), matmul.reference, rtol=1e-4, atol=1e-4))
 
 
-# m: one partial row tile, exact tiles, a partial second tile; depth 2 (no slot to
-# prefetch into) and one-tile chunks; the team of six and one HVX thread alone.
+# m: one partial row tile, exact tiles, a partial second tile; one chunk (fewer tasks
+# than stages) and one-tile chunks; depth 3 (a chunk's DMA runs under the chunk before
+# it) and 4; the team of six and one HVX thread alone.
 @pytest.mark.parametrize(
     "m, n, k, nc, depth, workers",
     [
-        (1, 64, 64, 2, 2, 6),
+        (1, 64, 64, 2, 3, 6),
         (5, 128, 96, 2, 3, 6),
-        (32, 64, 32, 1, 3, 6),
+        (32, 64, 32, 1, 4, 6),
         (33, 192, 64, 1, 3, 6),
-        (70, 128, 64, 2, 2, 6),
+        (70, 128, 64, 2, 4, 6),
         (5, 128, 96, 2, 3, 1),
-        (33, 192, 64, 1, 2, 1),
+        (33, 192, 64, 1, 4, 1),
     ],
 )
 def test_matmul_hmx(m, n, k, nc, depth, workers):
@@ -159,11 +160,14 @@ def test_matmul_hmx(m, n, k, nc, depth, workers):
     assert_clean(kernel.check(data, matmul.hmx_reference, rtol=2e-3, atol=1e-3))
 
 
-def test_matmul_hmx_needs_whole_tiles():
+def test_matmul_hmx_options_are_checked():
     with pytest.raises(ValueError, match="multiple of 32"):
         matmul.make_hmx_kernel(4, 64, 48)
     with pytest.raises(ValueError, match="unknown weights"):
         matmul.make_hmx_kernel(4, 64, 64, weights="q4_k")
+    # Two stages on a team: a chunk's stores wait for the barrier after its last stage.
+    with pytest.raises(ValueError, match="shared 2-stage stream needs depth >= 3"):
+        matmul.make_hmx_kernel(4, 64, 64, depth=2)
 
 
 # Quantized weights dequantized into fp16 tiles on HVX, chunk by chunk, by the team.
@@ -196,13 +200,23 @@ def test_matmul_hmx_with_one_dequant_buffer_is_a_race(workers):
 FA_CASES = [(1, 64, 64, False), (8, 256, 128, False), (40, 192, 64, True), (32, 256, 64, True)]
 
 
+# The team of six (worker 0 drives HMX and the DMA) and one HVX thread alone.
+@pytest.mark.parametrize("workers", [6, 1])
 @pytest.mark.parametrize("nq, nkv, d, mask", FA_CASES)
-def test_flash_attn(nq, nkv, d, mask):
+def test_flash_attn(nq, nkv, d, mask, workers):
     scale = 1 / np.sqrt(d)
-    kernel = flash_attn.make_kernel(nq, nkv, d, scale=scale, mask=mask)
+    kernel = flash_attn.make_kernel(nq, nkv, d, scale=scale, mask=mask, workers=workers)
     ref = functools.partial(flash_attn.reference, scale=scale)
     # The kernel rounds S, P and P V to fp16; the reference is exact.
     assert_clean(kernel.check(flash_attn.inputs(nq, nkv, d, mask=mask), ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_with_fewer_blocks_than_stages():
+    # Two KV blocks of 128 rows (four tiles wide) through the three-stage stream.
+    kernel = flash_attn.make_kernel(33, 256, 64, scale=0.125, bc=128, mask=True)
+    data = flash_attn.inputs(33, 256, 64, mask=True, bc=128)
+    ref = functools.partial(flash_attn.reference, scale=0.125)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
 def test_flash_attn_needs_whole_blocks():
@@ -211,7 +225,7 @@ def test_flash_attn_needs_whole_blocks():
 
 
 class OneBuffer:
-    """A per-block tile buffer whose two stages are the same memory."""
+    """A per-block buffer whose two stages are the same memory."""
 
     def __init__(self, buf):
         self.buf = buf
@@ -223,25 +237,41 @@ class OneBuffer:
         return getattr(self.buf, name)
 
 
-@pytest.mark.parametrize("victim", ["k_tiles", "s_tiles", "p_tiles", "v_tiles", "pv_tiles"])
-def test_flash_attn_with_one_tile_buffer_is_a_race(monkeypatch, victim):
+def flash_attn_with_one(monkeypatch, victim):
+    """Check flash attention with ``victim`` single-buffered: two KV blocks are in
+    flight, so each of its per-block buffers has two stages."""
     import tvm_tirx.backend.hexagon.lite as hxl  # pylint: disable=import-outside-toplevel
 
-    real = hxl.hmx_tiles
+    def single(real):
+        def alloc(*args, stages=None, name=None, **kwargs):
+            if name == victim:
+                return OneBuffer(real(*args, stages=1, name=name, **kwargs))
+            return real(*args, stages=stages, name=name, **kwargs)
 
-    def hmx_tiles(count, *, stages=None, name=None):
-        if name == victim:
-            return OneBuffer(real(count, stages=1, name=name))
-        return real(count, stages=stages, name=name)
+        return alloc
 
-    monkeypatch.setattr(hxl, "hmx_tiles", hmx_tiles)
+    monkeypatch.setattr(hxl, "hmx_tiles", single(hxl.hmx_tiles))
+    monkeypatch.setattr(hxl, "vtcm", single(hxl.vtcm))
     kernel = flash_attn.make_kernel(8, 192, 64, scale=0.125)
     ref = functools.partial(flash_attn.reference, scale=0.125)
-    report = kernel.check(flash_attn.inputs(8, 192, 64), ref, rtol=1e-2, atol=2e-3)
+    return kernel.check(flash_attn.inputs(8, 192, 64), ref, rtol=1e-2, atol=2e-3)
+
+
+@pytest.mark.parametrize("victim", ["k_tiles", "s_tiles", "p_tiles", "v_tiles", "pv_tiles"])
+def test_flash_attn_with_one_tile_buffer_is_a_race(monkeypatch, victim):
+    report = flash_attn_with_one(monkeypatch, victim)
     found = {f.kind for f in report.findings}
     # HMX output lands at its pop, so the values are still right: only the race shows.
     assert found & {"write_read", "read_write"} and "mismatch" not in found, report.format()
     assert all(victim in f.message for f in report.findings), report.format()
+
+
+def test_flash_attn_with_one_rescale_buffer_is_wrong():
+    # No race this time: the softmax of block t + 1 runs a barrier ahead of the
+    # accumulation of block t and overwrites the rescale it needs.  The numbers show it.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        report = flash_attn_with_one(monkeypatch, "alpha")
+    assert {f.kind for f in report.findings} == {"mismatch"}, report.format()
 
 
 # Data-dependent rows: same type is DDR -> DDR copies, f16 -> f32 streams through HVX;
@@ -382,6 +412,8 @@ def test_flash_attn_compiles():
     ll = flash_attn.make_kernel(40, 192, 64, scale=0.125, mask=True).llvm_ir()
     assert ll.count("tirx_hexagon_hmx_push") >= 2 and "tirx_hexagon_hmx_pop" in ll
     assert "llvm.hexagon.V6.vshuffvdd.128B" in ll  # the K transpose
+    # The team: one launch, a barrier in front of each stage of a KV block.
+    assert "TVMBackendParallelLaunch" in ll and "TVMBackendParallelBarrier" in ll
     names = "q_tiles|k_tiles|v_tiles|s_tiles|p_tiles|pv_tiles|qk_scales|pv_scales"
     gep = rf"%({names}) = getelementptr inbounds[^,]*, ptr %\w+, i32 (\d+)"
     offsets = dict(re.findall(gep, ll))
