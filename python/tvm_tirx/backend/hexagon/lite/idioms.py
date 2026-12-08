@@ -35,9 +35,11 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   truncate_f32`` that ``exp`` needs);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row;
 * work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``;
-* HMX: ``tiles_from_rows`` / ``rows_from_tiles`` (f32 rows <-> fp16 tiles, on
-  the vector forms ``tile_pair_from_f32`` / ``f32_from_tile_pair``),
-  ``hmx_scales`` and the synchronous ``hmx_matmul``.
+* HMX: ``tiles_from_rows`` / ``rows_from_tiles`` (f32 or f16 rows <-> fp16
+  tiles, on the vector forms ``tile_pair_from_f32`` / ``f32_from_tile_pair`` /
+  ``transpose_words_32``), ``dequant_tile`` (Q4_0 / Q8_0 weight tiles -> fp16
+  tiles, on ``tile_scales`` / ``tile_pairs_from_i8``), ``hmx_scales`` and the
+  synchronous ``hmx_matmul``.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ from tvm_tirx.script import tirx as T
 from tvm_tirx.script.ir_builder.base import IRBuilder
 from tvm_tirx.tirx.script import ir_builder as I
 
+from .. import quant
 from . import entry
 from .memory import VBuf, dma, is_shared, local, rows
 
@@ -198,32 +201,172 @@ def f32_from_tile_pair(v):
     )
 
 
-def tiles_from_rows(tiles: VBuf, src: VBuf, row_tiles: int, col_tiles: int):
-    """f32 rows -> fp16 tiles: ``tiles[r * col_tiles + c]`` = ``src[32r:32r+32, 32c:32c+32]``.
+def _bitrev5(j: int) -> int:
+    return int(f"{j:05b}"[::-1], 2)
 
-    ``src`` is a 2-D f32 VTCM buffer with at least ``32 * row_tiles`` rows and
-    ``32 * col_tiles`` columns; ``tiles`` an ``hxl.hmx_tiles`` buffer (or a
-    stage view).  Per tile 16 x (two ``vmem`` loads, ``tile_pair_from_f32``, one
-    ``vmem`` store); llama.cpp's ``hmx_f16_transfer_act``.
+
+def transpose_words_32(rows):
+    """32 vectors holding a 32 x 32 matrix of 32-bit words (one row each) -> its columns.
+
+    Five rounds of ``W_vshuff_VVR`` over row pairs 1, 2, 4, 8, 16 apart with
+    element sizes 4, 8, 16, 32, 64 bytes, then ``V_lo_W`` / ``V_hi_W``: 80
+    shuffles, no memory (llama.cpp ``hmx_transpose_k_pair_tiles_vshuff``).
+    Each round moves one bit of the column index into the register index, so
+    column ``j`` ends up in register ``bitreverse5(j)``; the list returned is in
+    column order.
     """
-    with T.serial(row_tiles) as r, T.serial(col_tiles) as c, T.serial(HMX_TILE // 2) as p:
-        IRBuilder.name_many(["r", "c", "p"], [r, c, p])
-        a = src.vload(HMX_TILE * r + 2 * p, HMX_TILE * c)
-        b = src.vload(HMX_TILE * r + 2 * p + 1, HMX_TILE * c)
-        tiles.vstore(r * col_tiles + c, 64 * p, tile_pair_from_f32(a, b))
+    regs = list(rows)
+    if len(regs) != 32:
+        raise ValueError(f"transpose_words_32 needs 32 vectors, got {len(regs)}")
+    for level in range(5):
+        dist, size = 1 << level, 4 << level
+        for i in range(32):
+            if i & dist:
+                continue
+            pair = let(H.W_vshuff_VVR(regs[i + dist], regs[i], -size))
+            regs[i], regs[i + dist] = let(H.V_lo_W(pair)), let(H.V_hi_W(pair))
+    return [regs[_bitrev5(j)] for j in range(32)]
 
 
-def rows_from_tiles(dst: VBuf, tiles: VBuf, row_tiles: int, col_tiles: int):
-    """fp16 tiles -> f32 rows, the inverse of :func:`tiles_from_rows`.
+def tiles_from_rows(
+    tiles: VBuf,
+    src: VBuf,
+    row_tiles: int,
+    col_tiles: int,
+    *,
+    transpose: bool = False,
+    index: Callable | None = None,
+):
+    """Rows -> fp16 HMX tiles: block ``(r, c)`` of ``src`` (rows ``32r..``, columns
+    ``32c..``) becomes tile ``index(r, c)`` (default ``r * col_tiles + c``).
+
+    The three forms an HMX operand takes (llama.cpp ``htp/hmx-utils.h``):
+
+    * f32 rows, as they are (activations, ``hmx_f16_transfer_act``): per tile
+      16 x (two ``vmem`` loads, ``tile_pair_from_f32``, one ``vmem`` store);
+    * f16 rows, as they are (``V`` in attention: rows are the dot dimension,
+      ``hmx_interleave_cols_to_tiles``): per row pair and 64 columns, two loads,
+      ``W_vshuff_VVR(r1, r0, -2)`` and two stores, one into each of two tiles;
+    * f16 rows, ``transpose=True`` (``K`` in attention or ``N x K`` weights:
+      rows are the output dimension, ``hmx_interleave_rows_to_tiles``): per 32
+      rows and 64 columns, 32 loads, :func:`transpose_words_32` and 32 stores.
+      A transposed tile's row pair is one column pair of ``src``, i.e. one
+      32-bit word column, so the tile transpose is a word transpose.
+
+    f16 rows go 64 columns (two tiles) per vector, so ``col_tiles`` is even.
+    """
+    index = index or (lambda r, c: r * col_tiles + c)
+    if src.dtype == "float32":
+        if transpose:
+            raise NotImplementedError("transposed tiles from f32 rows: convert to f16 first")
+        with T.serial(row_tiles) as r, T.serial(col_tiles) as c, T.serial(HMX_TILE // 2) as p:
+            IRBuilder.name_many(["r", "c", "p"], [r, c, p])
+            a = src.vload(HMX_TILE * r + 2 * p, HMX_TILE * c)
+            b = src.vload(HMX_TILE * r + 2 * p + 1, HMX_TILE * c)
+            tiles.vstore(index(r, c), 64 * p, tile_pair_from_f32(a, b))
+        return
+    if src.dtype != "float16":
+        raise TypeError(f"tiles_from_rows takes float32 or float16 rows, got {src.dtype}")
+    if col_tiles % 2:
+        raise ValueError(f"f16 rows go two tiles per vector; col_tiles={col_tiles} is odd")
+    if transpose:
+        with T.serial(row_tiles) as r, T.serial(col_tiles // 2) as h:
+            IRBuilder.name_many(["r", "h"], [r, h])
+            cols = transpose_words_32([src.vload(HMX_TILE * r + j, 64 * h) for j in range(32)])
+            for q in range(16):
+                tiles.vstore(index(r, 2 * h), 64 * q, cols[q])
+                tiles.vstore(index(r, 2 * h + 1), 64 * q, cols[16 + q])
+        return
+    with T.serial(row_tiles) as r, T.serial(col_tiles // 2) as h, T.serial(HMX_TILE // 2) as p:
+        IRBuilder.name_many(["r", "h", "p"], [r, h, p])
+        v0 = src.vload(HMX_TILE * r + 2 * p, 64 * h)
+        v1 = src.vload(HMX_TILE * r + 2 * p + 1, 64 * h)
+        pair = let(H.W_vshuff_VVR(v1, v0, -2))
+        tiles.vstore(index(r, 2 * h), 64 * p, H.V_lo_W(pair))
+        tiles.vstore(index(r, 2 * h + 1), 64 * p, H.V_hi_W(pair))
+
+
+def rows_from_tiles(
+    dst: VBuf,
+    tiles: VBuf,
+    row_tiles: int,
+    col_tiles: int,
+    *,
+    index: Callable | None = None,
+    combine: Callable | None = None,
+):
+    """fp16 tiles -> f32 rows, the inverse of :func:`tiles_from_rows` for f32 rows.
 
     Per tile 16 x (one ``vmem`` load, ``f32_from_tile_pair``, two ``vmem``
-    stores); llama.cpp's ``hmx_f16_transfer_output``.
+    stores); llama.cpp's ``hmx_f16_transfer_output``.  With ``combine``, each
+    row vector is ``combine(old, new, row)`` of the vector already in ``dst``
+    and the tile's (one more load per store): an epilogue such as attention's
+    ``o = o * alpha[row] + pv``.
     """
+    index = index or (lambda r, c: r * col_tiles + c)
     with T.serial(row_tiles) as r, T.serial(col_tiles) as c, T.serial(HMX_TILE // 2) as p:
         IRBuilder.name_many(["r", "c", "p"], [r, c, p])
-        a, b = f32_from_tile_pair(tiles.vload(r * col_tiles + c, 64 * p))
-        dst.vstore(HMX_TILE * r + 2 * p, HMX_TILE * c, a)
-        dst.vstore(HMX_TILE * r + 2 * p + 1, HMX_TILE * c, b)
+        pair = f32_from_tile_pair(tiles.vload(index(r, c), 64 * p))
+        for half, value in enumerate(pair):
+            row = HMX_TILE * r + 2 * p + half
+            if combine is not None:
+                value = combine(dst.vload(row, HMX_TILE * c), value, row)
+            dst.vstore(row, HMX_TILE * c, value)
+
+
+def tile_scales(v):
+    """32 fp16 per-column scales (the low 64 bytes of ``v``) -> the scale vector of a
+    tile row pair, where halfword ``2n + i % 2`` is column ``n``: each scale twice.
+
+    ``V_lo_W(W_vshuff_VVR(v, v, -2))``.
+    """
+    return let(H.V_lo_W(H.W_vshuff_VVR(v, v, -2)))
+
+
+def tile_pairs_from_i8(plane, scale):
+    """128 int8 weights holding rows ``k0 .. k0+3`` of 32 columns (byte ``4n + j`` is
+    row ``k0 + j`` of column ``n``) -> the fp16 tile row pairs ``(k0, k0+1)`` and
+    ``(k0+2, k0+3)``, times the per-column ``scale`` (:func:`tile_scales`).
+
+    ``Wh_vunpack_Vb`` widens the bytes to halfwords, ``W_vdeal_VVR(hi, lo, -4)``
+    deals the 32-bit words (even words, rows ``k0, k0+1``, to the low vector, odd
+    words to the high one), then per vector ``Vhf_equals_Vh`` and
+    ``Vhf_equals_Vqf16(Vqf16_vmpy_VhfVhf(., scale))`` (llama.cpp
+    ``dequantize_q8_0_fp16_tile_step``).  No table, no gather.
+    """
+    wide = let(H.Wh_vunpack_Vb(plane))
+    dealt = let(H.W_vdeal_VVR(H.V_hi_W(wide), H.V_lo_W(wide), -4))
+    return tuple(
+        let(H.Vhf_equals_Vqf16(H.Vqf16_vmpy_VhfVhf(H.Vhf_equals_Vh(half), scale)))
+        for half in (H.V_lo_W(dealt), H.V_hi_W(dealt))
+    )
+
+
+def dequant_tile(dst: VBuf, i, src: VBuf, r, fmt: str):
+    """Quantized weight tile ``r`` of ``src`` -> fp16 HMX tile ``i`` of ``dst``.
+
+    ``src`` rows are tiles in llama.cpp's tiled format (``hexagon.quant``):
+    ``q8_0`` is eight int8 planes, ``q4_0`` four nibble planes that split into
+    two int8 planes each (``V_vand_VV`` / ``Vub_vlsr_VubR`` by 4, then
+    ``Vb_vsub_VbVb`` of 8).  Every int8 plane is two tile row pairs
+    (:func:`tile_pairs_from_i8`); one scale load per tile.  llama.cpp's
+    ``dequantize_tiled_weight_to_fp16_task_{q4_0,q8_0}``.
+    """
+    if fmt not in quant.FORMATS:
+        raise ValueError(f"unknown weight format {fmt!r}; expected one of {quant.FORMATS}")
+    scale = tile_scales(src.vload(r, quant.SCALES_AT[fmt]))
+    if fmt == "q8_0":
+        planes = [src.vload(r, 128 * p) for p in range(8)]
+    else:
+        low, eight = H.Vb_vsplat_R(0x0F), H.Vb_vsplat_R(8)
+        planes = []
+        for p in range(4):
+            nibbles = let(src.vload(r, 128 * p))
+            planes.append(let(H.Vb_vsub_VbVb(H.V_vand_VV(nibbles, low), eight)))
+            planes.append(let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(nibbles, 4), eight)))
+    for p, plane in enumerate(planes):
+        for h, value in enumerate(tile_pairs_from_i8(plane, scale)):
+            dst.vstore(i, 64 * (2 * p + h), value)
 
 
 def hmx_scales(buf, scale: float = 1.0, bias: float = 0.0):
@@ -243,8 +386,8 @@ def hmx_matmul(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles):
     ``out[r][c] = sum_d act[r][d] @ wt[c][d]`` (scaled per column), tiles as in
     ``hmx_tiles``; arguments are the first tile of each buffer (``buf.ptr(0, 0)``
     or a stage view's).  llama.cpp's ``hmx_f16_mm_2d_seq`` waits the same way;
-    to overlap the job with HVX work, push it in ``hxl.stream``'s ``compute``
-    and pop it with ``retire=hxl.hexagon.hmx_pop`` (see ``kernels/matmul.py``).
+    to overlap the job with HVX work, push it in one stage of a staged
+    ``hxl.stream`` and pop it in a later one (see ``kernels/matmul.py``).
     """
     T.hexagon.hmx_push(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles)
     T.hexagon.hmx_pop()
@@ -572,6 +715,7 @@ __all__ = [
     "add_f32",
     "copy",
     "copy_shared",
+    "dequant_tile",
     "exp_f32",
     "f16_bits",
     "f16_to_f32",
@@ -603,8 +747,11 @@ __all__ = [
     "split",
     "sub_f32",
     "tile_pair_from_f32",
+    "tile_pairs_from_i8",
+    "tile_scales",
     "tiles_from_rows",
     "to_qf32",
+    "transpose_words_32",
     "truncate_f32",
     "zero",
 ]

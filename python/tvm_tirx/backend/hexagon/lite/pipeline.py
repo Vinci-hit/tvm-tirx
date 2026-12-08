@@ -28,8 +28,7 @@ generalized to any number of loads and stores per task.  The trick is the
 same: the prologue pushes a zero-row dummy job per output slot, so every
 iteration pops exactly ``len(stores) + len(loads)`` jobs, in a fixed order.
 
-Exact expansion for ``depth=2``, one load ``L`` and one store ``S``
-(``finish=`` gives the lagged variant, see :func:`stream`)::
+Exact expansion for ``depth=2``, one load ``L`` and one store ``S``::
 
     for b in 0, 1:                                  # prologue
         if b < n:
@@ -45,34 +44,41 @@ Exact expansion for ``depth=2``, one load ``L`` and one store ``S``
             dma_push(L.slot[s] <- src(t + 2))      # refill the slot just read
     dma_flush()
 
-The lagged variant (``finish=``, ``retire=``; same prologue and pops) is
-llama.cpp's ``hmx_f16_mm_2d_pipelined``: ``compute`` only starts an
-asynchronous job, and task ``t - 1`` completes while job ``t`` runs::
+With ``stages=[f0, f1, ..., f(K-1)]`` the stream is a software pipeline: stage
+``k`` of task ``t`` runs in iteration ``t + k``, and an iteration runs its
+stages in order, stage 0 of the newest task first.  A stage typically starts an
+asynchronous job (an HMX job) that a later stage of the same task waits for, so
+HMX runs task ``t``'s job while HVX works on older tasks.  Same prologue; a
+task's slots stay its own from its first stage to its last, which is why
+``depth >= K``::
 
-    for t in range(n):
-        dma_pop(); dma_pop()                        # as above
-        compute(t, [L.slot[s]], [S.slot[s]])        # e.g. hmx_push(job t)
-        if t >= 1:
-            p = (t - 1) % 2
-            retire()                                # e.g. hmx_pop: job t - 1
-            finish(t - 1, [L.slot[p]], [S.slot[p]])
-            dma_push(dst(t - 1) <- S.slot[p])
-            if t + 1 < n:
-                dma_push(L.slot[p] <- src(t + 1))
-    if n > 0:
-        retire(); finish(n - 1, ...); dma_push(dst(n - 1) <- ...)
+    for i in range(n + K - 1):
+        if i < n:
+            dma_pop(); dma_pop()                    # store of i - depth, load of i
+        for k in range(K):
+            t = i - k
+            if 0 <= t < n:
+                f_k(t, [L.slot[t % depth]], [S.slot[t % depth]])
+                if k == K - 1:                      # task t is done
+                    dma_push(dst(t) <- S.slot[t % depth])
+                    if t + depth < n:
+                        dma_push(L.slot[t % depth] <- src(t + depth))
     dma_flush()
 
-The pops still line up: iteration ``t`` retires the store of task ``t - 2``
-and the load of task ``t``, both pushed by iteration ``t - 1``.  Anything the
-asynchronous job writes needs its own two buffers (job ``t`` runs while
-``finish(t - 1)`` reads the result of job ``t - 1``).
+The pops still line up: iteration ``i`` retires the store of task
+``i - depth`` and the load of task ``i``, both pushed by iteration
+``i - depth + K - 1 < i``.  The kernel pops its own asynchronous jobs: HMX
+jobs retire in push order too, so a stage that waits for task ``t``'s job pops
+it once every job pushed before it has been popped.  Anything such a job
+writes, or reads while HVX moves on, needs its own buffer per task in flight
+(``hxl.hmx_tiles(..., stages=2)``); the harness reports a missing one.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
+from tvm_tirx import tirx as _tx
 from tvm_tirx.script import tirx as T
 from tvm_tirx.script.ir_builder.base import IRBuilder
 
@@ -110,9 +116,8 @@ def stream(
     *,
     loads: Sequence[tuple[VBuf, Callable]] = (),
     stores: Sequence[tuple[VBuf, Callable]] = (),
-    compute: Callable,
-    finish: Callable | None = None,
-    retire: Callable | None = None,
+    compute: Callable | None = None,
+    stages: Sequence[Callable] | None = None,
     depth: int = 2,
 ):
     """Run tasks ``0 .. n-1`` through a ``depth``-deep DDR->VTCM->HVX->VTCM->DDR ring.
@@ -127,34 +132,33 @@ def stream(
     stores : [(slots, dst)]
         ``dst(t)`` returns the DDR rows that ``slots[t % depth]`` goes to.
     compute : (t, ins, outs) -> None
-        Emits task ``t``'s HVX code; ``ins`` / ``outs`` are this task's stage
-        views of the load / store buffers, in order.
-    finish : (t, ins, outs) -> None, optional
-        Makes the pipeline *lagged*: ``compute(t)`` may start asynchronous work
-        (an HMX job) and ``finish(t)`` completes task ``t`` one iteration later,
-        after ``compute(t + 1)`` has started the next job.  The store of task
-        ``t`` and the refill of its load slots wait until after ``finish(t)``.
-        This is ``hmx_f16_mm_2d_pipelined``'s overlap of HMX with HVX.
-    retire : () -> None, optional
-        Emitted right before each ``finish``: waits for the task's asynchronous
-        job, e.g. ``hxl.hexagon.hmx_pop``.  Each ``compute`` must start exactly
-        one such job.
+        Emits task ``t``'s code; ``ins`` / ``outs`` are this task's stage views
+        of the load / store buffers, in order.  Shorthand for ``stages=[compute]``.
+    stages : [(t, ins, outs) -> None]
+        A software pipeline: stage ``k`` of task ``t`` runs ``k`` iterations
+        after stage 0 (see the module docstring).  The task's stores and the
+        refill of its load slots follow its last stage.
     depth : int
-        Pipeline depth (2 = double buffering; a lagged pipeline needs >= 2).
+        Ring depth (2 = double buffering); at least the number of stages.
 
     Every task issues exactly one DMA job per load and per store; to skip a
-    transfer return rows with ``n=0`` (a dummy job).  The lagged expansion is
-    the plain one with ``finish(t - 1)`` + its store + its refill moved after
-    ``compute(t)``; the per-iteration pops are unchanged.
+    transfer return rows with ``n=0`` (a dummy job).
     """
+    if (compute is None) == (stages is None):
+        raise ValueError("stream takes either compute= or stages=")
+    stages = [compute] if compute is not None else list(stages)
+    n_stages = len(stages)
+    if not n_stages:
+        raise ValueError("stages must not be empty")
     if not loads and not stores:
         raise ValueError("stream needs at least one load or store")
     if not isinstance(depth, int) or depth < 1:
         raise ValueError(f"depth must be a positive int, got {depth!r}")
-    if retire is not None and finish is None:
-        raise ValueError("retire needs finish: it runs right before finish(t)")
-    if finish is not None and depth < 2:
-        raise ValueError("a lagged stream (finish=...) needs depth >= 2")
+    if depth < n_stages:
+        raise ValueError(
+            f"a {n_stages}-stage stream needs depth >= {n_stages}: a task keeps its slots "
+            "from its first stage to its last"
+        )
     for slots, _ in loads:
         _check_slots("load", slots, depth)
     for slots, _ in stores:
@@ -172,26 +176,21 @@ def stream(
         here = _slot_rows(slots[stage], slots.shape[-1])
         dma(here, here, nrows=0)
 
-    def views(t):
+    def run(k, t):
+        """Stage k of task t; after the last stage, t's stores and its slots' refill."""
         stage = t % depth if depth > 1 else 0
-        return stage, [s[stage] for s, _ in loads], [s[stage] for s, _ in stores]
-
-    def complete(t, refill: bool):
-        """finish(t) if lagged, then task t's stores and the refill of its load slots."""
-        stage, ins, outs = views(t)
-        if finish is not None:
-            if retire is not None:
-                retire()
-            finish(t, ins, outs)
+        stages[k](t, [s[stage] for s, _ in loads], [s[stage] for s, _ in stores])
+        if k < n_stages - 1:
+            return
         for slots, dst in stores:
             push_store(slots, dst, t, stage)
-        if loads and refill:
+        if loads:
 
-            def refill_slots():
+            def refill():
                 for slots, src in loads:
                     push_load(slots, src, t + depth, stage)
 
-            _guarded(t + depth < n, refill_slots)
+            _guarded(t + depth < n, refill)
 
     # Prologue: fill the ring.
     for b in range(depth):
@@ -204,16 +203,26 @@ def stream(
 
         _guarded(b < n, fill)
 
-    with T.serial(n) as t:
-        IRBuilder.name("t", t)  # reports then read `w[(t - 1) % 2, ...]`
+    def pops():
         for _ in range(len(stores) + len(loads)):
             T.hexagon.dma_pop()
-        _, ins, outs = views(t)
-        compute(t, ins, outs)
-        if finish is None:
-            complete(t, refill=True)
-        else:
-            _guarded(t >= 1, lambda: complete(t - 1, refill=True))
-    if finish is not None:
-        _guarded(n > 0, lambda: complete(n - 1, refill=False))
+
+    if n_stages == 1:
+        with T.serial(n) as t:
+            IRBuilder.name("t", t)  # reports then read `x[t % 2, ...]`
+            pops()
+            run(0, t)
+    else:
+        last = n_stages - 1
+        with T.serial(n + last) as i:
+            IRBuilder.name("i", i)
+            _guarded(i < n, pops)
+            for k in range(n_stages):
+                if k == 0:
+                    active = i < n
+                elif k == last:
+                    active = i >= k
+                else:
+                    active = _tx.And(i >= k, i < n + k)
+                _guarded(active, lambda k=k: run(k, i - k))
     T.hexagon.dma_flush()

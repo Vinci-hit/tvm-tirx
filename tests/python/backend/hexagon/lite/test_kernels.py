@@ -20,12 +20,13 @@ import functools
 import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 import tvm_ffi
 
 import tvm_tirx
 import tvm_tirx.testing
-from tvm_tirx.backend.hexagon.kernels import elementwise, matmul, norm, softmax
+from tvm_tirx.backend.hexagon.kernels import elementwise, flash_attn, matmul, norm, softmax
 
 # Shapes include fewer blocks than workers, ragged last blocks and several vectors per row.
 ROW_SHAPES = [(1, 32), (5, 64), (13, 64), (16, 128)]
@@ -86,6 +87,83 @@ def test_matmul_hmx(m, n, k, nc, depth):
 def test_matmul_hmx_needs_whole_tiles():
     with pytest.raises(ValueError, match="multiple of 32"):
         matmul.make_hmx_kernel(4, 64, 48)
+    with pytest.raises(ValueError, match="unknown weights"):
+        matmul.make_hmx_kernel(4, 64, 64, weights="q4_k")
+
+
+# Quantized weights dequantized into fp16 tiles on HVX, chunk by chunk.
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+@pytest.mark.parametrize("m, n, k, nc", [(5, 128, 96, 2), (33, 64, 64, 1)])
+def test_matmul_hmx_quantized(weights, m, n, k, nc):
+    kernel = matmul.make_hmx_kernel(m, n, k, weights=weights, nc=nc)
+    data = matmul.hmx_inputs(m, n, k, weights=weights)
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    assert_clean(kernel.check(data, ref, rtol=2e-3, atol=1e-3))
+
+
+def test_matmul_hmx_with_one_dequant_buffer_is_a_race():
+    kernel = matmul.make_hmx_kernel(5, 128, 64, weights="q4_0", w16_stages=1)
+    data = matmul.hmx_inputs(5, 128, 64, weights="q4_0")
+    ref = functools.partial(matmul.hmx_reference, weights="q4_0")
+    report = kernel.check(data, ref, rtol=2e-3, atol=1e-3)
+    found = {f.kind for f in report.findings}
+    # Dequantizing chunk t overwrites the tiles HMX job t - 1 is still reading; the
+    # interpreter's job read them at its push, so the values stay right.
+    assert "read_write" in found and "mismatch" not in found, report.format()
+    assert all("w16" in f.message for f in report.findings), report.format()
+
+
+# One KV block (decode); two query row tiles with the window mask, where some rows
+# lose whole blocks at the start and others at the end; d = 128.
+FA_CASES = [(1, 64, 64, False), (8, 256, 128, False), (40, 192, 64, True), (32, 256, 64, True)]
+
+
+@pytest.mark.parametrize("nq, nkv, d, mask", FA_CASES)
+def test_flash_attn(nq, nkv, d, mask):
+    scale = 1 / np.sqrt(d)
+    kernel = flash_attn.make_kernel(nq, nkv, d, scale=scale, mask=mask)
+    ref = functools.partial(flash_attn.reference, scale=scale)
+    # The kernel rounds S, P and P V to fp16; the reference is exact.
+    assert_clean(kernel.check(flash_attn.inputs(nq, nkv, d, mask=mask), ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_needs_whole_blocks():
+    with pytest.raises(ValueError, match="multiples of 64"):
+        flash_attn.make_kernel(8, 100, 64, scale=0.125)
+
+
+class OneBuffer:
+    """A per-block tile buffer whose two stages are the same memory."""
+
+    def __init__(self, buf):
+        self.buf = buf
+
+    def __getitem__(self, _stage):
+        return self.buf[0]
+
+    def __getattr__(self, name):
+        return getattr(self.buf, name)
+
+
+@pytest.mark.parametrize("victim", ["k_tiles", "s_tiles", "p_tiles", "v_tiles", "pv_tiles"])
+def test_flash_attn_with_one_tile_buffer_is_a_race(monkeypatch, victim):
+    import tvm_tirx.backend.hexagon.lite as hxl  # pylint: disable=import-outside-toplevel
+
+    real = hxl.hmx_tiles
+
+    def hmx_tiles(count, *, stages=None, name=None):
+        if name == victim:
+            return OneBuffer(real(count, stages=1, name=name))
+        return real(count, stages=stages, name=name)
+
+    monkeypatch.setattr(hxl, "hmx_tiles", hmx_tiles)
+    kernel = flash_attn.make_kernel(8, 192, 64, scale=0.125)
+    ref = functools.partial(flash_attn.reference, scale=0.125)
+    report = kernel.check(flash_attn.inputs(8, 192, 64), ref, rtol=1e-2, atol=2e-3)
+    found = {f.kind for f in report.findings}
+    # HMX output lands at its pop, so the values are still right: only the race shows.
+    assert found & {"write_read", "read_write"} and "mismatch" not in found, report.format()
+    assert all(victim in f.message for f in report.findings), report.format()
 
 
 # -- they compile to Hexagon code ---------------------------------------------------
@@ -142,6 +220,32 @@ def test_hmx_matmul_compiles_with_aligned_tiles():
     assert set(offsets) == {"act", "w", "out", "scales"}, offsets
     assert all(int(offsets[name]) % 2048 == 0 for name in ("act", "w", "out")), offsets
     assert int(offsets["scales"]) % 256 == 0, offsets
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+def test_quantized_hmx_matmul_compiles(weights):
+    ll = matmul.make_hmx_kernel(5, 128, 64, weights=weights).llvm_ir()
+    assert "tirx_hexagon_hmx_push" in ll and "tirx_hexagon_hmx_pop" in ll
+    # The dequantizer: widen, deal words, convert, scale.
+    for insn in ("vunpackb", "vdealvdd", "vconv.hf.h", "vmpy.qf16.hf", "vconv.hf.qf16"):
+        assert f"llvm.hexagon.V6.{insn}.128B" in ll, insn
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_flash_attn_compiles():
+    ll = flash_attn.make_kernel(40, 192, 64, scale=0.125, mask=True).llvm_ir()
+    assert ll.count("tirx_hexagon_hmx_push") >= 2 and "tirx_hexagon_hmx_pop" in ll
+    assert "llvm.hexagon.V6.vshuffvdd.128B" in ll  # the K transpose
+    names = "q_tiles|k_tiles|v_tiles|s_tiles|p_tiles|pv_tiles|qk_scales|pv_scales"
+    gep = rf"%({names}) = getelementptr inbounds[^,]*, ptr %\w+, i32 (\d+)"
+    offsets = dict(re.findall(gep, ll))
+    tiles = [name for name in offsets if name.endswith("_tiles")]
+    assert len(tiles) >= 4, offsets
+    assert all(int(offsets[name]) % 2048 == 0 for name in tiles), offsets
+    assert all(int(offsets[name]) % 256 == 0 for name in offsets), offsets
 
 
 if __name__ == "__main__":

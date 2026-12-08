@@ -1,0 +1,133 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""ggml block quantization and llama.cpp's tiled HMX weight format, host side.
+
+A weight ``W`` (``n x k``, a row per output column) quantized with ggml's
+``Q4_0`` or ``Q8_0`` keeps, per row, one block of 32 values with an fp16 scale
+``d`` per 32 consecutive ``k``.  For the HMX matmul llama.cpp's host repack
+(``htp-repack.cpp``, ``repack_to_tiled_grid_32``) regroups the blocks into
+*tiles*: tile ``(c, b)`` holds the blocks ``b`` of rows ``32c .. 32c+31``, tiles
+in ``[c][b]`` order, each padded to a multiple of 128 bytes:
+
+* ``q4_0`` (576 bytes, padded to 640): four 128-byte planes, then the 32 row
+  scales (fp16) at byte 512.  Plane ``p`` byte ``4 * row + j`` holds the 4-bit
+  values of ``k = 8p + j`` (low nibble) and ``k = 8p + 4 + j`` (high nibble).
+* ``q8_0`` (1088 bytes, padded to 1152): eight planes, plane ``p`` byte
+  ``4 * row + j`` holding ``k = 4p + j``; scales at byte 1024.
+
+Four consecutive ``k`` of a row sit in one 32-bit word, so a plane unpacks
+into HMX tile row pairs with a widening ``vunpack`` and a ``vdeal`` of words
+(``hxl.idioms.tile_pairs_from_i8``), no table and no gather.
+"""
+
+import numpy as np
+
+QK = 32
+#: Bytes per tile in DDR and VTCM, as ``htp_tensor_get_tile_padded_size``.
+TILE_BYTES = {"q4_0": 640, "q8_0": 1152}
+#: Byte offset of the 32 fp16 row scales inside a tile.
+SCALES_AT = {"q4_0": 512, "q8_0": 1024}
+FORMATS = tuple(TILE_BYTES)
+
+
+def _blocks(w) -> np.ndarray:
+    w = np.asarray(w, dtype=np.float32)
+    n, k = w.shape
+    if k % QK:
+        raise ValueError(f"k={k} is not a multiple of the block size {QK}")
+    return w.reshape(n, k // QK, QK)
+
+
+def quantize(w, fmt: str):
+    """ggml's ``quantize_row_<fmt>_ref`` on every row of ``w``.
+
+    Returns ``(d, q)``: the fp16 scales ``[n, k/32]`` and the signed integer
+    values ``[n, k/32, 32]`` (``-8..7`` for ``q4_0``, ``-127..127`` for ``q8_0``)
+    so that ``W ~ d * q``.
+    """
+    x = _blocks(w)
+    if fmt == "q4_0":
+        # The signed value of largest magnitude (the first, like the C loop) maps to -8.
+        big = np.take_along_axis(x, np.abs(x).argmax(axis=-1)[..., None], axis=-1)[..., 0]
+        d = big / np.float32(-8)
+    elif fmt == "q8_0":
+        d = np.abs(x).max(axis=-1) / np.float32(127)
+    else:
+        raise ValueError(f"unknown format {fmt!r}; expected one of {FORMATS}")
+    with np.errstate(divide="ignore"):
+        inv = np.where(d != 0, np.float32(1) / d, np.float32(0)).astype(np.float32)
+    v = x * inv[..., None]
+    if fmt == "q4_0":
+        # (int8_t)(v + 8.5f): truncation, then MIN(15, .); stored biased by 8.
+        q = np.minimum(15, (v + np.float32(8.5)).astype(np.int8)).astype(np.int8) - 8
+    else:
+        q = (np.sign(v) * np.floor(np.abs(v) + np.float32(0.5))).astype(np.int8)  # roundf
+    return d.astype(np.float16), q.astype(np.int8)
+
+
+def dequantize(d, q) -> np.ndarray:
+    """``W`` as the HVX dequantizer leaves it in fp16 tiles: ``fp16(fp16(q) * d)``."""
+    w = q.astype(np.float32) * np.asarray(d, np.float32)[..., None]
+    return w.astype(np.float16).reshape(q.shape[0], -1)
+
+
+def tiles(d, q, fmt: str) -> np.ndarray:
+    """Repack ``quantize``'s output into llama.cpp's tiled format: ``[n/32 * k/32, TILE_BYTES]``."""
+    n, kb, _ = q.shape
+    if n % QK:
+        raise ValueError(f"n={n} is not a multiple of {QK}")
+    out = np.zeros((n // QK, kb, TILE_BYTES[fmt]), dtype=np.uint8)
+    for c in range(n // QK):
+        for b in range(kb):
+            qq = q[QK * c : QK * (c + 1), b, :].astype(np.int16)  # [row, k]
+            tile = out[c, b]
+            if fmt == "q4_0":
+                u = (qq + 8).astype(np.uint8)
+                for p in range(4):
+                    lo, hi = u[:, 8 * p : 8 * p + 4], u[:, 8 * p + 4 : 8 * p + 8]
+                    tile[128 * p : 128 * (p + 1)] = (lo | (hi << 4)).reshape(-1)
+            else:
+                u = qq.astype(np.int8).view(np.uint8)
+                for p in range(8):
+                    tile[128 * p : 128 * (p + 1)] = u[:, 4 * p : 4 * p + 4].reshape(-1)
+            at = SCALES_AT[fmt]
+            tile[at : at + 2 * QK] = d[QK * c : QK * (c + 1), b].astype(np.float16).view(np.uint8)
+    return out.reshape(-1, TILE_BYTES[fmt])
+
+
+def untile(t, fmt: str, n: int, k: int):
+    """Inverse of :func:`tiles`: ``(d, q)`` back from ``[n/32 * k/32, TILE_BYTES]`` tiles."""
+    kb = k // QK
+    t = np.asarray(t, dtype=np.uint8).reshape(n // QK, kb, TILE_BYTES[fmt])
+    d = np.empty((n, kb), dtype=np.float16)
+    q = np.empty((n, kb, QK), dtype=np.int8)
+    at = SCALES_AT[fmt]
+    for c in range(n // QK):
+        rows = slice(QK * c, QK * (c + 1))
+        for b in range(kb):
+            tile = t[c, b]
+            d[rows, b] = tile[at : at + 2 * QK].view(np.float16)
+            if fmt == "q4_0":
+                for p in range(4):
+                    plane = tile[128 * p : 128 * (p + 1)].reshape(QK, 4)
+                    q[rows, b, 8 * p : 8 * p + 4] = (plane & 0x0F).astype(np.int8) - 8
+                    q[rows, b, 8 * p + 4 : 8 * p + 8] = (plane >> 4).astype(np.int8) - 8
+            else:
+                for p in range(8):
+                    plane = tile[128 * p : 128 * (p + 1)].reshape(QK, 4)
+                    q[rows, b, 4 * p : 4 * p + 4] = plane.view(np.int8)
+    return d, q

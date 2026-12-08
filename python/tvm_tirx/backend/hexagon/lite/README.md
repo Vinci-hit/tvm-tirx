@@ -62,7 +62,7 @@ for the chip (default `qcom/sm8750`).
 | Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
 | Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
 | Primitive: memory | `vtcm(shape, dtype, stages=, align=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
-| Primitive: pipeline | `stream(n, loads=, stores=, compute=, finish=, retire=)` | `RingState`, `Pipeline`/`PipelineState` |
+| Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=)` | `RingState`, `Pipeline`/`PipelineState` |
 | Library | `hxl.idioms` | `txl.idioms` |
 
 Primitives exist only for what the ISA has no word for. Everything else is either
@@ -107,29 +107,35 @@ views. The protocol issues every push and pop (dummy pushes keep the pops unifor
 so a missing pop, a reused in-flight slot or a missing flush cannot be written.
 Loads only (reductions) and stores only (generators) are the same call.
 
-With `finish=` the stream is *lagged* (llama.cpp's `hmx_f16_mm_2d_pipelined`):
-`compute(t)` only starts an asynchronous job, and `retire()` + `finish(t - 1)` run
-after it, so HVX completes task `t - 1` while the job of task `t` runs. The store
-and the refill of task `t - 1` wait for its `finish`; the pops do not change. The
-HMX matmul is this, with the job's output tiles double-buffered:
+With `stages=[f0, f1, ...]` instead of `compute=` the stream is a software
+pipeline: stage `k` of task `t` runs in iteration `t + k`, and an iteration runs
+its stages in order, stage 0 of the newest task first. A stage typically starts an
+asynchronous HMX job that a later stage of the same task pops, so HMX works on
+task `t` while HVX finishes older tasks (llama.cpp's `hmx_f16_mm_2d_pipelined`).
+A task keeps its slots from its first stage to its last, so `depth >= len(stages)`;
+its store and refill are pushed after its last stage. HMX jobs retire in push
+order like DMA jobs, so the pops of a kernel's own jobs line up by construction.
+The HMX matmul is two stages, with the job's output tiles double-buffered:
 
 ```python
 out = hxl.hmx_tiles(mt * nc, stages=2)                    # job t writes out[t % 2]
 
-def compute(t, ins, outs):                                # start HMX job t
+def start(t, ins, outs):                                  # stage 0: start HMX job t
     hxl.hexagon.hmx_push(out[t % 2].ptr(0, 0), act.ptr(0, 0), ins[0].ptr(0, 0),
                          scales.ptr(0), mt, nc, kt)
 
-def finish(t, ins, outs):                                 # job t is popped
+def finish(t, ins, outs):                                 # stage 1: job t is done
+    hxl.hexagon.hmx_pop()
     hi.rows_from_tiles(outs[0], out[t % 2], mt, nc)
 
 hxl.stream(n_chunks, loads=[(w_slots, weights)], stores=[(y_slots, results)],
-           compute=compute, finish=finish, retire=hxl.hexagon.hmx_pop)
+           stages=[start, finish])
 ```
 
 One output buffer instead of two still produces the right numbers in the
 interpreter (HMX output lands at its pop), but the harness reports the HMX write
-racing the HVX read of the previous result.
+racing the HVX read of the previous result. Flash attention is three stages with two
+HMX jobs per task (QK in stage 0, PV in stage 1, the f32 accumulation in stage 2).
 
 ## Idioms (`hxl.idioms`)
 
@@ -142,22 +148,40 @@ racing the HVX read of the previous result.
   vectors of one VTCM row
 - work and copies: `split(n)`, `row_blocks(rows, block)`, `copy(dst, src)`,
   `copy_shared(dst, src)` (worker 0 copies, the team waits at a barrier)
-- HMX: `tiles_from_rows(tiles, src, row_tiles, col_tiles)` and `rows_from_tiles`
-  (f32 rows <-> fp16 tiles, llama.cpp's `hmx_f16_transfer_act` / `_output`; the
-  vector forms are `tile_pair_from_f32` / `f32_from_tile_pair`, no shuffles),
-  `hmx_scales(buf)`, and the synchronous `hmx_matmul` (push, then pop)
+- HMX: `tiles_from_rows(tiles, src, row_tiles, col_tiles, transpose=, index=)` and
+  `rows_from_tiles(dst, tiles, row_tiles, col_tiles, index=, combine=)` convert VTCM
+  rows to and from fp16 tiles (llama.cpp's `hmx_f16_transfer_act` / `_output`).
+  f32 rows convert through qf32 with no shuffle (`tile_pair_from_f32` /
+  `f32_from_tile_pair`); f16 rows interleave a row pair with one `vshuff`; with
+  `transpose=True` f16 rows become the tiles of their transpose (K for `Q K^T`) by a
+  32 x 32 word transpose, `transpose_words_32`, five `vshuff` rounds per tile pair.
+  `index(r, c)` places tile `(r, c)` (e.g. column-major for V), and `combine(old, new,
+  row)` folds a result into the rows instead of overwriting them (`o = alpha * o +
+  P V`).
+- quantized weights: `dequant_tile(dst, i, src, r, fmt)` turns one `q4_0` / `q8_0`
+  tile into an fp16 HMX tile: nibbles split with `vand` / `vlsr`, then per int8 plane
+  `tile_pairs_from_i8` (`vunpack`, a `vdeal` of words, `vconv`, a qf16 multiply by
+  `tile_scales`); no table, no gather.
+- HMX jobs: `hmx_scales(buf, scale=)` fills the per-column scales, and `hmx_matmul`
+  is one synchronous job (push, then pop); a pipelined kernel pushes in one stage of
+  a staged stream and pops in a later one.
 
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
 `make_kernel`, `reference` and `inputs`: `norm` (rms_norm_mul), `elementwise`
 (unary neg/exp/sigmoid/silu, binary add/sub/mul with broadcast), `softmax` (scale,
-optional mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x pre-tiled
-fp16 weights on HMX, pipelined).
+optional mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
+pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
+that HVX dequantizes chunk by chunk under the previous HMX job), `flash_attn` (one
+head on HMX: f32 Q and O, f16 K, V and mask, online softmax on HVX, a three-stage
+stream over the KV blocks). `tvm_tirx.backend.hexagon.quant` is the host side of the
+quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
+byte-identical to `htp-repack.cpp`.
 
 ## Not covered yet
 
-HMX flash attention and HMX driven from a thread team (the harness models HMX on
-one thread only), weights that need dequantizing into tiles (Q4_0, Q8_0),
-gather/scatter kernels (rope, get_rows), f16 rows on HVX, and rows that are not a
-multiple of the vector width (masked tail stores).
+HMX driven from a thread team (the harness models HMX on one thread only, so the
+dequantization runs on the HMX thread too), the other quantized formats (K-quants,
+IQ, MXFP4), gather/scatter kernels (rope, get_rows), f16 rows on HVX, and rows that
+are not a multiple of the vector width (masked tail stores).

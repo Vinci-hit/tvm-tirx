@@ -948,5 +948,41 @@ def test_mutable_assert_does_not_constrain_later_load():
     tvm_tirx.ir.assert_structural_equal(_apply_simplify(before), before)
 
 
+def test_float_bindings_stay_names():
+    """Only index arithmetic is substituted into later expressions, as in TVM's
+    CanInlineLetStmt. Each binding here reads the previous one three times, so
+    substituting floats would copy the shared operands: 3^d nodes after d bindings,
+    which is how a vector kernel's reduction tree feeding exp never finished.
+    """
+
+    @T.function(private=True)
+    def before(A: T.Tensor(4, "float32")):
+        for i in T.serial(4):
+            x0: T.let[T.float32] = T.Cast("float32", i)
+            x1: T.let[T.float32] = x0 * x0 + x0
+            x2: T.let[T.float32] = x1 * x1 + x1
+            A[i] = x2 * x2 + x2
+
+    tvm_tirx.ir.assert_structural_equal(_apply_simplify(before), before)
+
+
+def test_index_bindings_are_still_substituted():
+    @T.function(private=True)
+    def before(A: T.Tensor(16, "float32")):
+        for i in T.serial(4):
+            base: T.let[T.int32] = i * 4
+            lanes: T.let[T.int32x4] = T.Ramp(base, 1, 4)
+            A[lanes] = T.Broadcast(T.float32(0), 4)
+
+    @T.function(private=True)
+    def expected(A: T.Tensor(16, "float32")):
+        for i in T.serial(4):
+            base: T.let[T.int32] = i * 4
+            lanes: T.let[T.int32x4] = T.Ramp(i * 4, 1, 4)
+            A[T.Ramp(i * 4, 1, 4)] = T.Broadcast(T.float32(0), 4)
+
+    tvm_tirx.ir.assert_structural_equal(_apply_simplify(before), expected)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
