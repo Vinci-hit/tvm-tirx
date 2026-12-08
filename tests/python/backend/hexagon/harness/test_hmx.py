@@ -152,6 +152,114 @@ def test_planted_bug_is_caught(bug, expected):
     assert kinds(report) == expected, report.format()
 
 
+# -- HMX from a team of hardware threads ---------------------------------------------
+#
+# One HMX unit and one job queue for the chip: any worker may push or pop, but two
+# workers that do need a barrier between them, and so does a worker that reads what
+# a job wrote after another worker popped it.
+
+
+def make_team_matmul(bug=None):
+    """Worker 0 loads the operands and pushes the job; one worker pops it; then the
+    first ``NR * NC`` workers DMA one output tile each."""
+    a_bytes, w_bytes = NR * ND * 2048, NC * ND * 2048
+    popper = 1 if bug in ("handoff", "pop_on_another_worker") else 0
+    handoff = bug == "handoff"
+    barrier_after_pop = bug != "no_barrier_after_pop"
+
+    # fmt: off
+    @T.function
+    def team_matmul(AT: T.Tensor((NR * ND * TILE_ELEMS,), "float16"),
+                    WT: T.Tensor((NC * ND * TILE_ELEMS,), "float16"),
+                    S: T.Tensor((128,), "float16"),
+                    OT: T.Tensor((NR * NC * TILE_ELEMS,), "float16")):
+        VA = T.alloc_tensor(ty_args=[T.Tensor((NR * ND * TILE_ELEMS,), "float16", scope=VTCM)])
+        VW = T.alloc_tensor(ty_args=[T.Tensor((NC * ND * TILE_ELEMS,), "float16", scope=VTCM)])
+        VS = T.alloc_tensor(ty_args=[T.Tensor((128,), "float16", scope=VTCM)])
+        VO = T.alloc_tensor(ty_args=[T.Tensor((NR * NC * TILE_ELEMS,), "float16", scope=VTCM)])
+        with T.parallel_launch():
+            me = T.alloc_tensor(ty_args=[T.Tensor((1,), "int32")])
+            for t in T.parallel(6):
+                me[0] = t
+            if me[0] == 0:
+                T.hexagon.dma_push(T.address_of(VA[0]), T.address_of(AT[0]), 0, 0, a_bytes, 1)
+                T.hexagon.dma_push(T.address_of(VW[0]), T.address_of(WT[0]), 0, 0, w_bytes, 1)
+                T.hexagon.dma_push(T.address_of(VS[0]), T.address_of(S[0]), 0, 0, 256, 1)
+                T.hexagon.dma_flush()
+                T.hexagon.hmx_push(T.address_of(VO[0]), T.address_of(VA[0]), T.address_of(VW[0]),
+                                   T.address_of(VS[0]), NR, NC, ND)
+            if handoff:
+                T.cpu_parallel_barrier()
+            if me[0] == popper:
+                T.hexagon.hmx_pop()
+            if barrier_after_pop:
+                T.cpu_parallel_barrier()
+            for t in T.parallel(NR * NC):
+                T.hexagon.dma_push(T.address_of(OT[t * TILE_ELEMS]),
+                                   T.address_of(VO[t * TILE_ELEMS]), 0, 0, 2048, 1)
+                T.hexagon.dma_pop()
+    # fmt: on
+
+    return team_matmul
+
+
+def team_check(bug):
+    return harness.check(make_team_matmul(bug), inputs(), reference, rtol=2e-3, atol=2e-2)
+
+
+@pytest.mark.parametrize("bug", [None, "handoff"])
+def test_hmx_driven_by_one_worker_of_a_team_is_clean(bug):
+    # "handoff": worker 0 pushes and worker 1 pops, with a barrier in between.
+    report = team_check(bug)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize(
+    "bug, expected",
+    [
+        # Two workers use the one job queue at once; the runtime does not lock it.
+        ("pop_on_another_worker", {"hmx_queue_race"}),
+        # Workers 1-3 copy out tiles that only worker 0 has waited for.
+        ("no_barrier_after_pop", {"write_read"}),
+    ],
+)
+def test_planted_team_hmx_bug_is_caught(bug, expected):
+    report = team_check(bug)
+    assert kinds(report) == expected, report.format()
+    if bug == "pop_on_another_worker":
+        assert "hxl.leader()" in report.findings[0].details["hint"], report.format()
+
+
+def test_too_many_outstanding_hmx_jobs():
+    n_jobs = hmx.MAX_JOBS + 1
+
+    # fmt: off
+    @T.function
+    def flood(AT: T.Tensor((NR * ND * TILE_ELEMS,), "float16"),
+              WT: T.Tensor((NC * ND * TILE_ELEMS,), "float16"),
+              S: T.Tensor((128,), "float16"),
+              OT: T.Tensor((NR * NC * TILE_ELEMS,), "float16")):
+        VA = T.alloc_tensor(ty_args=[T.Tensor((NR * ND * TILE_ELEMS,), "float16", scope=VTCM)])
+        VW = T.alloc_tensor(ty_args=[T.Tensor((NC * ND * TILE_ELEMS,), "float16", scope=VTCM)])
+        VS = T.alloc_tensor(ty_args=[T.Tensor((128,), "float16", scope=VTCM)])
+        VO = T.alloc_tensor(ty_args=[T.Tensor((NR * NC * TILE_ELEMS,), "float16", scope=VTCM)])
+        T.hexagon.dma_push(T.address_of(VA[0]), T.address_of(AT[0]), 0, 0, NR * ND * 2048, 1)
+        T.hexagon.dma_push(T.address_of(VW[0]), T.address_of(WT[0]), 0, 0, NC * ND * 2048, 1)
+        T.hexagon.dma_push(T.address_of(VS[0]), T.address_of(S[0]), 0, 0, 256, 1)
+        T.hexagon.dma_flush()
+        for _ in range(n_jobs):
+            T.hexagon.hmx_push(T.address_of(VO[0]), T.address_of(VA[0]), T.address_of(VW[0]),
+                               T.address_of(VS[0]), NR, NC, ND)
+        for _ in range(n_jobs):
+            T.hexagon.hmx_pop()
+        T.hexagon.dma_push(T.address_of(OT[0]), T.address_of(VO[0]), 0, 0, NR * NC * 2048, 1)
+        T.hexagon.dma_pop()
+    # fmt: on
+
+    report = harness.check(flood, inputs(), reference, rtol=2e-3, atol=2e-2)
+    assert "hmx_queue_overflow" in kinds(report), report.format()
+
+
 def test_symcheck_leaves_hmx_to_the_interpreter():
     assert "dma" not in harness.symcheck(make_matmul()).proven
 

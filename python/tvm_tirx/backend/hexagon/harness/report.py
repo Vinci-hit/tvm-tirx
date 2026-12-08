@@ -63,7 +63,12 @@ FINDING_KINDS = {
     ),
     # HMX queue.
     "hmx_pop_empty": ("error", "hmx_pop with no outstanding HMX job"),
-    "hmx_outstanding_at_exit": ("error", "HMX jobs still outstanding when the thread finishes"),
+    "hmx_outstanding_at_exit": ("error", "HMX jobs still outstanding when the kernel returns"),
+    "hmx_queue_race": (
+        "error",
+        "two threads push or pop HMX jobs with no barrier between them",
+    ),
+    "hmx_queue_overflow": ("error", "more HMX jobs outstanding than the runtime holds"),
     "hmx_operand": ("error", "an hmx_push operand is not in VTCM, misaligned, or empty"),
     # HVX gather/scatter.
     "gather_scatter_not_vtcm": ("error", "a vgather or vscatter region is not in VTCM"),

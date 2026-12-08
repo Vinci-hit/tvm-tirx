@@ -72,17 +72,41 @@ jobs retire in push order too, so a stage that waits for task ``t``'s job pops
 it once every job pushed before it has been popped.  Anything such a job
 writes, or reads while HVX moves on, needs its own buffer per task in flight
 (``hxl.hmx_tiles(..., stages=2)``); the harness reports a missing one.
+
+``shared=True`` runs one stream for the whole team instead of one per worker:
+the slots are team-shared VTCM, worker 0 issues every DMA push, pop and the
+flush, and every worker runs every stage (each does its share, e.g. with
+``hxl.parallel``).  Two barriers per iteration make the leader's DMA and the
+team's compute meet, the fork and the join of llama.cpp's ``work_queue_run``::
+
+    for i in range(n + K - 1):
+        if i < n:
+            leader: dma_pop(); dma_pop()
+            barrier()                               # task i's loads are in
+        for each active stage k, task t = i - k:
+            f_k(t, ...)                             # every worker
+            if k == K - 1:
+                barrier()                           # task t's results are out
+                leader: dma_push(store t); dma_push(load t + depth)
+    leader: dma_flush()
+    barrier()
+
+A stage that hands work to the leader or takes it back (an HMX push after
+the team's dequantization, the team's conversion after the leader's pop) puts
+its own ``hxl.barrier()`` in between.
 """
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Sequence
 
 from tvm_tirx import tirx as _tx
 from tvm_tirx.script import tirx as T
 from tvm_tirx.script.ir_builder.base import IRBuilder
 
-from .memory import Rows, VBuf, dma, rows
+from . import entry
+from .memory import Rows, VBuf, dma, is_shared, rows
 
 
 def _slot_rows(slot: VBuf, width: int) -> Rows:
@@ -90,13 +114,18 @@ def _slot_rows(slot: VBuf, width: int) -> Rows:
     return rows(slot, 0, slot.shape[0] if len(slot.shape) == 2 else 1, cols=(0, width))
 
 
-def _check_slots(kind: str, slots: VBuf, depth: int):
+def _check_slots(kind: str, slots: VBuf, depth: int, shared: bool):
     if not isinstance(slots, VBuf):
         raise TypeError(f"{kind} slots must be an hxl.vtcm buffer with a stage axis")
     if not slots.shape or not isinstance(slots.shape[0], int) or slots.shape[0] < depth:
         raise ValueError(
             f"{kind} buffer {slots.name} needs a leading stage axis of at least {depth}; "
             f"allocate it with hxl.vtcm(..., stages={depth})"
+        )
+    if shared and not is_shared(slots.tensor):
+        raise ValueError(
+            f"a shared stream's {kind} buffer {slots.name} is filled by worker 0 and used by "
+            "every worker: allocate it with hxl.vtcm(...) before hxl.device_entry"
         )
 
 
@@ -119,6 +148,7 @@ def stream(
     compute: Callable | None = None,
     stages: Sequence[Callable] | None = None,
     depth: int = 2,
+    shared: bool = False,
 ):
     """Run tasks ``0 .. n-1`` through a ``depth``-deep DDR->VTCM->HVX->VTCM->DDR ring.
 
@@ -140,6 +170,11 @@ def stream(
         refill of its load slots follow its last stage.
     depth : int
         Ring depth (2 = double buffering); at least the number of stages.
+    shared : bool
+        One stream for the team (see the module docstring): team-shared
+        slots, worker 0 moves the data, every worker computes; ``n`` must be
+        the same on every worker.  Default: each worker runs its own stream
+        over its own slots.
 
     Every task issues exactly one DMA job per load and per store; to skip a
     transfer return rows with ``n=0`` (a dummy job).
@@ -160,9 +195,12 @@ def stream(
             "from its first stage to its last"
         )
     for slots, _ in loads:
-        _check_slots("load", slots, depth)
+        _check_slots("load", slots, depth, shared)
     for slots, _ in stores:
-        _check_slots("store", slots, depth)
+        _check_slots("store", slots, depth, shared)
+    # The DMA of a shared stream is the leader's; the barriers are no-ops for one worker.
+    lead = entry.leader if shared else contextlib.nullcontext
+    meet = entry.barrier if shared else (lambda: None)
 
     def push_load(slots, src, t, stage):
         ddr = src(t)
@@ -182,30 +220,35 @@ def stream(
         stages[k](t, [s[stage] for s, _ in loads], [s[stage] for s, _ in stores])
         if k < n_stages - 1:
             return
-        for slots, dst in stores:
-            push_store(slots, dst, t, stage)
-        if loads:
+        meet()
+        with lead():
+            for slots, dst in stores:
+                push_store(slots, dst, t, stage)
+            if loads:
 
-            def refill():
-                for slots, src in loads:
-                    push_load(slots, src, t + depth, stage)
+                def refill():
+                    for slots, src in loads:
+                        push_load(slots, src, t + depth, stage)
 
-            _guarded(t + depth < n, refill)
+                _guarded(t + depth < n, refill)
 
     # Prologue: fill the ring.
-    for b in range(depth):
+    with lead():
+        for b in range(depth):
 
-        def fill(b=b):
-            for slots, _ in stores:
-                push_dummy(slots, b)
-            for slots, src in loads:
-                push_load(slots, src, b, b)
+            def fill(b=b):
+                for slots, _ in stores:
+                    push_dummy(slots, b)
+                for slots, src in loads:
+                    push_load(slots, src, b, b)
 
-        _guarded(b < n, fill)
+            _guarded(b < n, fill)
 
     def pops():
-        for _ in range(len(stores) + len(loads)):
-            T.hexagon.dma_pop()
+        with lead():
+            for _ in range(len(stores) + len(loads)):
+                T.hexagon.dma_pop()
+        meet()
 
     if n_stages == 1:
         with T.serial(n) as t:
@@ -225,7 +268,9 @@ def stream(
                 else:
                     active = _tx.And(i >= k, i < n + k)
                 _guarded(active, lambda k=k: run(k, i - k))
-    T.hexagon.dma_flush()
+    with lead():
+        T.hexagon.dma_flush()
+    meet()
 
 
 def copies(n, *, dst: Callable, src: Callable, in_flight: int = 8):

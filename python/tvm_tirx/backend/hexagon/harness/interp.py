@@ -196,6 +196,10 @@ class Interpreter:
         self.pushes = 0
         self.vtcm_used = 0
         self._seen: set = set()
+        #: The chip's one HMX job queue, oldest first: any thread may push or pop.
+        self.hmx_jobs: deque = deque()
+        #: One byte every hmx_push / hmx_pop writes, so unordered users of the queue race.
+        self._hmx_queue: Allocation | None = None
 
     # -- per-thread state ----------------------------------------------------
 
@@ -229,14 +233,6 @@ class Interpreter:
 
     def finish_thread(self, ctx: Context) -> None:
         """Checks at the end of a thread: its DMA queue and gather/scatter unit must be drained."""
-        if ctx.hmx_queue:
-            self.report.add(
-                "hmx_outstanding_at_exit",
-                f"{len(ctx.hmx_queue)} HMX job(s) of {ctx.thread.name} are still outstanding when "
-                f"it finishes; the oldest was pushed at `{_where(ctx.hmx_queue[0]['node'])}`",
-                hint="Every hmx_push needs an hmx_pop before its output is used or the kernel "
-                "returns.",
-            )
         if ctx.vtcm_pending:
             first = ctx.vtcm_pending[0]
             self.report.add(
@@ -303,11 +299,25 @@ class Interpreter:
             "Two hardware threads touch the same bytes with no barrier between them; "
             "add T.cpu_parallel_barrier() or give each thread its own range."
         )
+        if alloc is self._hmx_queue:
+            self.report.add(
+                "hmx_queue_race",
+                f"{first.op} by {_who(first.actor)} and {second.op} by {_who(second.actor)} use "
+                "the HMX job queue with no barrier between them",
+                first=str(first),
+                second=str(second),
+                hint="The chip has one HMX unit with one job queue, and the runtime does not "
+                "lock it: push and pop every HMX job from one worker (`with hxl.leader():`), "
+                "or put a barrier between workers that take turns.",
+            )
+            return
         kinds = {first.actor.kind, second.actor.kind}
         if "hmx" in kinds:
             hint = (
-                "An HMX job reads its tiles from hmx_push and writes its output until the "
-                "hmx_pop that retires it; touch those bytes only after that pop."
+                "An HMX job reads its tiles at hmx_push and writes its output until the "
+                "hmx_pop that retires it: finish writing the operands before the push and "
+                "touch the output only after the pop. A worker other than the one that pushes "
+                "or pops also needs a barrier in between."
             )
         elif kinds & {"scatter", "gather"}:
             hint = (
@@ -393,6 +403,15 @@ class Interpreter:
         except _Return:
             pass
         self.finish_thread(self.main)
+        if self.hmx_jobs:
+            first = self.hmx_jobs[0]
+            self.report.add(
+                "hmx_outstanding_at_exit",
+                f"{len(self.hmx_jobs)} HMX job(s) are still outstanding when the kernel returns; "
+                f"the oldest was pushed by {first['by']} at `{_where(first['node'])}`",
+                hint="Every hmx_push needs an hmx_pop before its output is used or the kernel "
+                "returns.",
+            )
 
     def bind_param(self, param, inputs):
         name = param.name
@@ -700,26 +719,33 @@ class Interpreter:
     # -- HMX ------------------------------------------------------------------
     #
     # An HMX job is an asynchronous actor like a DMA job: it reads its operands
-    # at the push and writes its output at the pop that retires it.
+    # at the push and writes its output at the pop that retires it.  The chip
+    # has one HMX unit and one job queue: any thread may push or pop (the pop
+    # retires the oldest job of the whole queue), but the queue lives in plain
+    # memory, so every push and pop also writes one byte that stands for it.
+    # Two threads that use it with no barrier between them race on that byte.
+
+    def _use_hmx_queue(self, op: str, stmt) -> None:
+        if self._hmx_queue is None:
+            self._hmx_queue = self.allocate("HMX queue", "hmx", 1)
+        self._access(self.thread, self._hmx_queue, [(0, 1)], True, op, stmt)
 
     def exec_hmx(self, call, stmt):
         if call.op.same_as(hmx.HMX_POP):
-            if not self.ctx.hmx_queue:
+            self._use_hmx_queue("hmx_pop", stmt)
+            if not self.hmx_jobs:
                 self._once(
                     "hmx_pop_empty",
                     f"hmx_pop at `{_where(stmt)}` has no outstanding HMX job to wait for",
                     hint="Each hmx_push is popped exactly once, in order.",
                 )
                 return
-            entry = self.ctx.hmx_queue.popleft()
+            entry = self.hmx_jobs.popleft()
             for (alloc, s, e), data in zip(entry["out"], entry["payload"]):
                 alloc.data[s:e] = data
             self.hb.join(self.thread, entry["job"])
             return
-        if self.ctx.team is not None:
-            raise Unsupported(
-                "hmx_push in a parallel region (llama.cpp drives HMX from one thread)", call
-            )
+        self._use_hmx_queue("hmx_push", stmt)
         out, act, wt, scales = (self.pointer(a) for a in call.args[:4])
         nr, nc, nd = (self.eval_int(a) for a in call.args[4:])
         problems = []
@@ -764,7 +790,17 @@ class Interpreter:
             outs.append((out.alloc, s, e))
             payload.append(result[s - out.offset : e - out.offset].copy())
             out.alloc.initialized[s:e] = True
-        self.ctx.hmx_queue.append({"job": job, "out": outs, "payload": payload, "node": stmt})
+        self.hmx_jobs.append(
+            {"job": job, "out": outs, "payload": payload, "node": stmt, "by": self.thread.name}
+        )
+        if len(self.hmx_jobs) > hmx.MAX_JOBS:
+            self._once(
+                "hmx_queue_overflow",
+                f"{len(self.hmx_jobs)} HMX jobs outstanding at `{_where(stmt)}`; the runtime "
+                f"holds {hmx.MAX_JOBS}",
+                hint=f"At most {hmx.MAX_JOBS} HMX jobs may be outstanding "
+                "(TIRX_HEXAGON_HMX_MAX_JOBS): pop the oldest before pushing more.",
+            )
 
     def dma_retire(self, entry):
         payload = np.frombuffer(entry["payload"], dtype=np.uint8)

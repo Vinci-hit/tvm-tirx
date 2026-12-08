@@ -45,7 +45,16 @@ halfword ``(i // 2) * 64 + 2 * j + (i % 2)``.  This is what llama.cpp's
 Event model, as for a DMA job: the job reads ``act``, ``wt`` and ``scales``
 and writes ``out`` asynchronously; only the ``hmx_pop`` that retires it orders
 the thread after it.  Tiles must be in VTCM and 2048-byte aligned, the scales
-256-byte aligned.
+256-byte aligned.  At most :data:`MAX_JOBS` jobs are outstanding.
+
+Threads: there is one unit and one queue for the chip, unlike the per-thread
+DMA queues.  Any thread of a ``parallel_launch`` team may push or pop, and a
+pop retires the oldest job whoever pushed it; but the runtime keeps the queue
+in plain memory (llama.cpp's ``hmx_queue`` has a single producer), so two
+threads' pushes and pops must be ordered by a barrier.  The usual shape is
+llama.cpp's: one worker drives HMX, the team dequantizes and converts tiles,
+with a barrier between the HVX writes and the push and between the pop and
+the HVX reads of the output.
 
 Precision: the harness accumulates in fp32 and rounds once to fp16 after
 scale and bias.  The unit's real accumulator format is not public; compare
@@ -61,6 +70,8 @@ from tvm_tirx import ir
 TILE = 32
 TILE_BYTES = TILE * TILE * 2
 SCALES_BYTES = 256
+#: Jobs that may be outstanding at once (``TIRX_HEXAGON_HMX_MAX_JOBS`` of the runtime).
+MAX_JOBS = 16
 
 PUSH_ARGS = ("out", "act", "wt", "scales", "n_row_tiles", "n_col_tiles", "n_dot_tiles")
 HMX_PUSH = ir.Op.get("tirx.hexagon.hmx_push")
@@ -161,6 +172,7 @@ def compute(act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles) -> np.ndarra
 __all__ = [
     "HMX_POP",
     "HMX_PUSH",
+    "MAX_JOBS",
     "PUSH_ARGS",
     "SCALES_BYTES",
     "TILE_BYTES",
