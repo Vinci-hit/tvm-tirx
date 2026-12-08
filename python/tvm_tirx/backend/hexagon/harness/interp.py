@@ -701,13 +701,27 @@ class Interpreter:
 
         self.pushes += 1
         job = self.hb.fork(self.thread, "dma", f"DMA job #{self.pushes} of {self.thread.name}")
-        src_rows = self._access(job, src.alloc, src_rows, False, "dma read", stmt)
-        dst_rows = self._access(job, dst.alloc, dst_rows, True, "dma write", stmt)
-        payload = b"".join(src.alloc.data[s:e].tobytes() for s, e in src_rows)
-        for s, e in dst_rows:  # the bytes will be written; reads after the pop are fine
+        self._access(job, src.alloc, src_rows, False, "dma read", stmt)
+        self._access(job, dst.alloc, dst_rows, True, "dma write", stmt)
+        # A row that leaves either tensor has been reported; the job moves the
+        # bytes of it that exist on both sides, so the run can go on.
+        moved, chunks = [], []
+        for (src_at, _), (dst_at, _) in zip(src_rows, dst_rows):
+            first = max(0, -src_at, -dst_at)
+            last = min(row_size, src.alloc.nbytes - src_at, dst.alloc.nbytes - dst_at)
+            if last > first:
+                moved.append((dst_at + first, dst_at + last))
+                chunks.append(src.alloc.data[src_at + first : src_at + last].tobytes())
+        for s, e in moved:  # the bytes will be written; reads after the pop are fine
             dst.alloc.initialized[s:e] = True
         self.queue.append(
-            {"job": job, "dst": dst.alloc, "rows": dst_rows, "payload": payload, "node": stmt}
+            {
+                "job": job,
+                "dst": dst.alloc,
+                "rows": moved,
+                "payload": b"".join(chunks),
+                "node": stmt,
+            }
         )
         if len(self.queue) > self.queue_capacity - 1:
             self._once(
