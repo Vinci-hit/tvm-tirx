@@ -297,12 +297,54 @@ def test_uninitialized_read_is_review():
     @T.function
     def f(B: T.Tensor((4,), "float32")):
         V = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="global.vtcm")])
-        B[0] = V[0]
+        W = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="global.vtcm")])
+        W[0] = V[0]  # read, but it never reaches B: worth a look, not an error
+        B[0] = T.float32(1.0)
     # fmt: on
 
     report = harness.racecheck(f, {"B": np.zeros(4, "float32")})
     assert report.verdict == "review"
     assert _kinds(report) == ["uninitialized_read"]
+
+
+def test_output_that_depends_on_uninitialized_memory_is_an_error():
+    # fmt: off
+    @T.function
+    def f(B: T.Tensor((4,), "float32")):
+        V = T.alloc_tensor(ty_args=[T.Tensor((4,), "float32", scope="global.vtcm")])
+        B[0] = V[0]
+    # fmt: on
+
+    report = harness.racecheck(f, {"B": np.zeros(4, "float32")})
+    assert report.verdict == "error"
+    assert _kinds(report) == ["uninitialized_dependency", "uninitialized_read"]
+    (finding,) = report.by_kind("uninitialized_dependency")
+    assert finding.details["tensor"] == "B" and finding.details["first_index"] == [0]
+    assert "0xFF" in finding.message and "load of V" in finding.message
+
+
+def test_tail_lanes_that_never_reach_an_output_are_clean():
+    # The last vector of a 20-element row: lanes 20..31 are never written, then
+    # computed on and dropped by a masked store, as llama.cpp does.
+    # fmt: off
+    @T.function
+    def f(A: T.Tensor((32,), "float32"), B: T.Tensor((32,), "float32")):
+        V = T.alloc_tensor(ty_args=[T.Tensor((32,), "float32", scope="global.vtcm")])
+        W = T.alloc_tensor(ty_args=[T.Tensor((32,), "float32", scope="global.vtcm")])
+        T.hexagon.dma_push(T.address_of(V[0]), T.address_of(A[0]), 80, 80, 80, 1)
+        T.hexagon.dma_push(T.address_of(W[0]), T.address_of(B[0]), 128, 128, 128, 1)
+        T.hexagon.dma_wait(0)
+        s = T.hvx.Vsf_vadd_VsfVsf(V[T.Ramp(0, 1, 32)], V[T.Ramp(0, 1, 32)])
+        T.hvx.vmem_QRIV(T.hvx.Q_vsetq_R(80), T.address_of(W[0]), s)
+        T.hexagon.dma_push(T.address_of(B[0]), T.address_of(W[0]), 128, 128, 128, 1)
+        T.hexagon.dma_wait(0)
+    # fmt: on
+
+    a = np.arange(32, dtype="float32")
+    b = np.full(32, -1.0, "float32")
+    result = harness.run(f, {"A": a, "B": b})
+    assert result.report.verdict == "clean", result.report.format()
+    np.testing.assert_array_equal(result.outputs["B"], np.concatenate([2 * a[:20], b[20:]]))
 
 
 # -- coverage ---------------------------------------------------------------

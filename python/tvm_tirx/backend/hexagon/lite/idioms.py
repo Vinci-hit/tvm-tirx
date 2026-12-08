@@ -29,13 +29,16 @@ format, the result of every float multiply/add before ``Vsf_equals_Vqf32``.
 Groups (with the llama.cpp call share they cover, over all of ``htp/``):
 
 * arithmetic, splat, convert: ``add_f32 mul_f32 sub_f32 mac_qf32 splat_f32
-  f16_to_f32 f32_to_f16`` (about two thirds of all ``hvx_vec_*`` calls);
+  f16_to_f32 f32_to_f16`` (about two thirds of all ``hvx_vec_*`` calls), the
+  shuffle-free ``f16_to_f32_shuff`` / ``f32_to_f16_shuff`` and IEEE half
+  ``add_f16 sub_f16 mul_f16 splat_f16``;
 * reductions: ``reduce_sum_f32 reduce_max_f32 lane0``;
 * math: ``exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32 silu_f32 sincos_f32``
   (+ ``floor_f32 truncate_f32`` that ``exp`` and ``sincos`` need);
 * lanes: ``deinterleave_f32`` / ``interleave_f32`` (even/odd elements) and
   ``rotate_f32`` (rope's rotation);
-* rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row;
+* rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row of
+  any width (the last vector masked), f16 rows computed in f32 if asked;
 * work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``;
 * HMX: ``tiles_from_rows`` / ``rows_from_tiles`` (f32 or f16 rows <-> fp16
   tiles, on the vector forms ``tile_pair_from_f32`` / ``f32_from_tile_pair`` /
@@ -55,7 +58,7 @@ from tvm_tirx.tirx.script import ir_builder as I
 
 from .. import quant
 from . import entry
-from .memory import VBuf, dma, is_shared, local, rows
+from .memory import VECTOR_BYTES, VBuf, dma, is_shared, lanes, local, rows
 
 H = T.hvx
 
@@ -166,6 +169,52 @@ def f16_bits(x: float) -> int:
     return struct.unpack("<H", struct.pack("<e", float(x)))[0]
 
 
+def f16_to_f32_shuff(v):
+    """One f16 vector -> f32 vectors ``(even elements, odd elements)``.
+
+    ``Wsf_vmpy_VhfVhf(v, 1.0)`` then ``V_lo_W`` / ``V_hi_W`` (llama.cpp
+    ``hvx_vec_f16_to_f32_shuff``): :func:`f16_to_f32` without its ``vshuff``.
+    :func:`f32_to_f16_shuff` puts the halves back in order, so a lane-wise
+    computation between the two needs no shuffle at all.
+    """
+    pair = let(H.Wsf_vmpy_VhfVhf(v, H.Vh_vsplat_R(f16_bits(1.0))))
+    return (
+        let(T.reinterpret(H.V_lo_W(pair), ty="float32x32")),
+        let(T.reinterpret(H.V_hi_W(pair), ty="float32x32")),
+    )
+
+
+def f32_to_f16_shuff(even, odd):
+    """Inverse of :func:`f16_to_f32_shuff`: halfword ``2i`` is ``even[i]``, ``2i+1`` is ``odd[i]``.
+
+    ``Vqf32_vadd_VsfVsf(x, 0)`` twice, ``Vhf_equals_Wqf32(W_vcombine_VV(q_odd, q_even))``
+    (``hvx_vec_f32_to_f16_shuff``): :func:`f32_to_f16` without its final ``vdeal``.
+    """
+    q0 = H.Vqf32_vadd_VsfVsf(even, H.V_vzero())
+    q1 = H.Vqf32_vadd_VsfVsf(odd, H.V_vzero())
+    return let(T.reinterpret(H.Vhf_equals_Wqf32(H.W_vcombine_VV(q1, q0)), ty="float16x64"))
+
+
+def splat_f16(x):
+    """``Vh_vsplat_R(bits(x))``: ``x`` in all 64 halfword lanes."""
+    return let(T.reinterpret(H.Vh_vsplat_R(f16_bits(x)), ty="float16x64"))
+
+
+def add_f16(a, b):
+    """``Vhf_vadd_VhfVhf``: IEEE half add, 64 lanes (v79 ``hvx_vec_add_f16_f16``)."""
+    return let(H.Vhf_vadd_VhfVhf(a, b))
+
+
+def sub_f16(a, b):
+    """``Vhf_vsub_VhfVhf`` (v79 ``hvx_vec_sub_f16_f16``)."""
+    return let(H.Vhf_vsub_VhfVhf(a, b))
+
+
+def mul_f16(a, b):
+    """``Vhf_vmpy_VhfVhf`` (v79 ``hvx_vec_mul_f16_f16``)."""
+    return let(H.Vhf_vmpy_VhfVhf(a, b))
+
+
 # ---------------------------------------------------------------------------
 # HMX tiles: a tile holds row pairs interleaved (element (i, j) is halfword
 # (i // 2) * 64 + 2 * j + i % 2), so one vector is rows 2p and 2p + 1 of a
@@ -184,9 +233,7 @@ def tile_pair_from_f32(a, b):
     ``f32_to_f16`` without its final ``vdeal`` (llama.cpp's
     ``hvx_vec_f32_to_f16_shuff``).
     """
-    qa = H.Vqf32_vadd_VsfVsf(a, H.V_vzero())
-    qb = H.Vqf32_vadd_VsfVsf(b, H.V_vzero())
-    return let(T.reinterpret(H.Vhf_equals_Wqf32(H.W_vcombine_VV(qb, qa)), ty="float16x64"))
+    return f32_to_f16_shuff(a, b)
 
 
 def f32_from_tile_pair(v):
@@ -196,11 +243,7 @@ def f32_from_tile_pair(v):
     multiply puts even halfwords (row ``2p``) in the low vector and odd ones in
     the high vector (``f16_to_f32`` without its ``vshuff``).
     """
-    pair = let(H.Wsf_vmpy_VhfVhf(v, H.Vh_vsplat_R(f16_bits(1.0))))
-    return (
-        let(T.reinterpret(H.V_lo_W(pair), ty="float32x32")),
-        let(T.reinterpret(H.V_hi_W(pair), ty="float32x32")),
-    )
+    return f16_to_f32_shuff(v)
 
 
 def _bitrev5(j: int) -> int:
@@ -650,7 +693,7 @@ def silu_f32(x):
 
 
 # ---------------------------------------------------------------------------
-# rows of VTCM
+# rows of VTCM: full vectors, then the last one masked; f16 rows computed in f32
 # ---------------------------------------------------------------------------
 
 
@@ -662,33 +705,134 @@ def _row_len(views: Sequence[VBuf]) -> int:
     return n
 
 
-def row_map(fn: Callable, out, ins: Sequence[VBuf], n: int | None = None):
+class _RowLoop:
+    """How ``row_map`` / ``row_reduce`` step through rows of some dtypes.
+
+    A *step* covers ``step`` elements of every view and calls ``fn`` once per
+    *half*.  ``compute=None``: every view has the same lanes per vector and
+    ``fn`` sees the vectors as loaded (32 f32 or 64 f16 lanes), one half.
+    ``compute="float32"``: ``fn`` sees f32 vectors; f16 views are widened on
+    load and narrowed on store, so a step is 64 elements in two halves.  If
+    every view is f16 the halves are the even and odd elements
+    (:func:`f16_to_f32_shuff`, no shuffle instruction, like llama.cpp's
+    ``_shuff`` loops); with f32 views among them, elements 0-31 and 32-63
+    (:func:`f16_to_f32`, :func:`f32_to_f16`).
+    """
+
+    def __init__(self, views: Sequence[VBuf], n: int, compute: str | None):
+        dtypes = {v.dtype for v in views}
+        if compute is None:
+            if len({v.lanes for v in views}) != 1:
+                raise ValueError(
+                    f"rows of {sorted(dtypes)} have different lanes per vector: pass "
+                    "compute='float32' to convert them around fn"
+                )
+            self.mode, self.step = "same", views[0].lanes
+        elif compute == "float32":
+            if not dtypes <= {"float32", "float16"}:
+                raise TypeError(f"compute='float32' takes float32 or float16 rows, got {dtypes}")
+            if "float16" not in dtypes:
+                self.mode, self.step = "same", F32_LANES
+            else:
+                self.mode = "shuffled" if dtypes == {"float16"} else "natural"
+                self.step = F16_LANES
+        else:
+            raise ValueError(f"compute must be None or 'float32', got {compute!r}")
+        if not isinstance(n, int) or n < 1:
+            raise ValueError(f"a row loop needs a static positive length, got {n!r}")
+        self.full, self.tail = divmod(n, self.step)
+
+    def live(self, count: int) -> list[int]:
+        """Valid lanes of each half of a step with ``count`` valid elements."""
+        if self.mode == "same":
+            return [count]
+        if self.mode == "shuffled":  # half 0 holds elements 0, 2, 4, ...; half 1 the odd ones
+            return [(count + 1) // 2, count // 2]
+        return [min(count, F32_LANES), max(count - F32_LANES, 0)]
+
+    def load(self, view: VBuf, col, live: list[int]) -> list:
+        """The vectors ``fn`` sees for ``view`` at element ``col``, one per half."""
+        if self.mode == "same":
+            return [view.vload(col)]
+        if view.dtype == "float16":
+            v = view.vload(col)
+            return list(f16_to_f32_shuff(v) if self.mode == "shuffled" else f16_to_f32(v))
+        return [view.vload(col + F32_LANES * h) if live[h] else None for h in range(2)]
+
+    def store(self, view: VBuf, col, values: list, count: int):
+        """Store one step's results (one per half; ``None`` for a half with no data)."""
+        masked = None if count == self.step else count
+        if self.mode == "same":
+            view.vstore(col, values[0], count=masked)
+            return
+        if view.dtype == "float16":
+            lo, hi = (v if v is not None else splat_f32(0.0) for v in values)
+            pack = f32_to_f16_shuff if self.mode == "shuffled" else f32_to_f16
+            view.vstore(col, pack(lo, hi), count=masked)
+            return
+        for h, value in enumerate(values):
+            part = min(max(count - F32_LANES * h, 0), F32_LANES)
+            if part:
+                view.vstore(col + F32_LANES * h, value, count=part if part < F32_LANES else None)
+
+    def run(self, step: Callable):
+        """``step(col, count)`` for every full step in a loop, then for the tail."""
+        if self.full:
+            with T.serial(self.full) as i:
+                IRBuilder.name("i", i)
+                step(i * self.step, self.step)
+        if self.tail:
+            step(self.full * self.step, self.tail)
+
+
+def _results(result, count: int, what: str):
+    results = tuple(result) if isinstance(result, (tuple, list)) else (result,)
+    if len(results) != count:
+        raise ValueError(f"fn returned {len(results)} vectors for {count} {what}")
+    return results
+
+
+def row_map(fn: Callable, out, ins: Sequence[VBuf], n: int | None = None, *, compute=None):
     """``out[i:i+L] = fn(*[x[i:i+L] for x in ins])`` over one VTCM row, ``L`` lanes at a time.
 
-    ``out`` and ``ins`` are 1-D views (``buf[stage][row]``), all of one dtype.
-    Expands to one serial loop of ``vload`` x len(ins), the body of ``fn``, one
-    ``vstore``; ``n`` (default: the row length) must be a multiple of the lanes.
-    ``out`` may be a tuple of views when ``fn`` returns a tuple.
+    ``out`` and ``ins`` are 1-D views (``buf[stage][row]``); ``out`` may be a
+    tuple of views when ``fn`` returns a tuple.  ``n`` (default: the views'
+    width) may be any length: full vectors run in one serial loop, then the
+    last, partial vector is computed whole (its lanes past ``n`` hold the row's
+    padding) and stored with a masked ``vmem`` (llama.cpp's ``nloe`` tail).
+
+    ``compute=None``: ``fn`` gets the vectors as loaded, so every view needs the
+    same lanes per vector (e.g. :func:`add_f16` on f16 rows).
+    ``compute="float32"``: ``fn`` gets f32 vectors whatever the rows hold, f16
+    rows widened and narrowed around it (``fn`` must be lane-wise then: with
+    only f16 rows its halves are the even and odd elements).  Per step:
+    ``vload`` x len(ins) (+ conversions), ``fn`` per half, ``vstore`` x len(out).
     """
-    outs = out if isinstance(out, (tuple, list)) else (out,)
-    views = list(outs) + list(ins)
-    n = _row_len(views) if n is None else n
-    lanes = views[0].lanes
-    if n % lanes:
-        raise ValueError(f"row length {n} is not a multiple of {lanes} lanes")
-    with T.serial(n // lanes) as i:
-        IRBuilder.name("i", i)
-        col = i * lanes
-        result = fn(*[x.vload(col) for x in ins])
-        results = result if isinstance(result, (tuple, list)) else (result,)
-        if len(results) != len(outs):
-            raise ValueError(f"fn returned {len(results)} vectors for {len(outs)} outputs")
-        for view, value in zip(outs, results):
-            view.vstore(col, value)
+    outs = tuple(out) if isinstance(out, (tuple, list)) else (out,)
+    n = _row_len(list(outs) + list(ins)) if n is None else n
+    loop = _RowLoop(list(outs) + list(ins), n, compute)
+
+    def step(col, count):
+        live = loop.live(count)
+        loaded = [loop.load(x, col, live) for x in ins]
+        halves = [
+            _results(fn(*[x[h] for x in loaded]), len(outs), "outputs") if valid else None
+            for h, valid in enumerate(live)
+        ]
+        for k, view in enumerate(outs):
+            loop.store(view, col, [r[k] if r is not None else None for r in halves], count)
+
+    loop.run(step)
 
 
 def row_reduce(
-    fn: Callable, init, ins: Sequence[VBuf], outs: Sequence[VBuf] = (), n: int | None = None
+    fn: Callable,
+    init,
+    ins: Sequence[VBuf],
+    outs: Sequence[VBuf] = (),
+    n: int | None = None,
+    *,
+    compute=None,
 ):
     """Fold ``acc = fn(acc, *[x[i:i+L] for x in ins])`` over one VTCM row; returns ``acc``.
 
@@ -696,27 +840,50 @@ def row_reduce(
     to ``outs`` at the same position, so a map and a reduction share one pass
     (softmax's ``exp`` and its sum, as llama.cpp fuses them).
 
-    The accumulator is one vector in a register tensor (``local``).  Expands to
-    one ``vstore`` of ``init``, a serial loop of ``vload`` x (1 + len(ins)),
-    ``fn``, ``vstore`` x (1 + len(outs)), and a final ``vload``.
+    The accumulator is one vector in a register tensor (``local``), and ``fn``
+    must be lane-wise in it: lane ``j`` of ``acc`` folds lane ``j`` of the
+    inputs, and :func:`reduce_sum_f32` / :func:`reduce_max_f32` combine the
+    lanes afterwards.  That is what makes tails exact: in the last, partial
+    vector, ``V_vmux_QVV(Q_vsetq_R(valid bytes), fn(acc, ...), acc)`` keeps the
+    old accumulator in the lanes past the row (llama.cpp zeroes those inputs
+    with ``V_vand_QV`` instead, which is right only when 0 is neutral).
+    ``compute`` is as in :func:`row_map`; with ``compute="float32"`` the
+    accumulator is f32 and ``fn`` runs twice per 64 f16 elements.
+
+    Expands to one ``vstore`` of ``init``, a serial loop of ``vload`` x
+    (1 + len(ins)), ``fn``, ``vstore`` x (1 + len(outs)), the tail, and a final
+    ``vload``.
     """
     n = _row_len(list(ins) + list(outs)) if n is None else n
-    lanes = ins[0].lanes
-    if n % lanes:
-        raise ValueError(f"row length {n} is not a multiple of {lanes} lanes")
-    acc = local((lanes,), ins[0].dtype, name="acc")
+    loop = _RowLoop(list(ins) + list(outs), n, compute)
+    acc_dtype = ins[0].dtype if loop.mode == "same" else "float32"
+    acc = local((lanes(acc_dtype),), acc_dtype, name="acc")
+    lane_bytes = VECTOR_BYTES // acc.lanes
     acc.vstore(0, init)
-    with T.serial(n // lanes) as i:
-        IRBuilder.name("i", i)
-        col = i * lanes
-        result = fn(acc.vload(0), *[x.vload(col) for x in ins])
-        if outs:
-            if not isinstance(result, (tuple, list)) or len(result) != 1 + len(outs):
-                raise ValueError(f"fn must return (acc, {len(outs)} vectors) when outs are given")
-            result, *values = result
-            for view, value in zip(outs, values):
-                view.vstore(col, value)
-        acc.vstore(0, result)
+
+    def step(col, count):
+        live = loop.live(count)
+        loaded = [loop.load(x, col, live) for x in ins]
+        a = acc.vload(0)
+        halves = []
+        for h, valid in enumerate(live):
+            if not valid:
+                halves.append(None)
+                continue
+            result = fn(a, *[x[h] for x in loaded])
+            if outs:
+                new, *values = _results(result, 1 + len(outs), "(acc, outputs)")
+            else:
+                new, values = result, []
+            if valid < acc.lanes:  # lanes past the row keep the old accumulator
+                new = let(H.V_vmux_QVV(H.Q_vsetq_R(valid * lane_bytes), new, a))
+            a = new
+            halves.append(values)
+        for k, view in enumerate(outs):
+            loop.store(view, col, [r[k] if r is not None else None for r in halves], count)
+        acc.vstore(0, a)
+
+    loop.run(step)
     return acc.vload(0)
 
 
@@ -799,6 +966,7 @@ def copy_shared(dst, src):
 __all__ = [
     "F16_LANES",
     "F32_LANES",
+    "add_f16",
     "add_f32",
     "copy",
     "copy_shared",
@@ -807,9 +975,11 @@ __all__ = [
     "exp_f32",
     "f16_bits",
     "f16_to_f32",
+    "f16_to_f32_shuff",
     "f32_bits",
     "f32_from_tile_pair",
     "f32_to_f16",
+    "f32_to_f16_shuff",
     "floor_f32",
     "from_qf32",
     "hmx_matmul",
@@ -820,6 +990,7 @@ __all__ = [
     "let",
     "mac_qf32",
     "max_f32",
+    "mul_f16",
     "mul_f32",
     "neg_f32",
     "reduce_max_f32",
@@ -834,8 +1005,10 @@ __all__ = [
     "sigmoid_f32",
     "silu_f32",
     "sincos_f32",
+    "splat_f16",
     "splat_f32",
     "split",
+    "sub_f16",
     "sub_f32",
     "tile_pair_from_f32",
     "tile_pairs_from_i8",

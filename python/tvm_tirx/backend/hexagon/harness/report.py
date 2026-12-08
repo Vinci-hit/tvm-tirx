@@ -57,6 +57,10 @@ FINDING_KINDS = {
         "an aligned HVX store (vmem) uses an address that is not 128-aligned",
     ),
     "uninitialized_read": ("review", "a read of memory that nothing has written"),
+    "uninitialized_dependency": (
+        "error",
+        "an output changes when memory nothing has written holds other bytes",
+    ),
     # HMX queue.
     "hmx_pop_empty": ("error", "hmx_pop with no outstanding HMX job"),
     "hmx_outstanding_at_exit": ("error", "HMX jobs still outstanding when the thread finishes"),

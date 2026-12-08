@@ -166,7 +166,10 @@ def test_correct_rms_norm_is_clean():
         ("no_flush", {"dma_outstanding_at_exit", "mismatch"}),
         # The out-of-bounds address stops the run, so outputs are not compared.
         ("prefetch_past_end", {"out_of_bounds"}),
-        ("overlapping_rows", {"dma_descriptor", "uninitialized_read", "mismatch"}),
+        (
+            "overlapping_rows",
+            {"dma_descriptor", "uninitialized_read", "uninitialized_dependency", "mismatch"},
+        ),
     ],
 )
 def test_planted_bug_is_caught(bug, expected):

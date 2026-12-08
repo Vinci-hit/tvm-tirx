@@ -24,10 +24,16 @@ family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
     A VTCM tensor (``scope="global.vtcm"``), optionally with ``k`` pipeline
     stages in front.  ``buf[s]`` is the stage-``s`` view.  Allocated before
     ``hxl.device_entry`` it is shared by the team; after it, each worker has
-    its own copy (llama.cpp gives each thread its own VTCM slice).
+    its own copy (llama.cpp gives each thread its own VTCM slice).  Every row
+    (the last axis) is padded to whole 128-byte vectors, as llama.cpp rounds
+    each VTCM row up with ``hex_round_up(row_size, 128)``: a row of any width
+    starts on a vector, and the vector holding its last elements stays inside
+    the row.  ``buf.shape`` is the logical shape; ``buf.pitch`` the padded row.
 
-``buf.vload(*idx)`` / ``buf.vstore(*idx, v)``
+``buf.vload(*idx)`` / ``buf.vstore(*idx, v, count=None)``
     One aligned ``vmem``: the 128-byte HVX vector starting at element ``idx``.
+    With ``count``, a masked store of the first ``count`` elements only
+    (``if (Q) vmem = v`` with ``Q = vsetq(count * size)``): a row's tail.
 
 ``hxl.rows(t, r0, n, cols=(c0, w))``
     ``n`` rows of a 2-D view of a DDR or VTCM tensor.  ``hxl.dma(dst, src)``
@@ -78,13 +84,28 @@ def _vector_dtype(dtype: str) -> str:
     return f"{dtype}x{VECTOR_BYTES // _itemsize(dtype)}"
 
 
-class VBuf:
-    """A VTCM tensor or a view of it with some leading indices fixed."""
+def lanes(dtype: str) -> int:
+    """Elements of ``dtype`` per 128-byte HVX vector (32 for float32, 64 for float16)."""
+    return VECTOR_BYTES // _itemsize(dtype)
 
-    def __init__(self, tensor, prefix=(), name=None):
+
+def padded(n: int, dtype: str) -> int:
+    """``n`` elements of ``dtype`` rounded up to whole 128-byte vectors."""
+    return -(-n // lanes(dtype)) * lanes(dtype)
+
+
+class VBuf:
+    """A VTCM tensor or a view of it with some leading indices fixed.
+
+    ``width`` is the logical row length when the tensor's rows are padded to
+    whole vectors (``hxl.vtcm`` does that); ``None`` means the row is all data.
+    """
+
+    def __init__(self, tensor, prefix=(), name=None, width=None):
         self.tensor = tensor
         self.prefix = tuple(prefix)
         self.name = name
+        self.width = width
 
     # -- shape ------------------------------------------------------------
     @property
@@ -93,12 +114,21 @@ class VBuf:
 
     @property
     def shape(self):
-        return tuple(_shape_of(self.tensor)[len(self.prefix) :])
+        """The logical shape of this view (rows at their unpadded width)."""
+        shape = list(_shape_of(self.tensor)[len(self.prefix) :])
+        if self.width is not None and shape:
+            shape[-1] = self.width
+        return tuple(shape)
+
+    @property
+    def pitch(self) -> int:
+        """Elements from one row to the next: the padded row length."""
+        return _shape_of(self.tensor)[-1]
 
     @property
     def lanes(self) -> int:
         """Elements per HVX vector (32 for float32, 64 for float16)."""
-        return VECTOR_BYTES // _itemsize(self.dtype)
+        return lanes(self.dtype)
 
     @property
     def vector_dtype(self) -> str:
@@ -108,7 +138,7 @@ class VBuf:
         """Fix the next leading index: ``buf[stage]`` or ``buf[stage][row]``."""
         if len(self.shape) < 2:
             raise IndexError("a 1-D VTCM view has no sub-view; use vload/vstore/ptr")
-        return VBuf(self.tensor, (*self.prefix, index), self.name)
+        return VBuf(self.tensor, (*self.prefix, index), self.name, self.width)
 
     # -- operands -----------------------------------------------------------
     def _full(self, idx):
@@ -153,17 +183,28 @@ class VBuf:
         """One aligned ``vmem`` load: the vector at elements ``idx[-1] ... + lanes - 1``."""
         return I.bind_(self.tensor[self._vector_index(idx)])
 
-    def vstore(self, *args):
+    def vstore(self, *args, count: int | None = None):
         """``vstore(*idx, value)``: one aligned ``vmem`` store of an HVX vector.
 
         The value is reinterpreted to this buffer's element type, so qf32 or
         integer results can be stored without a cast (a cast would convert).
+        With ``count`` (``0 < count < lanes``, static), only the first ``count``
+        elements are written: ``vmem_QRIV(Q_vsetq_R(count * size), ptr, value)``
+        (llama.cpp ``hvx_vec_store_a``), the store of a row's last vector.
         """
         *idx, value = args
         index = self._vector_index(idx)
         if str(value.ty.dtype) != self.vector_dtype:
             value = T.reinterpret(value, ty=self.vector_dtype)
-        I.tensor_store(self.tensor, index, value)
+        if count is None or count == self.lanes:
+            I.tensor_store(self.tensor, index, value)
+            return
+        if not isinstance(count, int) or not 0 < count < self.lanes:
+            raise ValueError(
+                f"a masked vstore of {self.name} takes a static count in 1..{self.lanes - 1}, "
+                f"got {count!r}"
+            )
+        T.hvx.vmem_QRIV(T.hvx.Q_vsetq_R(count * _itemsize(self.dtype)), self.ptr(*idx), value)
 
     def __repr__(self):
         return f"<hxl.VBuf {self.name} {self.shape} {self.dtype}>"
@@ -181,12 +222,19 @@ def vtcm(
 
     Shared by the team if allocated before ``hxl.device_entry``, private to
     each worker after it.  The arena places it 128-byte aligned, or
-    ``align``-byte aligned (a power of two, e.g. 2048 for HMX tiles).
+    ``align``-byte aligned (a power of two, e.g. 2048 for HMX tiles).  The last
+    axis is padded to whole vectors (see the module docstring); the view keeps
+    the logical width, so ``hxl.rows`` moves only the data and the row loops
+    of ``hxl.idioms`` mask the last vector.
     """
     shape = tuple(shape)
     if align is not None and (align < VECTOR_BYTES or align & (align - 1)):
         raise ValueError(f"align must be a power of two >= {VECTOR_BYTES}, got {align}")
     pad = align or VECTOR_BYTES
+    if not shape or not all(isinstance(d, int) for d in shape):
+        raise TypeError(f"VTCM shapes are static; got {shape}")
+    width = shape[-1]
+    shape = (*shape[:-1], padded(width, dtype))
     if stages is not None:
         if not isinstance(stages, int) or stages < 1:
             raise ValueError(f"stages must be a positive int, got {stages!r}")
@@ -212,7 +260,7 @@ def vtcm(
     tensor = I.bind_(I.alloc_tensor(ty_args=[ty]), name=name)
     if shared:
         context.shared_tensors.append(tensor)
-    return VBuf(tensor, name=name or "vtcm")
+    return VBuf(tensor, name=name or "vtcm", width=width if width != shape[-1] else None)
 
 
 #: An HMX tile: 32 x 32 fp16 with row pairs interleaved (see ``backend.hexagon.hmx``).
@@ -298,6 +346,7 @@ def rows(t, r0=0, n=1, *, cols=None):
     pitch = shape[-1]
     if not isinstance(pitch, int):
         raise TypeError("rows() needs a static row length")
+    data = t.width if isinstance(t, VBuf) and t.width is not None else pitch
     if left == 1:
         if lead:  # the row index is the last fixed index
             lead, r0 = lead[:-1], lead[-1]
@@ -305,7 +354,7 @@ def rows(t, r0=0, n=1, *, cols=None):
             raise ValueError("a 1-D tensor is one row; r0 must be 0")
     elif left != 2:
         raise ValueError(f"rows() needs a 2-D view; this one has {left} axes left")
-    c0, width = (0, pitch) if cols is None else cols
+    c0, width = (0, data) if cols is None else cols
     if not isinstance(width, int):
         raise TypeError("the column width of a DMA row view must be static")
     return Rows(tensor, lead, r0, n, c0, width, pitch)

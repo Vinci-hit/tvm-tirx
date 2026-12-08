@@ -71,8 +71,10 @@ def run(
     num_threads: int | None = None,
     queue_capacity: int = dma.DEFAULT_QUEUE_CAPACITY,
     max_steps: int = 50_000_000,
+    fill: int = 0x00,
+    check_fill: bool = True,
 ) -> RunResult:
-    """Interpret ``func`` once on the CPU with concrete ``inputs``.
+    """Interpret ``func`` on the CPU with concrete ``inputs``.
 
     Parameters
     ----------
@@ -86,6 +88,13 @@ def run(
         target attribute, then to SM8750 (8 MiB, 6 hardware threads).
     num_threads : int, optional
         Hardware threads in a ``T.parallel_launch`` team; overrides the target.
+    fill : int
+        The byte that memory nobody has written holds (VTCM, registers).
+    check_fill : bool
+        If the run read such bytes, run again with them filled with ``0xFF``
+        (NaN in every float format) and report ``uninitialized_dependency``
+        for each output that changes: lanes past the end of a row are fine to
+        compute on, but must never reach a result.
 
     Returns
     -------
@@ -102,6 +111,7 @@ def run(
         queue_capacity=queue_capacity,
         max_steps=max_steps,
         num_threads=num_threads or _target_attr(func, target, "num-cores") or DEFAULT_NUM_THREADS,
+        fill=fill,
     )
     stopped = True
     try:
@@ -116,7 +126,65 @@ def run(
         pass
     except StepLimit:
         report.add("step_limit", f"the run exceeded {max_steps} steps and was stopped")
-    return RunResult(interp.outputs(), report, interp.steps, stopped)
+    result = RunResult(interp.outputs(), report, interp.steps, stopped)
+    if check_fill and interp.uninit_reads and not stopped:
+        other = run(
+            func,
+            inputs,
+            target=target,
+            vtcm_capacity=vtcm_capacity,
+            num_threads=num_threads,
+            queue_capacity=queue_capacity,
+            max_steps=2 * interp.steps + 10_000,
+            fill=0xFF if fill != 0xFF else 0x00,
+            check_fill=False,
+        )
+        _compare_fills(result, other, fill, interp.uninit_reads)
+    return result
+
+
+def _compare_fills(result: RunResult, other: RunResult, fill: int, sites: list) -> None:
+    """Report each output of ``result`` that ``other`` (another fill byte) changes."""
+    where = "; ".join(sites)
+    hint = (
+        "Lanes past the end of a row hold whatever VTCM held: keep them out of "
+        "reductions and cross-lane moves (the hxl row loops mask them), store the "
+        "last vector masked, and DMA or store every byte before it is read."
+    )
+    alt = 0xFF if fill != 0xFF else 0x00
+    if other.stopped:
+        first = next(
+            (f for f in other.report.findings if f.status in ("error", "incomplete")), None
+        )
+        why = f"{first.kind}: {first.message}" if first is not None else "it stopped"
+        result.report.add(
+            "uninitialized_dependency",
+            f"with never-written memory holding 0x{alt:02X} instead of 0x{fill:02X} the run "
+            f"does not finish ({why}); never-written bytes are read by {where}",
+            hint=hint,
+        )
+        return
+    for name, got in result.outputs.items():
+        alt_out = other.outputs[name]
+        unit = np.dtype(f"u{got.dtype.itemsize}") if got.dtype.itemsize in (1, 2, 4, 8) else None
+        if unit is None:
+            differs = got.view(np.uint8) != alt_out.view(np.uint8)
+        else:
+            differs = got.view(unit) != alt_out.view(unit)
+        if not differs.any():
+            continue
+        first = tuple(int(i) for i in np.argwhere(differs)[0])
+        result.report.add(
+            "uninitialized_dependency",
+            f"{name}{list(first)} depends on memory nothing has written: it is {got[first]} "
+            f"when that memory holds 0x{fill:02X} and {alt_out[first]} when it holds 0x{alt:02X} "
+            f"({int(differs.sum())} of {differs.size} elements change); never-written bytes "
+            f"are read by {where}",
+            tensor=name,
+            count=int(differs.sum()),
+            first_index=list(first),
+            hint=hint,
+        )
 
 
 def racecheck(func, inputs: Mapping | None = None, **kwargs) -> Report:

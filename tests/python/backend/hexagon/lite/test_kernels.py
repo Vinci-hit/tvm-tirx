@@ -37,8 +37,12 @@ from tvm_tirx.backend.hexagon.kernels import (
 )
 
 F32 = "float32"
+F16 = "float16"
 # Shapes include fewer blocks than workers, ragged last blocks and several vectors per row.
 ROW_SHAPES = [(1, 32), (5, 64), (13, 64), (16, 128)]
+# Row widths with a partial last vector: less than one f32 vector, one f16 vector + a bit,
+# three f32 vectors + 4 elements.
+TAIL_COLS = [7, 37, 100]
 
 
 def assert_clean(report):
@@ -74,6 +78,59 @@ def test_softmax(rows, cols, mask):
     kernel = softmax.make_kernel(rows, cols, scale=0.125, mask=mask)
     ref = functools.partial(softmax.reference, scale=0.125)
     assert_clean(kernel.check(softmax.inputs(rows, cols, mask=mask), ref, rtol=1e-4, atol=1e-6))
+
+
+# -- rows of any width, f16 rows -------------------------------------------------
+
+
+@pytest.mark.parametrize("cols", TAIL_COLS)
+@pytest.mark.parametrize("dtype, w_dtype", [(F32, F32), (F16, F32), (F16, F16)])
+def test_rms_norm_mul_any_width_and_f16(cols, dtype, w_dtype):
+    rows = 5
+    kernel = norm.make_kernel(rows, cols, dtype=dtype, w_dtype=w_dtype)
+    data = norm.inputs(rows, cols, dtype=dtype, w_dtype=w_dtype)
+    tol = 1e-4 if dtype == F32 else 2e-3
+    assert_clean(kernel.check(data, norm.reference, rtol=tol, atol=tol))
+
+
+@pytest.mark.parametrize("cols", TAIL_COLS)
+@pytest.mark.parametrize(
+    "op, dtype, out_dtype",
+    [
+        ("silu", F32, F32),
+        ("silu", F16, F16),
+        ("exp", F16, F16),
+        ("cpy", F32, F16),
+        ("cpy", F16, F32),
+    ],
+)
+def test_unary_any_width_and_f16(cols, op, dtype, out_dtype):
+    rows = 5
+    kernel = elementwise.make_unary(op, rows, cols, dtype=dtype, out_dtype=out_dtype)
+    data = elementwise.unary_inputs(rows, cols, dtype=dtype, out_dtype=out_dtype, scale=2.0)
+    tol = 1e-5 if dtype == out_dtype == F32 else 2e-3
+    assert_clean(kernel.check(data, elementwise.unary_reference(op), rtol=tol, atol=tol))
+
+
+@pytest.mark.parametrize("cols", TAIL_COLS)
+@pytest.mark.parametrize("op", sorted(elementwise.BINARY))
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_binary_f16_any_width(cols, op, broadcast):
+    rows = 5
+    kernel = elementwise.make_binary(op, rows, cols, dtype=F16, broadcast=broadcast)
+    data = elementwise.binary_inputs(rows, cols, dtype=F16, broadcast=broadcast)
+    assert_clean(kernel.check(data, elementwise.binary_reference(op), rtol=1e-3, atol=1e-3))
+
+
+@pytest.mark.parametrize("cols", TAIL_COLS)
+@pytest.mark.parametrize("mask_dtype", [None, F32, F16])
+def test_softmax_any_width(cols, mask_dtype):
+    rows = 5
+    mask = mask_dtype is not None
+    kernel = softmax.make_kernel(rows, cols, scale=0.5, mask=mask, mask_dtype=mask_dtype or F32)
+    data = softmax.inputs(rows, cols, mask=mask, mask_dtype=mask_dtype or F32)
+    ref = functools.partial(softmax.reference, scale=0.5)
+    assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-6))
 
 
 @pytest.mark.parametrize("m, n, k", [(1, 48, 64), (2, 16, 32), (4, 40, 96)])
@@ -178,7 +235,7 @@ def test_flash_attn_with_one_tile_buffer_is_a_race(monkeypatch, victim):
 # Data-dependent rows: same type is DDR -> DDR copies, f16 -> f32 streams through HVX;
 # 600 rows push more copies per worker than the 255-job DMA queue holds.
 @pytest.mark.parametrize("dtype, out_dtype", get_rows.CONVERSIONS)
-@pytest.mark.parametrize("n_src, n_idx, cols", [(50, 13, 64), (40, 600, 128)])
+@pytest.mark.parametrize("n_src, n_idx, cols", [(50, 13, 64), (40, 600, 128), (30, 9, 100)])
 def test_get_rows(dtype, out_dtype, n_src, n_idx, cols):
     kernel = get_rows.make_kernel(n_src, n_idx, cols, dtype=dtype, out_dtype=out_dtype)
     data = get_rows.inputs(n_src, n_idx, cols, dtype=dtype, out_dtype=out_dtype)
@@ -241,6 +298,10 @@ KERNELS = {
     "rope_normal": lambda: rope.make_kernel(13, 2, 128),
     "rope_neox": lambda: rope.make_kernel(13, 2, 128, mode="neox"),
     "get_rows_f16_f32": lambda: get_rows.make_kernel(40, 13, 64, dtype="float16", out_dtype=F32),
+    "silu_f16_tail": lambda: elementwise.make_unary("silu", 13, 100, dtype=F16),
+    "add_f16_tail": lambda: elementwise.make_binary("add", 13, 100, dtype=F16),
+    "rms_norm_f16_f32_tail": lambda: norm.make_kernel(13, 100, dtype=F16, w_dtype=F32),
+    "softmax_mask_f16_tail": lambda: softmax.make_kernel(13, 100, mask=True, mask_dtype=F16),
 }
 
 
@@ -252,6 +313,19 @@ def test_kernel_compiles_for_sm8750(name):
     assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_pop" in ll
     assert "TVMBackendParallelLaunch" in ll
     assert "llvm.hexagon.V6." in ll
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_tails_and_f16_rows_compile_to_masked_stores_and_half_arithmetic():
+    ll = elementwise.make_binary("mul", 13, 100, dtype=F16).llvm_ir()
+    assert "llvm.hexagon.V6.vmpy.hf.hf.128B" in ll  # 64 IEEE half lanes per instruction
+    assert "llvm.hexagon.V6.vS32b.qpred.ai.128B" in ll  # the row's last vector, masked
+    assert "llvm.hexagon.V6.pred.scalar2.128B" in ll  # vsetq(36 elements * 2 bytes)
+    ll = norm.make_kernel(13, 100, dtype=F16, w_dtype=F32).llvm_ir()
+    # f16 next to f32 rows: widen (vshuff + vmpy by 1.0) and narrow (qf32 -> hf + vdeal).
+    for insn in ("vshuffh", "vmpy.sf.hf", "vconv.hf.qf32", "vdealh", "vmux"):
+        assert f"llvm.hexagon.V6.{insn}.128B" in ll, insn
 
 
 @needs_llvm
