@@ -65,6 +65,8 @@ class Context:
     env: dict
     thread: object  # hb.Actor
     queue: deque = field(default_factory=deque)
+    vtcm_pending: list = field(default_factory=list)  # outstanding vscatter/vgather, oldest first
+    hmx_queue: deque = field(default_factory=deque)  # outstanding HMX jobs, oldest first
     stmt: object = None
     team: Team | None = None
     worker: int | None = None

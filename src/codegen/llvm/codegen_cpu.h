@@ -104,7 +104,6 @@ class CodeGenCPU : public CodeGenLLVM {
   llvm::FunctionType* ftype_tvm_parallel_barrier_{nullptr};
   llvm::FunctionType* ftype_tvm_register_system_symbol_{nullptr};
 
- private:
   // the parallel group information
   struct ParallelEnv {
     ffi::Optional<Var> task_id;
@@ -113,6 +112,10 @@ class CodeGenCPU : public CodeGenLLVM {
     int parallel_loop_count{0};
     llvm::Value* penv{nullptr};
   };
+  // Current parallel environment scope (penv is null outside a parallel lambda).
+  ParallelEnv parallel_env_;
+
+ private:
   // Get runtime functions
   void InitGlobalContext(bool dynamic_lookup);
   llvm::GlobalVariable* InitContextPtr(llvm::Type* type, std::string name);
@@ -175,8 +178,6 @@ class CodeGenCPU : public CodeGenLLVM {
   llvm::Function* f_tvm_parallel_launch_{nullptr};
   llvm::Function* f_tvm_parallel_barrier_{nullptr};
   llvm::Function* f_tvm_register_system_symbol_{nullptr};
-  // Current parallel environment scope.
-  ParallelEnv parallel_env_;
   // cached noinline helper functions for SetRaisedFromCStrParts
   std::unordered_map<int, llvm::Function*> set_raised_helpers_;
   // global to packed function handle

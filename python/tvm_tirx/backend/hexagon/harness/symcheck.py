@@ -28,7 +28,7 @@ loop iterations) that an agent can replay with :func:`~.api.run`:
 2. **VTCM**: the VTCM tensors fit the chip (a tensor allocated inside a
    ``T.parallel_launch`` region counts once per hardware thread).
 3. **DMA slots**: no access, and no other DMA job, touches the bytes of a
-   DMA job between its ``dma_push`` and the pop or flush that retires it;
+   DMA job between its ``dma_push`` and the pop, flush or wait that retires it;
    no ``dma_pop`` finds the queue empty; the queue is empty at the end.
 
 How property 3 works: in llama.cpp-style pipelines the DMA operations sit in
@@ -38,6 +38,12 @@ program point has a closed form in the loop indices, and job ``#n`` is in
 flight at point X iff it was pushed before X and fewer than ``n + 1`` jobs
 were retired before X.  Each (job, access) pair becomes one satisfiability
 query over two symbolic iterations (the push and the access).
+
+Branches are paths: an ``if``/``else`` with one push in each branch (a real
+copy, or a dummy ``nrows = 0`` job in the last iteration, as in llama.cpp's
+``dma_pipe``) counts one job per iteration.  ``dma_wait(n)`` retires all but
+the newest ``n`` jobs; when it follows pops in the same loop, the retired
+count is under-estimated, which can only add spurious reports.
 
 Two nested loops make those counts products such as ``r * nk``, which Z3
 cannot reliably decide.  symcheck first proves (linearly) that the queue
@@ -62,7 +68,8 @@ What is not covered (reported as ``incomplete``, never as proven):
   per-iteration job count is not steady, or ones whose inner range depends
   on the outer index;
 * conditions that are not a conjunction of comparisons linear in the loop
-  variable with coefficient 1, and conditional ``dma_flush``;
+  variable with coefficient 1, conditional ``dma_flush`` / ``dma_wait``, and
+  ``dma_wait(n)`` whose ``n`` changes from one iteration to the next;
 * barriers inside loops or conditions, nested parallel loops;
 * indices or conditions that depend on memory contents (they are treated as
   unknown; a counterexample that relies on one is reported as ``review``).
@@ -179,7 +186,7 @@ class _Tensor:
 class _Site:
     """One access or DMA operation, with its symbolic context."""
 
-    kind: str  # "load", "store", "vmem store", "push", "pop", "flush"
+    kind: str  # "load", "store", "vmem store", "push", "pop", "flush", "wait"
     node: object
     pos: int  # program order within one iteration / at top level
     loops: list  # enclosing _Loop records, outermost first
@@ -307,6 +314,11 @@ class _Walker:
                 return self.expr(e.args[0])
             if name == "tirx.hvx.vmem_QRIV" or name.startswith("tirx.hvx.vmem_"):
                 self.vmem_store(e)
+            if name in ("tirx.hexagon.hmx_push", "tirx.hexagon.hmx_pop"):
+                raise _Unsupported(f"{name}: the HMX queue is checked by the interpreter only")
+            if name.startswith(("tirx.hvx.vgather", "tirx.hvx.vscatter")):
+                # Data-dependent addresses: bounds are checked per run by the interpreter.
+                raise _Unsupported(f"{name}: gather/scatter addresses come from vector data")
             if str(e.ty.dtype) == "bool":
                 return _fresh_bool("call"), True
             return self.fresh("call"), True
@@ -413,6 +425,10 @@ class _Walker:
 
     def dma_op(self, call, stmt):
         kind = dma.describe(call).kind
+        if kind == "wait":
+            keep, tainted = self.expr(call.args[0])
+            self._site(kind, stmt, tainted, dma={"keep": keep})
+            return
         if kind != "push":
             self._site(kind, stmt, False)
             return
@@ -934,7 +950,9 @@ class _Checker:
         total = z3.IntVal(0)
         for tensor in self.walker.tensors.values():
             if tensor.scope == "global.vtcm":
-                total = total + tensor.nbytes * (self.num_threads if tensor.threaded else 1)
+                # Each tensor sits at a 128-byte aligned offset of the arena (codegen).
+                padded = (tensor.nbytes + 127) / 128 * 128
+                total = total + padded * (self.num_threads if tensor.threaded else 1)
         res, model = self.solve(total > self.vtcm_capacity)
         if res == z3.sat:
             self.fail(
@@ -954,7 +972,7 @@ class _Checker:
 
     def check_dma(self):
         sites = self.walker.sites
-        dmas = [s for s in sites if s.kind in ("push", "pop", "flush")]
+        dmas = [s for s in sites if s.kind in ("push", "pop", "flush", "wait")]
         if not dmas:
             return True
         reasons = []
@@ -963,8 +981,12 @@ class _Checker:
                 reasons.append(f"DMA nested in more than two loops at `{render(s.node)}`")
             elif s.guard_tainted:
                 reasons.append(f"DMA guarded by memory contents at `{render(s.node)}`")
-            elif s.kind == "flush" and s.path:
-                reasons.append(f"conditional dma_flush at `{render(s.node)}`")
+            elif s.kind in ("flush", "wait") and s.path:
+                reasons.append(f"conditional dma_{s.kind} at `{render(s.node)}`")
+            elif s.kind == "wait" and (
+                s.tainted or any(_mentions(s.dma["keep"], loop.sym) for loop in s.loops)
+            ):
+                reasons.append(f"dma_wait count that varies at `{render(s.node)}`")
             elif any(loop.step != 1 for loop in s.loops):
                 reasons.append(f"DMA loop with a step at `{render(s.node)}`")
         if reasons:
@@ -1099,7 +1121,7 @@ class _Checker:
         if len(outer) != 1:
             return None
         (loop,) = outer.values()
-        if any(s.kind == "flush" and s.loops and s.loops[0] is loop for s in domain):
+        if any(s.kind in ("flush", "wait") and s.loops and s.loops[0] is loop for s in domain):
             return None
         r = _fresh_int(f"{loop.var_name}~")
         try:
@@ -1208,14 +1230,16 @@ class _Checker:
         domain = self._domain(region)
         pushes, pops = self._raw(domain, pos, loops, iters, rel)
         retired = pops
-        for flush in [s for s in domain if s.kind == "flush"]:
+        for flush in [s for s in domain if s.kind in ("flush", "wait")]:
             latest = self._latest(flush, pos, loops, iters)
             if latest is None:
                 continue
             f_iters, exists = latest
             f_push, f_pop = self._raw(domain, flush.pos, flush.loops, f_iters, rel)
-            # Everything pushed before the flush is retired; each later pop retires one more.
-            after = f_push + pops - f_pop
+            # Everything pushed before the flush (all but the newest `keep`, for a wait) is
+            # retired; each later pop retires one more.
+            keep = flush.dma["keep"] if flush.kind == "wait" else 0
+            after = f_push - keep + pops - f_pop
             retired = z3.If(z3.And(exists, after > retired), after, retired)
         return pushes, retired
 

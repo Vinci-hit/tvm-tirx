@@ -313,13 +313,13 @@ def test_unmodeled_op_is_incomplete_never_clean():
     @T.function
     def f(A: T.Tensor((32,), "int32"), B: T.Tensor((32,), "int32")):
         a = A[T.Ramp(0, 1, 32)]
-        B[T.Ramp(0, 1, 32)] = T.hvx.Vw_vdmpy_VhRb(a, 3)
+        B[T.Ramp(0, 1, 32)] = T.hvx.V_vgetqfext_VR(a, 3)
     # fmt: on
 
     z = np.zeros(32, "int32")
     report = harness.check(f, {"A": z, "B": z}, expected={"B": z})
     assert report.verdict == "incomplete"
-    assert "tirx.hvx.Vw_vdmpy_VhRb" in report.findings[0].message
+    assert "tirx.hvx.V_vgetqfext_VR" in report.findings[0].message
 
 
 def test_vector_loads_and_stores():

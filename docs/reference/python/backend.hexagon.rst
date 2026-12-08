@@ -41,6 +41,7 @@ Namespaces
 
    backend.hexagon.dma
    backend.hexagon.harness
+   backend.hexagon.hmx
    backend.hexagon.hvx
    backend.hexagon.linker
    backend.hexagon.op

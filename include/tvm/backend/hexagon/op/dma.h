@@ -63,6 +63,17 @@ TVM_TIRX_DLL const Op& dma_pop_op();
  */
 TVM_TIRX_DLL const Op& dma_flush_op();
 
+/*!
+ * \brief Retire the oldest copies of the calling thread's queue until at most n are outstanding.
+ *
+ * Like cp.async.wait_group(n) in CUDA: dma_wait(0) is dma_flush, and with n
+ * copies in flight it returns at once.
+ *
+ * Arguments, in order:
+ * - args[0]: n, The number of copies that may stay outstanding.
+ */
+TVM_TIRX_DLL const Op& dma_wait_op();
+
 }  // namespace hexagon
 }  // namespace backend
 }  // namespace tvm

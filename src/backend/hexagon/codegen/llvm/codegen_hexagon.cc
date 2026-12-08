@@ -46,11 +46,14 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/function.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/runtime/memory_scope.h>
 #include <tvm/support/file_utils.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,6 +61,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -85,6 +89,8 @@ class CodeGenHexagon final : public CodeGenCPU {
 
   using CodeGenCPU::Dispatch_;
   llvm::Value* Dispatch_(const TensorLoadObj* op) override;
+  void Dispatch_(const BindObj* op) override;
+  void AddFunction(const GlobalVar& gvar, const Function& f) override;
   llvm::Value* CreateIntrinsic(const CallObj* op) override;
 
   llvm::Value* CreateCallExtern(Type ret_type, ffi::String global_symbol,
@@ -110,6 +116,22 @@ class CodeGenHexagon final : public CodeGenCPU {
                                llvm::ArrayRef<llvm::Value*> indices, Type value_type) final;
 
   bool IsQHLFunction(const std::string& func);
+
+  // -- VTCM arena ---------------------------------------------------------------
+  // `global.vtcm` tensors are placed at static offsets in a VTCM region that the
+  // host binds before the kernel runs (src/backend/hexagon/runtime/tirx_hexagon_vtcm.h),
+  // like static __shared__ variables in a CUDA kernel. Tensors allocated in a
+  // parallel region get one copy per worker, after the launching thread's tensors.
+  void AllocVtcmTensor(const BindObj* op, const CallObj* buffer_call);
+  llvm::Value* VtcmBase();
+  // Base pointer of the arena in each LLVM function (the kernel, an outlined
+  // compute scope, or a parallel lambda), and the calls whose sizes are patched
+  // once the whole PrimFunc has been generated.
+  std::unordered_map<llvm::Function*, llvm::Value*> vtcm_base_;
+  std::unordered_map<llvm::Function*, int64_t> vtcm_worker_bytes_;
+  std::vector<llvm::CallInst*> vtcm_acquire_calls_;
+  std::vector<std::pair<llvm::CallInst*, llvm::Function*>> vtcm_worker_calls_;
+  int64_t vtcm_main_bytes_{0};
 
   llvm::Value* VectorLookupLoad(TensorVar buffer, PrimType buffer_type,
                                 ffi::Array<PrimExpr> indices);
@@ -201,6 +223,106 @@ llvm::Value* CodeGenHexagon::CreateCallExtern(Type ret_type, ffi::String global_
     }
   }
   return CodeGenCPU::CreateCallExtern(ret_type, global_symbol, args, skip_first_arg);
+}
+
+void CodeGenHexagon::AddFunction(const GlobalVar& gvar, const Function& f) {
+  vtcm_base_.clear();
+  vtcm_worker_bytes_.clear();
+  vtcm_acquire_calls_.clear();
+  vtcm_worker_calls_.clear();
+  vtcm_main_bytes_ = 0;
+  CodeGenCPU::AddFunction(gvar, f);
+  auto u32 = [&](int64_t v) {
+    TVM_FFI_CHECK(v >= 0 && v <= INT64_C(0xFFFFFFFF), ValueError)
+        << "VTCM arena of " << gvar->name_hint << " needs " << v << " bytes";
+    return llvm::ConstantInt::get(t_int32_, static_cast<uint64_t>(v));
+  };
+  for (llvm::CallInst* call : vtcm_acquire_calls_) {
+    call->setArgOperand(0, u32(vtcm_main_bytes_));
+  }
+  for (auto& [call, lambda] : vtcm_worker_calls_) {
+    call->setArgOperand(0, u32(vtcm_main_bytes_));
+    call->setArgOperand(1, u32(vtcm_worker_bytes_[lambda]));
+  }
+}
+
+void CodeGenHexagon::Dispatch_(const BindObj* op) {
+  static const auto scope_vtcm = runtime::MemoryScope::Get("global.vtcm");
+  if (const auto* call = op->value.as<CallObj>();
+      call && call->op.same_as(tirx::alloc_tensor_op()) &&
+      call->ty_args[0].as_or_throw<tirx::TensorType>()->scope == scope_vtcm) {
+    return AllocVtcmTensor(op, call);
+  }
+  CodeGenCPU::Dispatch_(op);
+}
+
+llvm::Value* CodeGenHexagon::VtcmBase() {
+  auto it = vtcm_base_.find(function_);
+  if (it != vtcm_base_.end()) return it->second;
+  // Call the runtime once, at the entry of the current LLVM function.
+  llvm::BasicBlock* current = builder_->GetInsertBlock();
+  llvm::BasicBlock* entry = &(function_->getEntryBlock());
+  builder_->SetInsertPoint(entry, entry->getFirstInsertionPt());
+  llvm::CallInst* base = nullptr;
+  if (parallel_env_.penv == nullptr) {
+    // void* tirx_hexagon_vtcm_acquire(uint32_t nbytes)
+    auto* ftype = llvm::FunctionType::get(t_void_p_, {t_int32_}, false);
+    auto callee = module_->getOrInsertFunction("tirx_hexagon_vtcm_acquire", ftype);
+    base = builder_->CreateCall(callee, {ConstInt32(0)});
+    vtcm_acquire_calls_.push_back(base);
+  } else {
+    // void* tirx_hexagon_vtcm_worker(uint32_t offset, uint32_t per_worker, int32_t task_id,
+    //                                const TVMParallelGroupEnv* penv)
+    auto* ftype = llvm::FunctionType::get(
+        t_void_p_, {t_int32_, t_int32_, t_int32_, parallel_env_.penv->getType()}, false);
+    auto callee = module_->getOrInsertFunction("tirx_hexagon_vtcm_worker", ftype);
+    llvm::Value* task_id = var_map_.at(parallel_env_.task_id.value().get());
+    base =
+        builder_->CreateCall(callee, {ConstInt32(0), ConstInt32(0), task_id, parallel_env_.penv});
+    vtcm_worker_calls_.emplace_back(base, function_);
+  }
+  builder_->SetInsertPoint(current);
+  vtcm_base_[function_] = base;
+  return base;
+}
+
+void CodeGenHexagon::AllocVtcmTensor(const BindObj* op, const CallObj* buffer_call) {
+  auto ty = buffer_call->ty_args[0].as_or_throw<tirx::TensorType>();
+  tvm::Tuple shape = tvm::Tuple(ty->shape);
+  DLDataType dtype = ty->dtype->dtype;
+  TensorVar buffer = op->var.as_or_throw<TensorVar>();
+  EmitDebugLocation(op);
+  TVM_FFI_ICHECK_EQ(shape->fields.size(), 1)
+      << "LLVM codegen only supports flat 1-d buffer allocation, but allocation of " << buffer->name
+      << " is " << shape->fields << "-d";
+  const IntImmObj* dim_imm = shape->fields[0].as<IntImmObj>();
+  TVM_FFI_CHECK(dim_imm, ValueError)
+      << "global.vtcm tensor " << buffer->name << " needs a constant size";
+  int64_t count = static_cast<int64_t>(dim_imm->value);
+  TVM_FFI_CHECK(count > 0, ValueError)
+      << "global.vtcm tensor " << buffer->name << " needs a positive size";
+  llvm::Type* elem = DTypeToLLVMType(PrimType(dtype));
+  int64_t nbytes = static_cast<int64_t>(data_layout_->getTypeAllocSize(elem)) * count;
+  // HVX vectors are 128 bytes; keep every tensor vector-aligned.
+  int64_t align = std::max<int64_t>(128, buffer.ty()->data_alignment);
+  bool worker = parallel_env_.penv != nullptr;
+  int64_t& top = worker ? vtcm_worker_bytes_[function_] : vtcm_main_bytes_;
+  int64_t offset = (top + align - 1) / align * align;
+  top = offset + nbytes;
+
+  llvm::Value* base = VtcmBase();
+  llvm::Value* buf = builder_->CreateInBoundsGEP(t_int8_, base, ConstInt32(offset));
+  StorageInfo& info = alloc_storage_info_[buffer.get()];
+  info.alignment = static_cast<int>(align);
+  buf = builder_->CreatePointerCast(
+      buf, llvmGetPointerTo(elem, buf->getType()->getPointerAddressSpace()));
+  AddDebugInformation(buf, buffer);
+  TVM_FFI_ICHECK(!var_map_.count(buffer.get()));
+  var_map_[buffer.get()] = buf;
+  DictAttrs annotations = buffer_call->attrs.as_or_throw<DictAttrs>();
+  if (annotations->dict.count(tvm::tirx::attr::kVolatile.name)) {
+    volatile_buf_.insert(buffer.get());
+  }
 }
 
 llvm::Value* CodeGenHexagon::Dispatch_(const TensorLoadObj* op) {

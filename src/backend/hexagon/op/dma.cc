@@ -27,6 +27,7 @@
  *   tirx.hexagon.dma_push(d, s, ds, ss, rs, n) -> tirx_hexagon_dma_push(d, s, ds, ss, rs, n)
  *   tirx.hexagon.dma_pop()                     -> tirx_hexagon_dma_pop()
  *   tirx.hexagon.dma_flush()                   -> tirx_hexagon_dma_flush()
+ *   tirx.hexagon.dma_wait(n)                   -> tirx_hexagon_dma_wait(n)
  */
 #include <tvm/backend/hexagon/op/dma.h>
 #include <tvm/ir/expr.h>
@@ -52,11 +53,12 @@ PrimExpr LowerToShim(const PrimExpr& e, const std::string& symbol) {
   TVM_FFI_ICHECK(call != nullptr);
   ffi::Array<Expr> args = {StringImm(symbol)};
   bool is_push = call->op.same_as(dma_push_op());
+  bool is_wait = call->op.same_as(dma_wait_op());
   int index = 0;
   for (const Expr& arg : call->args) {
-    // The pointers pass through; the shim takes uint32 byte counts, as the
+    // The pointers pass through; the shim takes uint32 counts, as the
     // hardware descriptor does.
-    if (is_push && index >= 2) {
+    if ((is_push && index >= 2) || is_wait) {
       args.push_back(prim::cast(arg.as_or_throw<PrimExpr>(), PrimType::UInt(32)));
     } else {
       args.push_back(arg);
@@ -81,6 +83,11 @@ const Op& dma_pop_op() {
 
 const Op& dma_flush_op() {
   static const Op op = Op::Get("tirx.hexagon.dma_flush");
+  return op;
+}
+
+const Op& dma_wait_op() {
+  static const Op op = Op::Get("tirx.hexagon.dma_wait");
   return op;
 }
 
@@ -115,6 +122,16 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
         return LowerToShim(e, "tirx_hexagon_dma_flush");
+      });
+
+  OpDef("tirx.hexagon.dma_wait",
+        "Retire the oldest copies of the calling thread's DMA queue until at most n are "
+        "outstanding.")
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .signature(sig::arg<IntExpr>("n", "Copies that may stay outstanding; 0 is dma_flush."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
+        return LowerToShim(e, "tirx_hexagon_dma_wait");
       });
 }
 

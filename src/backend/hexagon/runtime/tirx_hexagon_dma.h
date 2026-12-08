@@ -38,6 +38,9 @@
  * unbind) abort with a message, matching the protocol errors of the event
  * model in python/tvm_tirx/backend/hexagon/dma.py.
  *
+ * One push is one job: llama.cpp's dma_queue_push keeps one ring-0 slot per
+ * push even when it splits a large copy, so depth counts our jobs.
+ *
  * Status: tirx_hexagon_dma.c builds only with the Hexagon SDK (dma-queue.h
  * needs HAP_farf.h and hexagon_types.h), so CMake does not build it; link it
  * into the DSP library next to llama.cpp's dma-queue.c.
@@ -68,6 +71,9 @@ void tirx_hexagon_dma_pop(void);
 
 /*! \brief Lowered tirx.hexagon.dma_flush. */
 void tirx_hexagon_dma_flush(void);
+
+/*! \brief Lowered tirx.hexagon.dma_wait: pop until at most n jobs are outstanding. */
+void tirx_hexagon_dma_wait(uint32_t n);
 
 #ifdef __cplusplus
 }  // extern "C"
