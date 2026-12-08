@@ -25,7 +25,7 @@ destination is a window ``hxl.rows(Y, r0, n, cols=(c0, width))``:
   ``Y[:, ca:] = B``.  One 2-D descriptor moves a whole side: its row size is
   the side's width and its destination stride is a row of ``Y``.
 
-DDR to DDR, no VTCM, no HVX, no team (``hxl.copies``; a descriptor moves at
+DDR to DDR, no VTCM, no HVX, no team (``hi.copy``; a descriptor moves at
 most 65535 rows).  ggml tensors have up to four axes: concatenating
 contiguous ones along any axis is this kernel on their flattened views, with
 everything in front of the axis as the rows and the rest as the columns
@@ -74,18 +74,9 @@ def make_kernel(a_shape, b_shape, axis: int, *, dtype: str = "float32", block: i
         Y: hxl.Tensor(y_shape, dtype),
     ):
         hxl.device_entry(workers=1)  # nothing to compute: the DMA engine does the work
-
-        def copy_into(r0, c0, side, shape):  # Y[r0 : r0 + n, c0 : c0 + width] = side
-            n, width = shape
-            blocks = hi.row_blocks(n, block)
-
-            def window(t):
-                return hxl.rows(Y, r0 + blocks.row0(t), blocks.nrows(t), cols=(c0, width))
-
-            hxl.copies(blocks.count, dst=window, src=blocks.of(side))
-
-        copy_into(0, 0, A, a_shape)
-        copy_into(*b_origin, B, b_shape)
+        for (r0, c0), side, (n, width) in (((0, 0), A, a_shape), (b_origin, B, b_shape)):
+            # Y[r0 : r0 + n, c0 : c0 + width] = side
+            hi.copy(hxl.rows(Y, r0, n, cols=(c0, width)), hxl.rows(side, 0, n), block=block)
 
     return concat
 

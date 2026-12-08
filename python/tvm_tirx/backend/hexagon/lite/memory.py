@@ -37,6 +37,11 @@ family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
     With ``count``, a masked store of the first ``count`` elements only
     (``if (Q) vmem = v`` with ``Q = vsetq(count * size)``): a row's tail.
 
+``buf.vloadu(*idx)`` / ``buf.vstoreu(*idx, v)``
+    One ``vmemu``: the same vector at any element, for an offset that the
+    data's shape decides (a row repeated or shifted inside VTCM).  All 128
+    bytes move, so a store past a row's data needs room in the row.
+
 ``hxl.rows(t, r0, n, cols=(c0, w))``
     ``n`` rows of a 2-D view of a DDR or VTCM tensor.  ``hxl.dma(dst, src)``
     turns two row views into one ``T.hexagon.dma_push`` whose strides, row size
@@ -50,12 +55,13 @@ family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
     ``Mu``) and the element size come from the views, as a DMA descriptor's
     fields do.
 
-Only ``load``/``store``/``vload``/``vstore``/``vgather`` and ``dma`` emit anything.
+Only ``load``/``store``/``vload``/``vstore``/``vloadu``/``vstoreu``/``vgather``
+and ``dma`` emit anything.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import tvm_ffi
 
@@ -171,15 +177,22 @@ class VBuf:
         """The address of element ``idx``, for a DMA descriptor or a pointer operand."""
         return T.address_of(self.tensor[self._full(idx)])
 
-    def _vector_index(self, idx):
+    def _vector_index(self, idx, aligned: bool = True):
         idx = self._full(idx)
         last = _const(idx[-1])
+        row = _shape_of(self.tensor)[-1]
+        if not aligned:
+            if last is not None and isinstance(row, int) and not 0 <= last <= row - self.lanes:
+                raise ValueError(
+                    f"vmemu at element {last} of {self.name} moves {self.lanes} elements, past "
+                    f"the {row} of its row; give the row room (hxl.vtcm(..., pitch=))"
+                )
+            return [*list(idx[:-1]), T.Ramp(idx[-1], 1, self.lanes)]
         if last is not None and last % self.lanes:
             raise ValueError(
                 f"vector access at element {last} of {self.name}: an aligned vmem needs a "
-                f"multiple of {self.lanes} ({self.dtype}); use an unaligned idiom instead"
+                f"multiple of {self.lanes} ({self.dtype}); vloadu / vstoreu take any element"
             )
-        row = _shape_of(self.tensor)[-1]
         if isinstance(row, int) and (row * _itemsize(self.dtype)) % VECTOR_BYTES and len(idx) > 1:
             raise ValueError(
                 f"{self.name}: a row of {row} x {self.dtype} is not a multiple of "
@@ -222,6 +235,29 @@ class VBuf:
                 f"got {count!r}"
             )
         T.hvx.vmem_QRIV(T.hvx.Q_vsetq_R(count * _itemsize(self.dtype)), self.ptr(*idx), value)
+
+    def vloadu(self, *idx):
+        """One ``vmemu`` load: the vector at elements ``idx[-1] ... + lanes - 1``, any ``idx``.
+
+        The unaligned form of :meth:`vload`, for a position that the data's
+        shape decides.  (Where the compiler can prove the element a multiple
+        of the lanes it emits the aligned ``vmem``.)
+        """
+        return I.bind_(self.tensor[self._vector_index(idx, aligned=False)])
+
+    def vstoreu(self, *args):
+        """``vstoreu(*idx, value)``: one ``vmemu`` store of an HVX vector at any element.
+
+        All ``lanes`` elements are written: there is no masked form, so the
+        elements behind the ones that matter must be free to overwrite (stores
+        in rising order, each covering the tail of the one before, and room for
+        the last one in the row: ``hxl.vtcm(..., pitch=)``).
+        """
+        *idx, value = args
+        index = self._vector_index(idx, aligned=False)
+        if str(value.ty.dtype) != self.vector_dtype:
+            value = T.reinterpret(value, ty=self.vector_dtype)
+        I.tensor_store(self.tensor, index, value)
 
     def vgather(self, *args, mask=None):
         """``vgather(*idx, region, offsets)``: one ``vgather`` into the vector at ``idx``.
@@ -305,11 +341,12 @@ def vtcm(
     of ``hxl.idioms`` mask the last vector.
 
     ``pitch`` (elements from one row to the next, at least the width) replaces
-    that padding, for a buffer that only DMA and ``vgather`` address: its rows
-    are not vector aligned, so ``vload`` / ``vstore`` of them raise.  llama.cpp
-    gives the staged source of a gather ``width + 1`` ("pad row pitch by 1
-    element to avoid VTCM bank conflicts": the lanes of one gather are a pitch
-    apart).
+    that padding.  A pitch that is not whole vectors is for a buffer that only
+    DMA and ``vgather`` address: its rows are not vector aligned, so ``vload`` /
+    ``vstore`` of them raise.  llama.cpp gives the staged source of a gather
+    ``width + 1`` ("pad row pitch by 1 element to avoid VTCM bank conflicts":
+    the lanes of one gather are a pitch apart).  A larger pitch of whole
+    vectors gives a row room behind its data, for ``vstoreu``.
     """
     shape = tuple(shape)
     if align is not None and (align < VECTOR_BYTES or align & (align - 1)):
@@ -432,6 +469,26 @@ class Rows:
         if rank == 1:
             return T.address_of(self.tensor[self.r0 * self.pitch + self.c0])
         return T.address_of(self.tensor[(*self.lead, self.r0, self.c0)])
+
+    def take(self, first, n, cols=None) -> Rows:
+        """Rows ``first .. first + n - 1`` of this view, and ``cols=(c0, width)`` of each.
+
+        A window of a window: positions count from this view's first row and
+        column, so a copy in blocks can step through any view.
+        """
+        c0, width = (0, self.width) if cols is None else cols
+        for what, start, count, have in (
+            ("rows", first, n, self.n),
+            ("columns", c0, width, self.width),
+        ):
+            if None in (_const(start), _const(count), _const(have)):
+                continue
+            last = _const(start) + _const(count) - 1
+            if _const(start) < 0 or _const(count) < 1 or last >= _const(have):
+                raise ValueError(
+                    f"{what} {_const(start)}..{last} are not inside a view of {_const(have)}"
+                )
+        return replace(self, r0=self.r0 + first, n=n, c0=self.c0 + c0, width=width)
 
 
 def rows(t, r0=0, n=1, *, cols=None):

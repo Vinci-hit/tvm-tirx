@@ -383,9 +383,9 @@ def copies(n, *, dst: Callable, src: Callable, in_flight: int = 8):
     """``n`` DMA copies ``dst(t) <- src(t)`` with at most ``in_flight`` outstanding.
 
     The ring without VTCM slots: llama.cpp's push-until-full loop for copies
-    that need no compute (``get_rows`` of one type, ``cpy``, ``concat``), DDR to
-    DDR or into VTCM.  Nothing is reused, so the bound only keeps the queue
-    (255 jobs) from overflowing::
+    that need no compute (``get_rows`` and ``set_rows`` of one type, the pieces
+    of ``hi.fill``), DDR to DDR or between DDR and VTCM.  Nothing is reused, so
+    the bound only keeps the queue (255 jobs) from overflowing::
 
         for t in range(n):
             dma_push(dst(t) <- src(t))

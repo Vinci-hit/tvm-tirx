@@ -40,7 +40,12 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   ``rotate_f32`` (rope's rotation);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row of
   any width (the last vector masked), f16 rows computed in f32 if asked;
-* work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``;
+  ``store_all`` (one vector everywhere) and ``repeat_row`` (a row's start
+  repeated along it, with unaligned stores);
+* work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``,
+  ``copy_wrapped`` (a tensor read cyclically: ``roll``, a circular ``pad``) and
+  ``fill`` (a window written from a tile of one value); the last three are
+  DMA only;
 * HMX: ``tiles_from_rows`` / ``rows_from_tiles`` (f32 or f16 rows <-> fp16
   tiles, on the vector forms ``tile_pair_from_f32`` / ``f32_from_tile_pair`` /
   ``transpose_words_32``), ``dequant_tile`` (Q4_0 / Q8_0 weight tiles -> fp16
@@ -65,7 +70,21 @@ from tvm_tirx.tirx.script import ir_builder as I
 
 from .. import quant
 from . import entry
-from .memory import VECTOR_BYTES, VBuf, dma, is_shared, lanes, local, rows
+from .memory import (
+    MAX_DMA_ROWS,
+    VECTOR_BYTES,
+    Rows,
+    VBuf,
+    _const,
+    _shape_of,
+    dma,
+    is_shared,
+    lanes,
+    local,
+    padded,
+    rows,
+)
+from .pipeline import copies
 
 H = T.hvx
 
@@ -965,6 +984,91 @@ def row_reduce(
     return acc.vload(0)
 
 
+def store_all(view: VBuf, value):
+    """``value`` to every vector of a VTCM view: one ``vmem`` store per vector.
+
+    llama.cpp's ``hvx_splat_a``: the tile of a fill, the zeros of a pad.  The
+    view is one row or a matrix of rows; whole vectors are written, each
+    row's padding included.
+    """
+    if len(view.shape) not in (1, 2):
+        raise ValueError(f"store_all takes a row or a matrix of rows, got shape {view.shape}")
+    vectors = view.pitch // view.lanes
+
+    def row(target):
+        if vectors == 1:
+            target.vstore(0, value)
+            return
+        with T.serial(vectors) as v:
+            IRBuilder.name("v", v)
+            target.vstore(v * view.lanes, value)
+
+    if len(view.shape) == 1:
+        row(view)
+        return
+    with T.serial(view.shape[0]) as r:
+        IRBuilder.name("r", r)
+        row(view[r])
+
+
+def _repeat_passes(n: int, reps: int, width: int) -> list[tuple[int, int]]:
+    """``(elements in place, vectors to copy)`` of each doubling pass of :func:`repeat_row`."""
+    passes, filled, total = [], n, n * reps
+    while filled < total:
+        count = min(filled, total - filled)
+        passes.append((filled, -(-count // width)))
+        filled += count
+    return passes
+
+
+def repeat_pitch(n: int, reps: int, dtype: str) -> int:
+    """Elements a VTCM row needs for ``repeat_row(row, n, reps)``: the ``pitch`` of its buffer.
+
+    ``n * reps`` padded to whole vectors, plus one vector when the last
+    ``vmemu`` store reaches past that.
+    """
+    width = lanes(dtype)
+    reach = max([f + v * width for f, v in _repeat_passes(n, reps, width)], default=0)
+    return padded(max(n * reps, reach), dtype)
+
+
+def repeat_row(row: VBuf, n: int, reps: int):
+    """``row[k * n + i] = row[i]`` for ``k < reps``: the row's first ``n`` elements, ``reps`` times.
+
+    By doubling.  With ``f`` elements in place, the next ``min(f, n * reps - f)``
+    are a copy of the row's start, ``f`` elements further on::
+
+        for v in range(ceil(count / lanes)):
+            vmemu(row + f + v * lanes) = vmem(row + v * lanes)
+
+    One aligned load and one unaligned store per vector, about
+    ``n * reps / lanes + log2(reps)`` of them in all, whatever ``n`` is.
+    (llama.cpp's ``repeat_fill_vtcm_same`` copies the unit ``reps`` times and
+    splats a unit of one element.)  The stores rise through the row and each
+    moves a whole vector, so a pass reaches up to ``lanes - 1`` elements past
+    its last one: the next pass overwrites them, and the last pass needs the
+    room.  Allocate the buffer with ``pitch=hi.repeat_pitch(n, reps, dtype)``.
+    """
+    if not (isinstance(n, int) and isinstance(reps, int) and n > 0 and reps > 0):
+        raise ValueError(f"repeat_row takes a static unit and count, got n={n!r}, reps={reps!r}")
+    if len(row.shape) != 1:
+        raise ValueError(f"repeat_row takes one row (buf[stage][r]), got shape {row.shape}")
+    need = repeat_pitch(n, reps, row.dtype)
+    if row.pitch < need:
+        raise ValueError(
+            f"repeat_row({n}, {reps}) reaches element {need - 1} of a row of {row.name}, which "
+            f"has {row.pitch}: allocate the buffer with pitch=hi.repeat_pitch({n}, {reps}, "
+            f"{row.dtype!r})"
+        )
+    for filled, vectors in _repeat_passes(n, reps, row.lanes):
+        if vectors == 1:
+            row.vstoreu(filled, row.vload(0))
+            continue
+        with T.serial(vectors) as v:
+            IRBuilder.name("v", v)
+            row.vstoreu(filled + v * row.lanes, row.vload(v * row.lanes))
+
+
 # ---------------------------------------------------------------------------
 # work split and synchronous copies
 # ---------------------------------------------------------------------------
@@ -1014,13 +1118,174 @@ def row_blocks(n_rows: int, block: int) -> RowBlocks:
     return RowBlocks(n_rows, block)
 
 
-def copy(dst, src):
-    """Synchronous DMA copy: ``hxl.dma(dst, src)`` then ``dma_wait(0)``.
+def _window(t) -> Rows:
+    """All of a 2-D tensor or VTCM view as a window; a window as it is."""
+    if isinstance(t, Rows):
+        return t
+    shape = t.shape if isinstance(t, VBuf) else _shape_of(t)
+    return rows(t, 0, shape[0] if len(shape) > 1 else 1)
 
-    For data loaded once (weights, a shared vector) before a stream starts.
+
+def _descriptors(n, block: int) -> int:
+    """DMA descriptors for a window of ``n`` rows: one, or one per ``block`` rows."""
+    n = _const(n)
+    return 1 if n is None or n <= block else -(-n // block)
+
+
+def _push_windows(pairs, block: int, in_flight: int):
+    """The descriptors of the window copies ``(dst, src)``, then ``dma_wait(0)``.
+
+    A window of more than ``block`` rows is a loop over blocks of rows.  When
+    all of it is more than ``in_flight`` descriptors, ``dma_wait(in_flight)``
+    follows each push.
     """
-    dma(dst, src)
+    if block < 1:
+        raise ValueError(f"block={block}: a descriptor moves at least one row")
+    if not 0 < in_flight < 255:
+        raise ValueError(f"in_flight={in_flight} must be in 1..254 (the queue holds 255 jobs)")
+    bounded = sum(_descriptors(src.n, block) for _, src in pairs) > in_flight
+    for dst, src in pairs:
+        n = _const(src.n)
+        if _descriptors(n, block) == 1:
+            dma(dst, src)
+            if bounded:
+                T.hexagon.dma_wait(in_flight)
+            continue
+        if _const(dst.n) != n:
+            raise ValueError(
+                f"a copy of {n} rows in blocks needs {n} destination rows, got {dst.n}"
+            )
+        with T.serial(-(-n // block)) as t:
+            IRBuilder.name("t", t)
+            count = block if n % block == 0 else T.min(block, n - t * block)
+            dma(dst.take(t * block, count), src.take(t * block, count))
+            if bounded:
+                T.hexagon.dma_wait(in_flight)
     T.hexagon.dma_wait(0)
+
+
+def copy(dst: Rows, src: Rows, *, block: int = MAX_DMA_ROWS, in_flight: int = 8):
+    """Synchronous DMA copy of one window: ``hxl.dma(dst, src)`` then ``dma_wait(0)``.
+
+    For data loaded once before a stream starts (weights, a shared vector), and
+    for the operators that are nothing but copies (``cpy``, ``concat``): a
+    window of ``Y`` from a window of ``X``, DDR to DDR.  A descriptor moves at
+    most 65535 rows; more go in blocks of ``block`` rows::
+
+        for t in range(ceil(n / block)):
+            dma_push(block t of dst <- block t of src)
+            dma_wait(in_flight)             # with more than in_flight blocks
+        dma_wait(0)
+    """
+    _push_windows([(dst, src)], block, in_flight)
+
+
+def wrap_runs(n_dst: int, n_src: int, first: int) -> list[tuple[int, int, int]]:
+    """``[(dst0, src0, count), ...]``: ``n_dst`` elements read cyclically from ``n_src``.
+
+    Element ``i`` of the destination is element ``(first + i) mod n_src`` of
+    the source; a run ends where the source wraps.  Trace-time arithmetic.
+    """
+    if n_dst < 1 or n_src < 1:
+        raise ValueError(f"wrap_runs takes positive sizes, got {n_dst} from {n_src}")
+    runs, at, src = [], 0, first % n_src
+    while at < n_dst:
+        count = min(n_dst - at, n_src - src)
+        runs.append((at, src, count))
+        at, src = at + count, 0
+    return runs
+
+
+def copy_wrapped(dst, src, origin=(0, 0), *, block: int = MAX_DMA_ROWS, in_flight: int = 8):
+    """``dst[i, j] = src[(r + i) mod R, (c + j) mod C]`` with ``origin=(r, c)``: DMA only.
+
+    ``dst`` and ``src`` are 2-D tensors or ``hxl.rows`` windows of them.  The
+    source is read as if it repeated in both directions, starting at
+    ``origin``; the destination may be smaller, as large or larger.  One window
+    copy per pair of a row run and a column run (:func:`wrap_runs`), then one
+    ``dma_wait(0)``: four descriptors for ``roll`` (llama.cpp's
+    ``roll_dma_contiguous``), up to nine for a circular ``pad`` no wider than
+    the tensor.  A run is at least one source row or column, so this is for a
+    source that repeats a few times: a few elements repeated often are cheaper
+    to build in VTCM (:func:`repeat_row`).
+    """
+    dst, src = _window(dst), _window(src)
+    sizes = [_const(size) for size in (dst.n, dst.width, src.n, src.width)]
+    if None in sizes:
+        raise ValueError("copy_wrapped takes windows of static size")
+    n_rows, n_cols, src_rows, src_cols = sizes
+    _push_windows(
+        [
+            (dst.take(r0, nr, cols=(c0, nc)), src.take(sr, nr, cols=(sc, nc)))
+            for r0, sr, nr in wrap_runs(n_rows, src_rows, origin[0])
+            for c0, sc, nc in wrap_runs(n_cols, src_cols, origin[1])
+        ],
+        block,
+        in_flight,
+    )
+
+
+def fill(dst: Rows, tile: VBuf, *, in_flight: int = 8):
+    """Write the window ``dst`` from ``tile``, a 1-D VTCM buffer of one value: DMA only.
+
+    Every piece of such a tile is a block of that value, whatever shape it is
+    read as.  So a descriptor writes as many of the window's rows as the tile
+    has elements for, read ``width`` elements apart; a window wider than the
+    tile goes row by row in tile-sized pieces::
+
+        for t in range(this worker's share of the pieces):
+            dma_push(piece t of dst <- the tile's first elements)
+            dma_wait(in_flight)
+        dma_flush()
+
+    The pieces are split over the team (:func:`split`); all of them read the
+    same bytes, which is no race.  A window that is one piece for one worker
+    is one ``dma_push`` and a ``dma_wait(0)``.  llama.cpp's ``fill_thread_*``:
+    one splat into VTCM per thread (:func:`store_all`), then DMA writes only.
+    """
+    n, width = _const(dst.n), _const(dst.width)
+    if n is None or width is None:
+        raise ValueError("fill takes a window of static size")
+    if len(tile.tensor.ty.shape) != 1:
+        raise ValueError(f"the tile of a fill is a 1-D VTCM buffer, got shape {tile.shape}")
+    if tile.dtype != dst.dtype:
+        raise TypeError(f"fill of {dst.dtype} rows from a tile of {tile.dtype}")
+    size = tile.shape[0]
+
+    def of_tile(nr, nc):  # nr rows of nc elements, read from the tile's start
+        return Rows(tile.tensor, (), 0, nr, 0, nc, nc)
+
+    if width <= size:
+        per = min(size // width, MAX_DMA_ROWS)  # rows per descriptor
+        pieces = -(-n // per)
+
+        def piece(g):
+            nr = per if n % per == 0 else T.min(per, n - g * per)
+            return dst.take(g * per, nr), of_tile(nr, width)
+
+    else:
+        per_row = -(-width // size)  # pieces of one row
+        pieces = n * per_row
+
+        def piece(g):
+            c0 = (g % per_row) * size
+            nc = size if width % size == 0 else T.min(size, width - c0)
+            return dst.take(g // per_row, 1, cols=(c0, nc)), of_tile(1, nc)
+
+    if entry.num_workers() == 1:
+        if pieces == 1:
+            dma(dst, of_tile(n, width))
+            T.hexagon.dma_wait(0)
+            return
+        begin, count = 0, pieces
+    else:
+        begin, count = split(pieces)
+    copies(
+        count,
+        dst=lambda t: piece(begin + t)[0],
+        src=lambda t: piece(begin + t)[1],
+        in_flight=in_flight,
+    )
 
 
 def copy_shared(dst, src):
@@ -1048,6 +1313,7 @@ __all__ = [
     "const_vec",
     "copy",
     "copy_shared",
+    "copy_wrapped",
     "deinterleave_f32",
     "dequant_tile",
     "exp_f32",
@@ -1058,6 +1324,7 @@ __all__ = [
     "f32_from_tile_pair",
     "f32_to_f16",
     "f32_to_f16_shuff",
+    "fill",
     "floor_f32",
     "from_qf32",
     "hmx_matmul",
@@ -1073,6 +1340,8 @@ __all__ = [
     "neg_f32",
     "reduce_max_f32",
     "reduce_sum_f32",
+    "repeat_pitch",
+    "repeat_row",
     "rotate_f32",
     "row_blocks",
     "row_map",
@@ -1086,6 +1355,7 @@ __all__ = [
     "splat_f16",
     "splat_f32",
     "split",
+    "store_all",
     "sub_f16",
     "sub_f32",
     "tile_pair_from_f32",
@@ -1095,5 +1365,6 @@ __all__ = [
     "to_qf32",
     "transpose_words_32",
     "truncate_f32",
+    "wrap_runs",
     "zero",
 ]
