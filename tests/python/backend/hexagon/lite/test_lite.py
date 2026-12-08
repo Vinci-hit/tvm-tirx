@@ -2105,3 +2105,294 @@ def test_repeat_row_needs_room_for_its_last_store():
         trace_vtcm(lambda buf: hi.repeat_row(buf[0], 5, 0))
     with pytest.raises(ValueError, match=r"takes one row \(buf\[stage\]\[r\]\)"):
         trace_vtcm(lambda buf: hi.repeat_row(buf, 5, 2))
+
+
+# -- positions in a row, several accumulators, the Hadamard transform, operands by name ----
+
+H = hxl.hvx
+
+
+def make_leading_kernel(dtype, static=None):
+    """``Y`` = the first ``count`` lanes of the one vector ``X``, zeros in the others."""
+    n = hi.F32_LANES if dtype == F32 else hi.F16_LANES
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n,), dtype), Y: hxl.Tensor((n,), dtype), count: I32):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((n,), dtype), hxl.vtcm((n,), dtype)
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+        first = hi.leading_lanes(count if static is None else static, dtype)
+        yv.vstore(0, H.V_vmux_QVV(first, xv.vload(0), H.V_vzero()))
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    return k
+
+
+@pytest.mark.parametrize("dtype, lanes", [(F32, 32), (F16, 64)])
+def test_leading_lanes_is_any_count_of_first_lanes(dtype, lanes):
+    x = np.arange(1, lanes + 1).astype(dtype)
+    kernel = make_leading_kernel(dtype)
+    # None of the lanes, some, all: Q_vsetq_R has no "all" and Q_vsetq2_R no "none".
+    for count in (-3, 0, 1, lanes // 2, lanes - 1, lanes, lanes + 1, 1000):
+        want = np.where(np.arange(lanes) < count, x, 0).astype(dtype)
+        data = {"X": x, "Y": np.zeros(lanes, dtype), "count": np.int32(count)}
+        report = kernel.check(data, {"Y": want}, rtol=0, atol=0)
+        assert report.verdict == "clean", (count, report.format())
+    # One compare with the lane numbers; a count known at trace time is clamped then.
+    script = make_leading_kernel(dtype, static=lanes + 5).func.script()
+    compare, splat = (
+        ("Q_vcmp_gt_VwVw", "V_vsplat_R") if dtype == F32 else ("Q_vcmp_gt_VhVh", "Vh_vsplat_R")
+    )
+    assert f"T.hvx.{compare}(T.hvx.{splat}({lanes})," in script
+    with pytest.raises(ValueError, match="2-byte or 4-byte element type, got int8"):
+        hi.leading_lanes(3, "int8")
+
+
+def make_position_kernel(out_dtype, in_dtype, n=100, compute=None):
+    """``Y[i] = i``: a row_map whose function is the position alone."""
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n,), in_dtype), Y: hxl.Tensor((n,), out_dtype)):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((n,), in_dtype), hxl.vtcm((n,), out_dtype)
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+
+        def position(first, _):
+            if out_dtype == "int16":
+                return H.Vh_vadd_VhVh(H.Vh_vsplat_R(first), hi.const_vec(range(64), "int16"))
+            index = H.Vw_vadd_VwVw(H.V_vsplat_R(first), hi.const_vec(range(32), "int32"))
+            return index if out_dtype == "int32" else H.Vsf_equals_Vw(index)
+
+        hi.row_map(position, yv, [xv], index=True, compute=compute)
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    return k
+
+
+@pytest.mark.parametrize(
+    "out_dtype, in_dtype, compute",
+    [
+        ("int32", "int32", None),  # 32 lanes a step
+        ("int16", "int16", None),  # 64 lanes a step
+        (F32, F16, F32),  # f16 next to f32 rows: two halves of 32, in element order
+        (F16, F32, F32),
+    ],
+)
+def test_row_map_hands_fn_the_element_in_lane_0(out_dtype, in_dtype, compute):
+    n = 100
+    kernel = make_position_kernel(out_dtype, in_dtype, n, compute)
+    data = {"X": np.zeros(n, in_dtype), "Y": np.zeros(n, out_dtype)}
+    report = kernel.check(data, {"Y": np.arange(n).astype(out_dtype)}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def test_row_map_positions_need_lanes_in_element_order():
+    # f16 rows computed in f32 with no f32 row among them: even and odd elements.
+    with pytest.raises(ValueError, match="index=True needs lanes in element order"):
+        make_position_kernel(F16, F16, compute=F32)
+
+
+def make_stats_kernel(dtype, n=100, rows=3):
+    """Per row, in one pass: the sum, the sum of squares and the largest element."""
+    out = hxl.Tensor((rows, 1), F32)
+
+    @hxl.kernel()
+    def stats(X: hxl.Tensor((rows, n), dtype), Sum: out, Squares: out, Largest: out):
+        hxl.device_entry(workers=1)
+        x = hxl.vtcm((rows, n), dtype, name="x")
+        results = [hxl.vtcm((rows, 1), F32) for _ in range(3)]
+        hi.copy(hxl.rows(x, 0, rows), hxl.rows(X, 0, rows))
+        with hxl.serial(rows) as r:
+
+            def fold(acc, v):
+                total, squares, largest = acc
+                return hi.add_f32(total, v), hi.mac_qf32(squares, v, v), hi.max_f32(largest, v)
+
+            init = (hi.zero(), hi.zero(), hi.splat_f32(-math.inf))
+            total, squares, largest = hi.row_reduce(fold, init, [x[r]], compute=F32)
+            reduced = (
+                hi.reduce_sum_f32(total),
+                hi.reduce_sum_f32(hi.from_qf32(squares)),
+                hi.reduce_max_f32(largest),
+            )
+            for view, value in zip(results, reduced):
+                view[r].vstore(0, value, count=1)
+        for tensor, view in zip((Sum, Squares, Largest), results):
+            hi.copy(hxl.rows(tensor, 0, rows), hxl.rows(view, 0, rows))
+
+    return stats
+
+
+@pytest.mark.parametrize("dtype", [F32, F16])
+def test_row_reduce_folds_several_accumulators_in_one_pass(dtype):
+    rows, n = 3, 100
+    kernel = make_stats_kernel(dtype, n, rows)
+    x = np.random.default_rng(4).standard_normal((rows, n)).astype(dtype)
+    x64 = x.astype(np.float64)
+    want = {
+        "Sum": x64.sum(axis=1, keepdims=True),
+        "Squares": (x64 * x64).sum(axis=1, keepdims=True),
+        "Largest": x64.max(axis=1, keepdims=True),
+    }
+    data = {"X": x, **{name: np.zeros((rows, 1), F32) for name in want}}
+    expected = {name: value.astype(F32) for name, value in want.items()}
+    report = kernel.check(data, expected, rtol=1e-5, atol=1e-5)
+    assert report.verdict == "clean", report.format()
+    # One loop over the row for the three of them, each in its own register.
+    script = kernel.func.script()
+    assert len(re.findall(r"for i(?:_\d+)? in range\(", script)) == 1
+    assert all(f"acc{k}" in script for k in range(3))
+
+
+def test_row_reduce_with_several_accumulators_also_maps():
+    # A map and two reductions in one pass over the row: fn returns the accumulators,
+    # then the vectors to store.
+    n = 100
+    one = hxl.Tensor((1,), F32)
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n,), F32), Y: hxl.Tensor((n,), F32), Sum: one, Largest: one):
+        hxl.device_entry(workers=1)
+        x, y = hxl.vtcm((n,), F32, name="x"), hxl.vtcm((n,), F32, name="y")
+        total_out, largest_out = hxl.vtcm((1,), F32), hxl.vtcm((1,), F32)
+        hi.copy(hxl.rows(x), hxl.rows(X))
+
+        def fold(acc, v):
+            total, largest = acc
+            return (hi.add_f32(total, v), hi.max_f32(largest, v)), hi.add_f32(v, v)
+
+        init = (hi.zero(), hi.splat_f32(-math.inf))
+        total, largest = hi.row_reduce(fold, init, [x], outs=[y])
+        total_out.vstore(0, hi.reduce_sum_f32(total), count=1)
+        largest_out.vstore(0, hi.reduce_max_f32(largest), count=1)
+        for tensor, view in ((Y, y), (Sum, total_out), (Largest, largest_out)):
+            hi.copy(hxl.rows(tensor), hxl.rows(view))
+
+    x = np.random.default_rng(7).standard_normal(n).astype(F32)
+    data = {"X": x, "Y": np.zeros(n, F32), "Sum": np.zeros(1, F32), "Largest": np.zeros(1, F32)}
+    want = {
+        "Y": x + x,
+        "Sum": np.array([x.astype(np.float64).sum()], F32),
+        "Largest": np.array([x.max()], F32),
+    }
+    report = k.check(data, want, rtol=1e-5, atol=1e-5)
+    assert report.verdict == "clean", report.format()
+
+
+def test_row_reduce_checks_the_accumulators_fn_returns():
+    with pytest.raises(ValueError, match="fn returned 1 vectors for 2 accumulators"):
+        trace_vtcm(
+            lambda buf: hi.row_reduce(lambda acc, v: acc[0], (hi.zero(), hi.zero()), [buf[0]])
+        )
+
+
+def hadamard_matrix(n):
+    h = np.ones((1, 1))
+    while h.shape[0] < n:
+        h = np.block([[h, h], [h, -h]])
+    return h
+
+
+def test_fwht32_pair_transforms_two_vectors_at_once():
+    @hxl.kernel()
+    def pair(X: hxl.Tensor((64,), F32), Y: hxl.Tensor((64,), F32)):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((64,), F32), hxl.vtcm((64,), F32)
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+        a, b = hi.fwht32_pair(xv.vload(0), xv.vload(32), hi.splat_f32(0.25))
+        yv.vstore(0, hi.from_qf32(a))
+        yv.vstore(32, hi.from_qf32(b))
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    # Small integers: every sum is exact, so the transform is too.
+    x = np.random.default_rng(5).integers(-8, 9, 64).astype(F32)
+    want = np.concatenate([hadamard_matrix(32) @ x[:32], hadamard_matrix(32) @ x[32:]]) * 0.25
+    report = pair.check({"X": x, "Y": np.zeros(64, F32)}, {"Y": want.astype(F32)}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    # Two multiplies by the scale, then 5 levels of two shuffles, an add and a subtract.
+    calls = re.findall(r"T\.hvx\.(\w+)\(", pair.func.script())
+    assert calls.count("W_vshuff_VVR") == 10
+    assert calls.count("Vqf32_vadd_Vqf32Vqf32") == calls.count("Vqf32_vsub_Vqf32Vqf32") == 5
+
+
+def make_fwht_kernel(n, dtype=F32, rows=2, **options):
+    @hxl.kernel()
+    def fwht(X: hxl.Tensor((rows, n), dtype), Y: hxl.Tensor((rows, n), F32)):
+        hxl.device_entry(workers=1)
+        x = hxl.vtcm((rows, n), dtype, name="x")
+        y = hxl.vtcm((rows, n), F32, name="y")
+        hi.copy(hxl.rows(x, 0, rows), hxl.rows(X, 0, rows))
+        with hxl.serial(rows) as r:
+            hi.fwht_row(y[r], x[r], **options)
+        hi.copy(hxl.rows(Y, 0, rows), hxl.rows(y, 0, rows))
+
+    return fwht
+
+
+# Passes between whole vectors after the first: none, one level, two at once, two and one,
+# two passes of two.
+@pytest.mark.parametrize("n, passes", [(32, 0), (64, 0), (128, 1), (256, 1), (512, 2), (1024, 2)])
+@pytest.mark.parametrize("dtype", [F32, F16])
+def test_fwht_row_is_the_hadamard_matrix_times_the_row(n, passes, dtype):
+    rows = 2
+    x = np.random.default_rng(n).integers(-8, 9, (rows, n)).astype(dtype)
+    data = {"X": x, "Y": np.zeros((rows, n), F32)}
+    exact = x.astype(np.float64) @ hadamard_matrix(n)
+    # Unscaled, a row of small integers transforms exactly ...
+    kernel = make_fwht_kernel(n, dtype, scale=1.0)
+    report = kernel.check(data, {"Y": exact.astype(F32)}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    # ... and the default scale is 1 / sqrt(n), which makes the transform its own inverse.
+    kernel = make_fwht_kernel(n, dtype)
+    want = (exact / math.sqrt(n)).astype(F32)
+    report = kernel.check(data, {"Y": want}, rtol=1e-6, atol=1e-6)
+    assert report.verdict == "clean", report.format()
+    if dtype == F32:
+        again = kernel.run({"X": want, "Y": np.zeros((rows, n), F32)}).outputs["Y"]
+        np.testing.assert_allclose(again, x, rtol=0, atol=1e-5)
+    # The levels inside a vector are always the ten shuffles of one fwht32_pair.
+    script = kernel.func.script()
+    assert script.count("T.hvx.W_vshuff_VVR") == 10
+    assert len(re.findall(r"for g(?:_\d+)? in range\(", script)) == passes
+
+
+def test_fwht_row_checks_its_rows():
+    for n in (48, 16, 100):
+        with pytest.raises(ValueError, match=f"power of two of at least 32 elements, got {n}"):
+            make_fwht_kernel(n)
+    with pytest.raises(TypeError, match="float32 or float16 rows into float32 rows"):
+        make_fwht_kernel(64, "int32")
+
+
+def test_kernel_operands_may_be_given_by_name():
+    # A kernel whose tensors depend on how it is made: the ABI is a dict, in ABI order,
+    # and the function takes them by name, the optional ones with a default.
+    def make(with_b):
+        row = hxl.Tensor((64,), F32)
+        operands = {"A": row, **({"B": row} if with_b else {}), "Out": row}
+
+        def add(Out, A, B=None):
+            hxl.device_entry(workers=1)
+            av, ov = hxl.vtcm((64,), F32), hxl.vtcm((64,), F32)
+            hi.copy(hxl.rows(av), hxl.rows(A))
+            terms = [av]
+            if B is not None:
+                terms.append(hxl.vtcm((64,), F32))
+                hi.copy(hxl.rows(terms[1]), hxl.rows(B))
+            hi.row_map(hi.add_f32 if B is not None else (lambda v: v), ov, terms)
+            hi.copy(hxl.rows(Out), hxl.rows(ov))
+
+        add.__name__ = "add" if with_b else "cpy"
+        return hxl.kernel(operands=operands)(add)
+
+    a = np.arange(64, dtype=F32)
+    b = np.full(64, 0.5, F32)
+    out = np.zeros(64, F32)
+    two = make(True)
+    assert two.name == "add" and [p.name for p in two.func.params] == ["A", "B", "Out"]
+    report = two.check({"A": a, "B": b, "Out": out}, {"Out": a + b}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    one = make(False)
+    assert one.name == "cpy" and [p.name for p in one.func.params] == ["A", "Out"]
+    report = one.check({"A": a, "Out": out}, {"Out": a}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()

@@ -17,6 +17,7 @@
 """ggml-hexagon operators written in hexagon-lite: harness-clean and compilable."""
 
 import functools
+import itertools
 import re
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from tvm_tirx.backend.hexagon.kernels import (
     flash_attn,
     get_rows,
     glu,
+    hadamard,
     matmul,
     norm,
     pad,
@@ -44,6 +46,7 @@ from tvm_tirx.backend.hexagon.kernels import (
     rope,
     set_rows,
     softmax,
+    tri,
 )
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
@@ -65,7 +68,7 @@ def assert_clean(report):
 @pytest.mark.parametrize("rows, cols", ROW_SHAPES)
 def test_rms_norm_mul(rows, cols):
     kernel = norm.make_kernel(rows, cols)
-    assert_clean(kernel.check(norm.inputs(rows, cols), norm.reference, rtol=1e-4, atol=1e-5))
+    assert_clean(kernel.check(norm.inputs(rows, cols), norm.reference(), rtol=1e-4, atol=1e-5))
 
 
 # What the ops with scalar parameters (ggml's op_params) are run with.
@@ -135,7 +138,7 @@ def test_rms_norm_mul_any_width_and_f16(cols, dtype, w_dtype):
     kernel = norm.make_kernel(rows, cols, dtype=dtype, w_dtype=w_dtype)
     data = norm.inputs(rows, cols, dtype=dtype, w_dtype=w_dtype)
     tol = 1e-4 if dtype == F32 else 2e-3
-    assert_clean(kernel.check(data, norm.reference, rtol=tol, atol=tol))
+    assert_clean(kernel.check(data, norm.reference(), rtol=tol, atol=tol))
 
 
 @pytest.mark.parametrize("cols", TAIL_COLS)
@@ -570,6 +573,348 @@ def test_a_glu_is_one_pass_over_the_row():
     for op in ("swiglu", "swiglu_oai", "geglu_erf"):
         script = glu_case(op, 4, 256)[0].func.script()
         assert re.findall(r"for i(?:_\d+)? in range\((\d+)\)", script) == ["8"], op
+
+
+# -- the norm table and its tails, tri, hadamard --------------------------------------
+
+
+def norm_case(rows, cols, seed=0, **options):
+    """A norm kernel with its inputs and reference: the three take the same options."""
+    return (
+        norm.make_kernel(rows, cols, **options),
+        norm.inputs(rows, cols, seed, **options),
+        norm.reference(**options),
+    )
+
+
+def norm_tolerance(out_dtype):
+    return {"rtol": 1e-4, "atol": 1e-5} if out_dtype == F32 else {"rtol": 2e-3, "atol": 2e-3}
+
+
+def row_loops(kernel):
+    """The instructions of every loop over a row's vectors, in order, constants aside."""
+    lines = kernel.func.script().splitlines()
+    loops = []
+    for at, line in enumerate(lines):
+        head = re.match(r"( *)for i(?:_\d+)? in range\(", line)
+        if head is None:
+            continue
+        body = itertools.takewhile(lambda inner: inner.startswith(head[1] + " "), lines[at + 1 :])
+        calls = re.findall(r"T\.hvx\.(\w+)\(", "\n".join(body))
+        loops.append([c for c in calls if c not in ("V_vsplat_R", "Vh_vsplat_R", "V_vzero")])
+    return loops
+
+
+@pytest.mark.parametrize("kind", sorted(norm.NORMS))
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize("cols", [64, *TAIL_COLS])
+def test_norm_kinds(kind, dtype, cols):
+    kernel, data, ref = norm_case(5, cols, kind=kind, weight=None, dtype=dtype)
+    assert kernel.name == kind
+    assert_clean(kernel.check(data, ref, **norm_tolerance(dtype)))
+
+
+# What llama.cpp fuses behind the RMS norm, and the same tails behind the other kinds.
+NORM_TAILS = [
+    {"weight": "rows"},
+    {"weight": 3},
+    {"weight": 12},
+    {"add": True},
+    {"add": True, "weight": "rows"},
+    {"scale": 0.5},
+    {"scale": 2.0, "add": True},
+    *[{"glu": op} for op in ("swiglu", "sigmoid", "geglu", "geglu_quick", "geglu_erf", "reglu")],
+    {"glu": "swiglu", "weight": "rows"},
+    {"kind": "norm", "add": True},
+    {"kind": "l2_norm", "glu": "reglu"},
+    {"workers": 1, "block": 3, "add": True},
+]
+
+
+@pytest.mark.parametrize(
+    "options", NORM_TAILS, ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items())
+)
+def test_norm_tails(options):
+    kernel, data, ref = norm_case(12, 70, **options)
+    assert_clean(kernel.check(data, ref, **norm_tolerance(F32)))
+
+
+# llama.cpp has a row function for each of these sixteen.
+@pytest.mark.parametrize(
+    "dtype, w_dtype, b_dtype, out_dtype", list(itertools.product([F32, F16], repeat=4))
+)
+def test_rms_norm_mul_add_of_any_types(dtype, w_dtype, b_dtype, out_dtype):
+    kernel, data, ref = norm_case(
+        5, 100, add=True, dtype=dtype, w_dtype=w_dtype, b_dtype=b_dtype, out_dtype=out_dtype
+    )
+    assert_clean(kernel.check(data, ref, **norm_tolerance(out_dtype)))
+
+
+@pytest.mark.parametrize(
+    "dtype, w_dtype, z_dtype, out_dtype",
+    [(F16, F16, F16, F16), (F16, F32, F16, F16), (F32, F32, F16, F32), (F16, F16, F32, F16)],
+)
+def test_rms_norm_mul_glu_of_mixed_types(dtype, w_dtype, z_dtype, out_dtype):
+    kernel, data, ref = norm_case(
+        5, 100, glu="swiglu", dtype=dtype, w_dtype=w_dtype, z_dtype=z_dtype, out_dtype=out_dtype
+    )
+    assert_clean(kernel.check(data, ref, **norm_tolerance(out_dtype)))
+
+
+def test_norm_kernels_are_named_and_laid_out_by_their_options():
+    def made(**options):
+        kernel = norm.make_kernel(12, 100, **options)
+        return kernel.name, [p.name for p in kernel.func.params]
+
+    assert made() == ("rms_norm_mul", ["X", "W", "Y"])
+    assert made(weight=None) == ("rms_norm", ["X", "Y"])
+    assert made(add=True) == ("rms_norm_mul_add", ["X", "W", "B", "Y"])
+    assert made(glu="swiglu") == ("rms_norm_mul_glu", ["X", "W", "Z", "Y"])
+    assert made(kind="norm", weight=None) == ("norm", ["X", "Y"])
+    assert made(kind="l2_norm", weight=None, add=True) == ("l2_norm_add", ["X", "B", "Y"])
+    # Weight rows that repeat are the team's, in shared VTCM (100 f32 pad to 512 bytes);
+    # a weight row per row of X is streamed with it, two stages of two rows more a worker.
+    one, three, per_row = (
+        norm.make_kernel(12, 100, weight=weight).session for weight in ("row", 3, "rows")
+    )
+    assert (one.vtcm_shared, three.vtcm_shared, per_row.vtcm_shared) == (512, 3 * 512, 0)
+    assert one.vtcm_private == three.vtcm_private == per_row.vtcm_private - 2 * 2 * 512
+
+
+def test_norm_options_are_checked():
+    with pytest.raises(ValueError, match="an add or a GLU behind it, not both"):
+        norm.make_kernel(4, 32, add=True, glu="swiglu")
+    with pytest.raises(ValueError, match=r"glu is one of .*'swiglu'.*, got 'swiglu_oai'"):
+        norm.make_kernel(4, 32, glu="swiglu_oai")
+    with pytest.raises(ValueError, match="not a whole number of repeats of 5 weight rows"):
+        norm.make_kernel(12, 32, weight=5)
+    with pytest.raises(ValueError, match="weight is None, 'row', 'rows' or a number of weight"):
+        norm.make_kernel(12, 32, weight="cols")
+    with pytest.raises(ValueError, match="B is float32 or float16, got 'int8'"):
+        norm.make_kernel(4, 32, add=True, b_dtype="int8")
+    with pytest.raises(ValueError, match="squared is not a normal float32"):
+        norm.make_kernel(4, 32, kind="l2_norm", weight=None, eps=1e-25)
+    with pytest.raises(KeyError):
+        norm.make_kernel(4, 32, kind="batch_norm")
+
+
+def test_norms_are_a_reduction_and_a_map_of_the_row():
+    def per_vector(**options):
+        return [len(loop) for loop in row_loops(norm.make_kernel(4, 64, **options))]
+
+    # The sum of squares (multiply, add), then scale and store (multiply, convert);
+    # the weight and the residual are two instructions each in the same loop.
+    assert per_vector(weight=None) == [2, 2]
+    assert per_vector() == [2, 4]
+    assert per_vector(add=True) == [2, 6]
+    assert per_vector(kind="l2_norm", weight=None) == [2, 2]
+    # A fused scale is a multiply per row, none per vector.
+    plain, scaled = (norm.make_kernel(4, 64, scale=s).func.script() for s in (None, 0.5))
+    assert per_vector(scale=0.5) == [2, 4]
+    assert scaled.count("T.hvx.Vqf32_vmpy_VsfVsf") == plain.count("T.hvx.Vqf32_vmpy_VsfVsf") + 1
+    # The GLU is part of the map, not a second pass over the output as in llama.cpp.
+    glu_loops = per_vector(glu="swiglu")
+    assert len(glu_loops) == 2 and glu_loops[0] == 2
+    # The layer norm: the sum, the centred squares, the map; or both sums in one fold.
+    assert per_vector(kind="norm", weight=None) == [1, 4, 4]
+    assert per_vector(kind="norm_one_pass", weight=None) == [3, 4]
+
+
+def test_the_layer_norm_takes_its_variance_about_the_mean():
+    # mean(x^2) - mean(x)^2, llama.cpp's one pass, cancels when the mean is large against
+    # the spread.  Around zero the two rows of the table agree ...
+    rows, cols = 4, 256
+    for kind in ("norm", "norm_one_pass"):
+        kernel, data, ref = norm_case(rows, cols, kind=kind, weight=None, eps=1e-5)
+        assert_clean(kernel.check(data, ref, **norm_tolerance(F32)))
+    # ... and for rows with a spread of 1 around 1000 only the two passes hold: what is
+    # left of their error is the rounding of the mean itself.
+    data["X"] += 1000
+    errors = {}
+    for kind in ("norm", "norm_one_pass"):
+        kernel, _, ref = norm_case(rows, cols, kind=kind, weight=None, eps=1e-5)
+        report = kernel.check(data, ref, rtol=1e-3, atol=1e-3)
+        errors[kind] = np.abs(kernel.run(data).outputs["Y"] - ref(**data)["Y"]).max()
+        assert [f.kind for f in report.findings] == ["mismatch"] * (kind != "norm"), report.format()
+    assert errors["norm"] < 2e-4 and errors["norm_one_pass"] > 1e-2, errors
+
+
+def test_a_new_norm_is_one_row_of_the_table(monkeypatch):
+    # x / max|x|, which ggml does not have: how a row reduces to its scale, and the
+    # numpy reference.  The weight, the residual, the GLU and every row type follow.
+    def stat(x_row, n, eps):
+        largest = hi.row_reduce(
+            lambda acc, v: hi.max_f32(acc, hi.abs_f32(v)), hi.zero(), [x_row], compute=F32
+        )
+        return hi.inverse_f32(hi.max_f32(hi.reduce_max_f32(largest), hi.splat_f32(eps))), None
+
+    def ref(x, eps):
+        return 1 / np.maximum(np.abs(x).max(axis=1, keepdims=True), eps), 0.0
+
+    monkeypatch.setitem(norm.NORMS, "max_norm", norm.Norm(stat, ref))
+    for options in (
+        {"weight": None},
+        {"add": True},
+        {"glu": "geglu", "weight": "rows"},
+        {"weight": None, "dtype": F16},
+        {"add": True, "dtype": F16, "w_dtype": F32, "b_dtype": F16, "out_dtype": F32},
+    ):
+        kernel, data, reference = norm_case(5, 100, kind="max_norm", **options)
+        tol = norm_tolerance(options.get("out_dtype", options.get("dtype", F32)))
+        assert_clean(kernel.check(data, reference, **tol))
+    assert norm.make_kernel(5, 100, kind="max_norm", add=True).name == "max_norm_mul_add"
+
+
+# kind, what is planted in the function that reduces a row (given the right one), where
+# it first shows.
+PLANTED_NORM_BUGS = {
+    # No eps: right for most rows, and off for one whose mean square is far below eps.
+    "no_eps": ("rms_norm", lambda stat: lambda x_row, n, eps: stat(x_row, n, 0.0), [3, 0]),
+    # The mean over the padded row: 100 elements pad to 128.
+    "padded_mean": ("rms_norm", lambda stat: lambda x_row, n, eps: stat(x_row, 128, eps), [0, 0]),
+    # A layer norm that scales and never subtracts the mean.
+    "no_offset": ("norm", lambda stat: lambda *args: (stat(*args)[0], None), [0, 0]),
+}
+
+
+@pytest.mark.parametrize("bug", sorted(PLANTED_NORM_BUGS))
+def test_planted_norm_bug_is_caught(bug):
+    kind, plant, first = PLANTED_NORM_BUGS[bug]
+    kernel, data, ref = norm_case(5, 100, kind=kind)
+    data["X"][3] *= 1e-4
+    assert_clean(kernel.check(data, ref, **norm_tolerance(F32)))
+    right = norm.NORMS[kind]
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setitem(norm.NORMS, kind, norm.Norm(plant(right.stat), right.ref))
+        kernel = norm.make_kernel(5, 100, kind=kind)
+    report = kernel.check(data, ref, **norm_tolerance(F32))
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+    assert report.findings[0].details["first_index"] == first, report.format()
+
+
+# One matrix; a stack of matrices; more columns than a vector and a stack; f16 on 64 lanes.
+@pytest.mark.parametrize("kind", sorted(tri.KINDS))
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize(
+    "rows, cols, height", [(40, 40, None), (70, 70, None), (12, 6, 6), (9, 130, 3)]
+)
+def test_tri(kind, dtype, rows, cols, height):
+    kernel = tri.make_kernel(kind, rows, cols, height=height, dtype=dtype)
+    data = tri.inputs(rows, cols, dtype=dtype)
+    assert_clean(kernel.check(data, tri.reference(kind, height=height), rtol=0, atol=0))
+
+
+def test_tri_is_numpys_triangles():
+    data = tri.inputs(70, 70)
+    x = data["X"]
+    for kind, want in (
+        ("upper_diag", np.triu(x)),
+        ("upper", np.triu(x, 1)),
+        ("lower_diag", np.tril(x)),
+        ("lower", np.tril(x, -1)),
+    ):
+        np.testing.assert_array_equal(tri.reference(kind)(**data)["Y"], want)
+        np.testing.assert_array_equal(tri.make_kernel(kind, 70, 70).run(data).outputs["Y"], want)
+
+
+def test_tri_is_a_compare_and_a_mux_a_vector():
+    # The lanes left of the edge (a splat of their count and a compare with the lane
+    # numbers), then a mux with zero: the same three for a vector on either side of the
+    # edge or across it, where llama.cpp's row function branches three ways.
+    script = tri.make_kernel("lower", 4, 64).func.script()
+    calls = re.findall(r"T\.hvx\.(\w+)\(", script)
+    assert calls == ["Q_vcmp_gt_VwVw", "V_vsplat_R", "V_vmux_QVV", "V_vzero"]
+    assert "T.if_" not in script.split("for i in range")[1].split("dma_push")[0]
+    # f16 rows: bits are moved, so 64 lanes a vector and no conversion.
+    script = tri.make_kernel("upper_diag", 4, 128, dtype=F16).func.script()
+    calls = re.findall(r"T\.hvx\.(\w+)\(", script)
+    assert calls == ["Q_vcmp_gt_VhVh", "Vh_vsplat_R", "V_vmux_QVV", "V_vzero"]
+    assert "for i in range(2)" in script
+
+
+def test_tri_edge_mistakes_are_caught(monkeypatch):
+    def findings(kernel, data, ref):
+        report = kernel.check(data, ref, rtol=0, atol=0)
+        assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+        return report.findings[0].details["first_index"]
+
+    # The diagonal on the wrong side of the edge.
+    data = tri.inputs(70, 70)
+    assert findings(tri.make_kernel("upper", 70, 70), data, tri.reference("upper_diag")) == [0, 0]
+    # A stack of two matrices whose edge runs on into the second.
+    data = tri.inputs(12, 6)
+    stack = tri.reference("lower", height=6)
+    assert findings(tri.make_kernel("lower", 12, 6), data, stack) == [6, 0]
+
+    # Q_vsetq_R for the lanes left of the edge: it counts bytes modulo the vector, so
+    # the 32 lanes of a vector wholly left of it read as none.
+    def first_lanes(count, dtype=F32):
+        return hxl.hvx.Q_vsetq_R(hxl.max(hxl.min(count, 32), 0) * 4)
+
+    monkeypatch.setattr(hi, "leading_lanes", first_lanes)
+    data = tri.inputs(70, 70)
+    assert findings(tri.make_kernel("lower", 70, 70), data, tri.reference("lower")) == [32, 0]
+
+
+def test_tri_options_are_checked():
+    with pytest.raises(ValueError, match="tri rows are float32 or float16, got 'int8'"):
+        tri.make_kernel("upper", 8, 8, dtype="int8")
+    with pytest.raises(ValueError, match="12 rows are not a stack of matrices of 5 rows"):
+        tri.make_kernel("upper", 12, 6, height=5)
+    with pytest.raises(KeyError):
+        tri.make_kernel("diagonal", 8, 8)
+
+
+@pytest.mark.parametrize("n", [32, 64, 256, 1024])
+@pytest.mark.parametrize("dtype", [F32, F16])
+def test_hadamard(n, dtype):
+    kernel = hadamard.make_kernel(5, n, dtype=dtype)
+    data = hadamard.inputs(5, n, dtype=dtype)
+    assert_clean(kernel.check(data, hadamard.reference, **tolerance(F32)))
+
+
+def test_hadamard_is_its_own_inverse():
+    kernel = hadamard.make_kernel(3, 256)
+    data = hadamard.inputs(3, 256)
+    once = kernel.run(data)
+    assert_clean(once.report)
+    twice = kernel.run({"X": once.outputs["Y"], "Y": data["Y"]}).outputs["Y"]
+    np.testing.assert_allclose(twice, data["X"], rtol=0, atol=1e-5)
+    # The matrix the reference multiplies by: orthogonal up to n, +-1 in natural order.
+    h = hadamard.matrix(8)
+    np.testing.assert_array_equal(h @ h.T, 8 * np.eye(8))
+    np.testing.assert_array_equal(h[1], [1, -1, 1, -1, 1, -1, 1, -1])
+
+
+def test_hadamard_rows_are_powers_of_two_of_at_least_a_vector():
+    for n in (48, 16):
+        with pytest.raises(ValueError, match=f"power of two of at least 32 elements, got {n}"):
+            hadamard.make_kernel(4, n)
+    with pytest.raises(TypeError, match="float32 or float16 rows into float32 rows"):
+        hadamard.make_kernel(4, 64, dtype="int32")
+
+
+def test_a_hadamard_level_with_its_halves_exchanged_is_caught(monkeypatch):
+    # W_vshuff_VVR(Vu, Vv, Rt): the low half of the pair is Vv.  With the operands in
+    # the other order a level's differences change sign.
+    kernel = hadamard.make_kernel(3, 128)
+    data = hadamard.inputs(3, 128)
+    assert_clean(kernel.check(data, hadamard.reference, **tolerance(F32)))
+    H = hxl.hvx
+
+    def level(a, b, size):
+        mixed = hi.let(H.W_vshuff_VVR(a, b, size))
+        lo, high = H.V_lo_W(mixed), H.V_hi_W(mixed)
+        back = hi.let(
+            H.W_vshuff_VVR(
+                H.Vqf32_vsub_Vqf32Vqf32(lo, high), H.Vqf32_vadd_Vqf32Vqf32(lo, high), size
+            )
+        )
+        return hi.let(H.V_lo_W(back)), hi.let(H.V_hi_W(back))
+
+    monkeypatch.setattr(hi, "_fwht_level", level)
+    report = hadamard.make_kernel(3, 128).check(data, hadamard.reference, **tolerance(F32))
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
 
 
 # -- cpy and concat: DMA alone, a converting stream, gather tiles -----------------------
@@ -1011,6 +1356,12 @@ KERNELS = {
     "swiglu_oai_f16": lambda: glu.make_kernel(
         "swiglu_oai", 13, 100, params=(1.702, 7.0), dtype=F16
     ),
+    "rms_norm_mul_add_f16": lambda: norm.make_kernel(13, 100, add=True, dtype=F16),
+    "rms_norm_mul_glu": lambda: norm.make_kernel(13, 100, glu="swiglu", z_dtype=F16),
+    "norm": lambda: norm.make_kernel(13, 100, kind="norm", weight=None),
+    "l2_norm_f16": lambda: norm.make_kernel(13, 100, kind="l2_norm", weight=None, dtype=F16),
+    "tri_lower_f16": lambda: tri.make_kernel("lower", 13, 100, dtype=F16),
+    "hadamard_f16": lambda: hadamard.make_kernel(13, 256, dtype=F16),
 }
 
 
@@ -1037,12 +1388,14 @@ def test_tails_and_f16_rows_compile_to_masked_stores_and_half_arithmetic():
         assert f"llvm.hexagon.V6.{insn}.128B" in ll, insn
 
 
+def insns(kernel):
+    """The HVX instructions of the compiled kernel, as LLVM names them."""
+    return set(re.findall(r"@llvm\.hexagon\.V6\.([\w.]+?)\.128B", kernel.llvm_ir()))
+
+
 @needs_llvm
 @pytest.mark.usefixtures("fake_hexagon_linker")
 def test_activations_compile_to_the_instructions_their_idioms_name():
-    def insns(kernel):
-        return set(re.findall(r"@llvm\.hexagon\.V6\.([\w.]+?)\.128B", kernel.llvm_ir()))
-
     widen, narrow = "vmpy.sf.hf", "vconv.hf.qf32"
     # Native f16: a compare and a mux, a max, an and; no conversion at all.
     assert {"vgthf", "vmux"} <= insns(unary_case("clamp", 13, 100, F16)[0])
@@ -1060,6 +1413,22 @@ def test_activations_compile_to_the_instructions_their_idioms_name():
     assert {"vconv.sf.w", "vaslw.acc", "vgtsf", "vmux"} <= silu and "vnot" not in silu
     # A division is a multiplication with the guarded inverse.
     assert {"veqw", "vmux", "vsubw"} <= insns(elementwise.make_binary("div", 13, 64))
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_tri_and_hadamard_compile_to_the_instructions_their_idioms_name():
+    # tri: the count of lanes left of the edge splat and compared, then the mux.  f16
+    # rows take the halfword forms and no conversion.
+    assert {"lvsplatw", "vgtw", "vmux"} <= insns(tri.make_kernel("upper", 13, 100))
+    half = insns(tri.make_kernel("lower", 13, 100, dtype=F16))
+    assert {"lvsplath", "vgth", "vmux"} <= half
+    assert not {"vgtw", "vmpy.sf.hf", "vconv.hf.qf32"} & half
+    # hadamard: the levels inside a vector are W_vshuff_VVR around a qf32 add and subtract.
+    fwht = insns(hadamard.make_kernel(13, 256))
+    assert {"vmpy.qf32.sf", "vshuffvdd", "vadd.qf32", "vsub.qf32", "vconv.sf.qf32"} <= fwht
+    assert "vmpy.sf.hf" not in fwht
+    assert "vmpy.sf.hf" in insns(hadamard.make_kernel(13, 256, dtype=F16))  # f16 rows widened
 
 
 @needs_llvm

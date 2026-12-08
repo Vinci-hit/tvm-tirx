@@ -32,7 +32,8 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   f16_to_f32 f32_to_f16`` (about two thirds of all ``hvx_vec_*`` calls), the
   shuffle-free ``f16_to_f32_shuff`` / ``f32_to_f16_shuff`` and IEEE half
   ``add_f16 sub_f16 mul_f16 splat_f16``; ``const_vec`` for a vector literal
-  (gather offsets, lane indices, tables);
+  (gather offsets, lane indices, tables) and ``leading_lanes`` for the
+  predicate of the first lanes, any number of them;
 * reductions: ``reduce_sum_f32 reduce_max_f32 lane0``;
 * math: ``exp_f32 inverse_f32 rsqrt_f32 sqrt_f32 log_f32 erf_f32 sincos_f32``
   (+ ``floor_f32 truncate_f32 ceil_f32``) and ``div_f32``, a multiply by the
@@ -45,12 +46,15 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   ``scale_offset_f32`` and ``clamp_f16_f32`` (saturate before narrowing to
   f16); on f16 lanes, 64 per instruction, ``abs_f16 neg_f16 relu_f16 step_f16
   clamp_f16``;
-* lanes: ``deinterleave_f32`` / ``interleave_f32`` (even/odd elements) and
-  ``rotate_f32`` (rope's rotation);
+* lanes: ``deinterleave_f32`` / ``interleave_f32`` (even/odd elements),
+  ``rotate_f32`` (rope's rotation) and ``fwht32_pair`` (the Walsh-Hadamard
+  transform of two vectors at once, on ``W_vshuff_VVR``);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row of
-  any width (the last vector masked), f16 rows computed in f32 if asked;
-  ``store_all`` (one vector everywhere) and ``repeat_row`` (a row's start
-  repeated along it, with unaligned stores);
+  any width (the last vector masked), f16 rows computed in f32 if asked; the
+  map's function may take its position in the row (``index=True``) and the
+  reduction may fold several accumulators in one pass; ``store_all`` (one
+  vector everywhere), ``repeat_row`` (a row's start repeated along it, with
+  unaligned stores) and ``fwht_row`` (the Walsh-Hadamard transform of a row);
 * work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``,
   ``copy_wrapped`` (a tensor read cyclically: ``roll``, a circular ``pad``) and
   ``fill`` (a window written from a tile of one value); the last three are
@@ -85,6 +89,7 @@ from .memory import (
     Rows,
     VBuf,
     _const,
+    _itemsize,
     _shape_of,
     dma,
     is_shared,
@@ -173,6 +178,30 @@ def const_vec(values: Sequence, dtype: str = "int32", name: str | None = None):
                 raise ValueError(f"{v!r} is not representable as {dtype}")
         lanes_ = [IntImm(dtype, int(v)) for v in values]
     return let(Shuffle(lanes_, [IntImm("int32", i) for i in range(count)]), name=name)
+
+
+def leading_lanes(count, dtype: str = "float32"):
+    """The predicate of the first ``count`` lanes of a ``dtype`` vector, ``count`` at run time.
+
+    ``Q_vsetq_R`` cannot say "all the lanes" and ``Q_vsetq2_R`` cannot say
+    "none", and a count that follows from the data (the columns of a row left
+    of an edge) can be both.  So the lane indices are compared with it:
+    ``Q_vcmp_gt_VwVw(V_vsplat_R(count), [0, 1, 2, ...])`` on 4-byte lanes,
+    ``Q_vcmp_gt_VhVh(Vh_vsplat_R(count), ...)`` on 2-byte lanes, the indices
+    being a vector literal.  ``count`` is clamped to ``0 .. lanes`` first (a
+    scalar min and max), so any integer is taken: negative is none.
+    """
+    size = _itemsize(dtype) if dtype in _LITERALS else 0
+    if size not in (2, 4):
+        raise ValueError(f"leading_lanes takes a 2-byte or 4-byte element type, got {dtype}")
+    width = VECTOR_BYTES // size
+    if isinstance(count, int):
+        count = max(0, min(count, width))
+    else:
+        count = T.cast(T.max(T.min(count, width), 0), "int32")
+    if size == 4:
+        return let(H.Q_vcmp_gt_VwVw(H.V_vsplat_R(count), const_vec(range(width), "int32")))
+    return let(H.Q_vcmp_gt_VhVh(H.Vh_vsplat_R(count), const_vec(range(width), "int16")))
 
 
 def to_qf32(a):
@@ -1161,6 +1190,15 @@ class _RowLoop:
             return [(count + 1) // 2, count // 2]
         return [min(count, F32_LANES), max(count - F32_LANES, 0)]
 
+    def first(self, col, half: int):
+        """The row element in lane 0 of ``half`` of the step at ``col``: ``fn``'s ``index``."""
+        if self.mode == "shuffled":
+            raise ValueError(
+                "index=True needs lanes in element order, and f16 rows computed in f32 are "
+                "split into even and odd elements: run fn on the f16 vectors (compute=None)"
+            )
+        return col + F32_LANES * half if self.mode == "natural" else col
+
     def load(self, view: VBuf, col, live: list[int]) -> list:
         """The vectors ``fn`` sees for ``view`` at element ``col``, one per half."""
         if self.mode == "same":
@@ -1203,7 +1241,15 @@ def _results(result, count: int, what: str):
     return results
 
 
-def row_map(fn: Callable, out, ins: Sequence[VBuf], n: int | None = None, *, compute=None):
+def row_map(
+    fn: Callable,
+    out,
+    ins: Sequence[VBuf],
+    n: int | None = None,
+    *,
+    compute=None,
+    index: bool = False,
+):
     """``out[i:i+L] = fn(*[x[i:i+L] for x in ins])`` over one VTCM row, ``L`` lanes at a time.
 
     ``out`` and ``ins`` are 1-D views (``buf[stage][row]``); ``out`` may be a
@@ -1218,6 +1264,10 @@ def row_map(fn: Callable, out, ins: Sequence[VBuf], n: int | None = None, *, com
     rows widened and narrowed around it (``fn`` must be lane-wise then: with
     only f16 rows its halves are the even and odd elements).  Per step:
     ``vload`` x len(ins) (+ conversions), ``fn`` per half, ``vstore`` x len(out).
+
+    ``index=True``: ``fn(i, *vectors)`` also gets the row element that is in
+    lane 0, for a function of the position (a triangle's edge, a ramp).  The
+    lanes must be in element order then, so not f16 rows computed in f32.
     """
     outs = tuple(out) if isinstance(out, (tuple, list)) else (out,)
     n = _row_len(list(outs) + list(ins)) if n is None else n
@@ -1226,10 +1276,13 @@ def row_map(fn: Callable, out, ins: Sequence[VBuf], n: int | None = None, *, com
     def step(col, count):
         live = loop.live(count)
         loaded = [loop.load(x, col, live) for x in ins]
-        halves = [
-            _results(fn(*[x[h] for x in loaded]), len(outs), "outputs") if valid else None
-            for h, valid in enumerate(live)
-        ]
+        halves = []
+        for h, valid in enumerate(live):
+            if not valid:
+                halves.append(None)
+                continue
+            where = (loop.first(col, h),) if index else ()
+            halves.append(_results(fn(*where, *[x[h] for x in loaded]), len(outs), "outputs"))
         for k, view in enumerate(outs):
             loop.store(view, col, [r[k] if r is not None else None for r in halves], count)
 
@@ -1261,41 +1314,53 @@ def row_reduce(
     ``compute`` is as in :func:`row_map`; with ``compute="float32"`` the
     accumulator is f32 and ``fn`` runs twice per 64 f16 elements.
 
+    ``init`` may be a tuple: several accumulators folded in one pass (a sum
+    and a sum of squares).  ``fn`` then gets the tuple and returns one.
+
     Expands to one ``vstore`` of ``init``, a serial loop of ``vload`` x
     (1 + len(ins)), ``fn``, ``vstore`` x (1 + len(outs)), the tail, and a final
-    ``vload``.
+    ``vload``; with ``k`` accumulators, ``k`` of each of their loads and stores.
     """
     n = _row_len(list(ins) + list(outs)) if n is None else n
     loop = _RowLoop(list(ins) + list(outs), n, compute)
     acc_dtype = ins[0].dtype if loop.mode == "same" else "float32"
-    acc = local((lanes(acc_dtype),), acc_dtype, name="acc")
-    lane_bytes = VECTOR_BYTES // acc.lanes
-    acc.vstore(0, init)
+    several = isinstance(init, (tuple, list))
+    inits = tuple(init) if several else (init,)
+    names = [f"acc{k}" for k in range(len(inits))] if several else ["acc"]
+    accs = [local((lanes(acc_dtype),), acc_dtype, name=name) for name in names]
+    lane_bytes = VECTOR_BYTES // lanes(acc_dtype)
+    for acc, value in zip(accs, inits):
+        acc.vstore(0, value)
 
     def step(col, count):
         live = loop.live(count)
         loaded = [loop.load(x, col, live) for x in ins]
-        a = acc.vload(0)
+        state = [acc.vload(0) for acc in accs]
         halves = []
         for h, valid in enumerate(live):
             if not valid:
                 halves.append(None)
                 continue
-            result = fn(a, *[x[h] for x in loaded])
+            result = fn(tuple(state) if several else state[0], *[x[h] for x in loaded])
             if outs:
                 new, *values = _results(result, 1 + len(outs), "(acc, outputs)")
             else:
                 new, values = result, []
-            if valid < acc.lanes:  # lanes past the row keep the old accumulator
-                new = let(H.V_vmux_QVV(H.Q_vsetq_R(valid * lane_bytes), new, a))
-            a = new
+            new = _results(new, len(accs), "accumulators") if several else (new,)
+            if valid < lanes(acc_dtype):  # lanes past the row keep the old accumulator
+                keep = H.Q_vsetq_R(valid * lane_bytes)
+                keep = let(keep) if several else keep  # bound once when it is used twice
+                new = [let(H.V_vmux_QVV(keep, a, old)) for a, old in zip(new, state)]
+            state = list(new)
             halves.append(values)
         for k, view in enumerate(outs):
             loop.store(view, col, [r[k] if r is not None else None for r in halves], count)
-        acc.vstore(0, a)
+        for acc, value in zip(accs, state):
+            acc.vstore(0, value)
 
     loop.run(step)
-    return acc.vload(0)
+    final = tuple(acc.vload(0) for acc in accs)
+    return final if several else final[0]
 
 
 def store_all(view: VBuf, value):
@@ -1381,6 +1446,106 @@ def repeat_row(row: VBuf, n: int, reps: int):
         with T.serial(vectors) as v:
             IRBuilder.name("v", v)
             row.vstoreu(filled + v * row.lanes, row.vload(v * row.lanes))
+
+
+def _fwht_level(a, b, size: int):
+    """One butterfly level of two qf32 vectors at once, between lanes ``size / 4`` apart."""
+    mixed = let(H.W_vshuff_VVR(b, a, size))
+    lo, hi = H.V_lo_W(mixed), H.V_hi_W(mixed)
+    sums = H.Vqf32_vadd_Vqf32Vqf32(lo, hi)
+    diffs = H.Vqf32_vsub_Vqf32Vqf32(lo, hi)
+    back = let(H.W_vshuff_VVR(diffs, sums, size))
+    return let(H.V_lo_W(back)), let(H.V_hi_W(back))
+
+
+def fwht32_pair(a, b, scale):
+    """The Walsh-Hadamard transforms of two f32 vectors, times ``scale``, as qf32.
+
+    ``hvx_fwht32_pair``: lane ``k`` of a result is ``scale * sum_j (-1)**popcount(j & k)
+    x[j]`` over the 32 lanes of its own input (the Hadamard matrix in natural
+    order).  Five butterfly levels, between lanes 1, 2, 4, 8 and 16 apart, and
+    no lane ever meets one of the other vector: a level is
+    ``W_vshuff_VVR(b, a, size)`` with ``size`` = 4, 8, ... 64 bytes, which
+    brings the two partners of every butterfly of both vectors to the same
+    lane of the two halves, one ``Vqf32_vadd`` and one ``Vqf32_vsub`` for all
+    32 of them, and the same shuffle to put the 64 results back.  Two
+    ``Vqf32_vmpy_VsfVsf`` first, then 5 x (2 shuffles, an add, a subtract).
+    """
+    a = let(H.Vqf32_vmpy_VsfVsf(a, scale))
+    b = let(H.Vqf32_vmpy_VsfVsf(b, scale))
+    for size in (4, 8, 16, 32, 64):
+        a, b = _fwht_level(a, b, size)
+    return a, b
+
+
+def fwht_row(dst: VBuf, src: VBuf, n: int | None = None, *, scale: float | None = None):
+    """``dst = scale * H src``: the Walsh-Hadamard transform of one VTCM row.
+
+    ``hvx_fwht_row_f32`` / ``_f16``.  ``n`` (default: the row) is a power of
+    two, at least 32; ``H`` is the ``n x n`` Hadamard matrix in natural order
+    and ``scale`` defaults to ``1 / sqrt(n)``, which makes the transform its
+    own inverse.  ``src`` is an f32 or f16 row and ``dst`` an f32 row.
+
+    The first pass reads ``src`` two vectors at a time: :func:`fwht32_pair`,
+    then their sum and difference (the level between lanes 32 apart) go to
+    ``dst``.  The other ``log2(n) - 6`` levels are between whole vectors of
+    ``dst``, in place, two levels per pass (four loads, eight qf32 additions,
+    four stores) and one last pass of one level when their number is odd.  A
+    row of one vector is transformed as a pair with itself.
+    """
+    n = _row_len([dst, src]) if n is None else n
+    if not isinstance(n, int) or n < F32_LANES or n & (n - 1):
+        raise ValueError(
+            f"fwht_row takes a power of two of at least {F32_LANES} elements, got {n!r}"
+        )
+    if dst.dtype != "float32" or src.dtype not in ("float32", "float16"):
+        raise TypeError(
+            f"fwht_row transforms float32 or float16 rows into float32 rows, got {src.dtype} "
+            f"-> {dst.dtype}"
+        )
+    factor = splat_f32(1.0 / math.sqrt(n) if scale is None else scale)
+    vectors = n // F32_LANES
+    if vectors == 1:
+        v = src.vload(0) if src.dtype == "float32" else f16_to_f32(src.vload(0))[0]
+        dst.vstore(0, H.Vsf_equals_Vqf32(fwht32_pair(v, v, factor)[0]))
+        return
+    with T.serial(vectors // 2) as p:
+        IRBuilder.name("p", p)
+        at = 2 * F32_LANES * p
+        if src.dtype == "float32":
+            a, b = src.vload(at), src.vload(at + F32_LANES)
+        else:
+            a, b = f16_to_f32(src.vload(at))
+        a, b = fwht32_pair(a, b, factor)
+        dst.vstore(at, H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vqf32(a, b)))
+        dst.vstore(at + F32_LANES, H.Vsf_equals_Vqf32(H.Vqf32_vsub_Vqf32Vqf32(a, b)))
+    span = 2  # vectors between the partners of the next level
+    while 2 * span < vectors:
+        with T.serial(vectors // (4 * span)) as g:
+            IRBuilder.name("g", g)
+            with T.serial(span) as j:
+                IRBuilder.name("j", j)
+                at = [F32_LANES * (4 * span * g + j + k * span) for k in range(4)]
+                a0, a1, a2, a3 = (dst.vload(c) for c in at)
+                t0 = let(H.Vqf32_vadd_VsfVsf(a0, a1))
+                t1 = let(H.Vqf32_vsub_VsfVsf(a0, a1))
+                t2 = let(H.Vqf32_vadd_VsfVsf(a2, a3))
+                t3 = let(H.Vqf32_vsub_VsfVsf(a2, a3))
+                dst.vstore(at[0], H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vqf32(t0, t2)))
+                dst.vstore(at[1], H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vqf32(t1, t3)))
+                dst.vstore(at[2], H.Vsf_equals_Vqf32(H.Vqf32_vsub_Vqf32Vqf32(t0, t2)))
+                dst.vstore(at[3], H.Vsf_equals_Vqf32(H.Vqf32_vsub_Vqf32Vqf32(t1, t3)))
+        span *= 4
+    if span < vectors:
+        with T.serial(vectors // (2 * span)) as g:
+            IRBuilder.name("g", g)
+            with T.serial(span) as j:
+                IRBuilder.name("j", j)
+                low = F32_LANES * (2 * span * g + j)
+                high = low + F32_LANES * span
+                u, v = dst.vload(low), dst.vload(high)
+                dst.vstore(low, add_f32(u, v))
+                dst.vstore(high, sub_f32(u, v))
 
 
 # ---------------------------------------------------------------------------
@@ -1651,6 +1816,8 @@ __all__ = [
     "fill",
     "floor_f32",
     "from_qf32",
+    "fwht32_pair",
+    "fwht_row",
     "gelu_erf_f32",
     "gelu_f32",
     "gelu_quick_f32",
@@ -1660,6 +1827,7 @@ __all__ = [
     "inverse_f32",
     "inverse_f32_guard",
     "lane0",
+    "leading_lanes",
     "leaky_relu_f32",
     "let",
     "log_f32",
