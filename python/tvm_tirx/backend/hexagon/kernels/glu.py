@@ -134,14 +134,23 @@ def make_kernel(
     if swapped and not halves:
         raise ValueError("swapped exchanges the halves of a row: it needs halves=True")
     fn, compute_in = vector_function(spec, (dtype,), params)
+    row = hxl.Tensor((rows, cols), dtype)
+    if halves:
+        tensors = {"XG": hxl.Tensor((rows, 2 * cols), dtype), "Y": row}
+    else:
+        tensors = {"X": row, "G": row, "Y": row}
 
-    def body(x_rows, g_rows, Y):
-        """The stream; ``x_rows(blocks)`` / ``g_rows(blocks)`` give the two load sources."""
+    def glu(Y, X=None, G=None, XG=None):
         hxl.device_entry(workers=workers)
         blocks = hi.row_blocks(rows, block)
         x_slots = hxl.vtcm((block, cols), dtype, stages=2, name="x")
         g_slots = hxl.vtcm((block, cols), dtype, stages=2, name="g")
         y_slots = hxl.vtcm((block, cols), dtype, stages=2, name="y")
+        if halves:  # two column windows of one tensor
+            x0, g0 = (cols, 0) if swapped else (0, cols)
+            x_rows, g_rows = blocks.of(XG, cols=(x0, cols)), blocks.of(XG, cols=(g0, cols))
+        else:
+            x_rows, g_rows = blocks.of(X), blocks.of(G)
 
         def compute(t, ins, outs):
             with hxl.serial(blocks.nrows(t)) as r:
@@ -149,33 +158,12 @@ def make_kernel(
 
         hxl.stream(
             blocks.count,
-            loads=[(x_slots, x_rows(blocks)), (g_slots, g_rows(blocks))],
+            loads=[(x_slots, x_rows), (g_slots, g_rows)],
             stores=[(y_slots, blocks.of(Y))],
             compute=compute,
         )
 
-    if halves:
-        x0, g0 = (cols, 0) if swapped else (0, cols)
-
-        @hxl.kernel()
-        def glu(XG: hxl.Tensor((rows, 2 * cols), dtype), Y: hxl.Tensor((rows, cols), dtype)):
-            body(
-                lambda blocks: blocks.of(XG, cols=(x0, cols)),
-                lambda blocks: blocks.of(XG, cols=(g0, cols)),
-                Y,
-            )
-
-        return glu
-
-    @hxl.kernel()
-    def glu(
-        X: hxl.Tensor((rows, cols), dtype),
-        G: hxl.Tensor((rows, cols), dtype),
-        Y: hxl.Tensor((rows, cols), dtype),
-    ):
-        body(lambda blocks: blocks.of(X), lambda blocks: blocks.of(G), Y)
-
-    return glu
+    return hxl.kernel(operands=tensors)(glu)
 
 
 def reference(op: str, params=(), *, swapped: bool = False):

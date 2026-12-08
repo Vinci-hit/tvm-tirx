@@ -206,16 +206,26 @@ def _declare_param(name, annotation):
     return I.arg_(name, annotation)
 
 
-def kernel(*, target: str = DEFAULT_TARGET, check_ir: bool = True):
+def kernel(*, target: str = DEFAULT_TARGET, check_ir: bool = True, operands: dict | None = None):
     """Trace a function with one ``hxl.device_entry`` into a Hexagon kernel.
 
     Parameter annotations are the ABI: ``hxl.Tensor((rows, cols), "float32")``
     for DDR tensors, a dtype string for scalars.  ``check_ir`` runs the
     hexagon-lite IR contract (:mod:`.contract`) on the traced function.
+
+    ``operands`` gives the ABI as a dict instead, name to annotation in ABI
+    order, for a kernel whose operands depend on how it is made (an optional
+    weight, one input or two).  The function is then called with them by
+    name, so it can give the optional ones a default of ``None``.
     """
 
     def decorator(fn):
-        sig = inspect.signature(fn)
+        if operands is None:
+            declared = {
+                name: param.annotation for name, param in inspect.signature(fn).parameters.items()
+            }
+        else:
+            declared = dict(operands)
         params = {}
         previous_trace = getattr(_TLS, "trace", None)
         previous_session = getattr(_TLS, "session", None)
@@ -232,17 +242,18 @@ def kernel(*, target: str = DEFAULT_TARGET, check_ir: bool = True):
                 with I.function_():
                     I.func_name_(fn.__name__)
                     I.func_attr({"global_symbol": fn.__name__})
-                    args = []
-                    for pname, param in sig.parameters.items():
-                        if param.annotation is inspect.Parameter.empty:
+                    for pname, annotation in declared.items():
+                        if annotation is inspect.Parameter.empty:
                             raise TypeError(f"kernel parameter {pname!r} needs an annotation")
-                        params[pname] = value = _declare_param(pname, param.annotation)
-                        args.append(value)
+                        params[pname] = _declare_param(pname, annotation)
                     context = _TraceContext(fn.__name__, params, ib, target)
                     _TLS.trace = context
                     with tracer:
                         try:
-                            fn(*args)
+                            if operands is None:
+                                fn(*params.values())
+                            else:
+                                fn(**params)
                         except BaseException:
                             if context.entry is not None:
                                 context.entry.close(*sys.exc_info())

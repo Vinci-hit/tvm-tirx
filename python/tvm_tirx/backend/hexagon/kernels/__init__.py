@@ -17,6 +17,7 @@
 """ggml-hexagon operators rewritten in hexagon-lite (:mod:`tvm_tirx.backend.hexagon.lite`).
 
 Each module has ``make_kernel(...)`` (returns an ``hxl.Kernel``), a numpy
-``reference(**inputs)`` and ``inputs(...)``, so ``kernel.check(inputs(...),
-reference)`` runs the correctness harness on it.
+reference (``reference(**inputs)``, or ``reference(options)`` that returns one
+for a kernel made with options) and ``inputs(...)``, so
+``kernel.check(inputs(...), reference)`` runs the correctness harness on it.
 """

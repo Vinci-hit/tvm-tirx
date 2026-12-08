@@ -28,7 +28,8 @@ traced PTX-level DSL TIRx kernels are written in.  Same three layers::
 2. **Three primitive families**, only for what the ISA has no word for:
 
    entry
-       ``@hxl.kernel``, ``hxl.device_entry(workers=6)``, ``hxl.worker_id()``,
+       ``@hxl.kernel`` (``operands=`` when the tensors depend on how the
+       kernel is made), ``hxl.device_entry(workers=6)``, ``hxl.worker_id()``,
        ``hxl.num_workers()``, ``hxl.barrier()``, ``hxl.leader()``,
        ``hxl.parallel(n)``: the team of HVX hardware threads (llama.cpp's
        ``work_queue_run``), what one of them does for all, and a loop they

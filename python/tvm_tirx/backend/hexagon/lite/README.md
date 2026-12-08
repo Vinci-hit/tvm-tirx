@@ -99,7 +99,11 @@ HMX. `with hxl.parallel(n) as i:` shares a loop: each worker runs a contiguous c
 of the iterations (an OpenMP `for` inside the region, llama.cpp's range from `ith` /
 `nth`), with no barrier at the end. For one worker both are plain code. A barrier or
 a shared loop inside `hxl.leader()` is rejected when the kernel is traced: the rest
-of the team never gets there.
+of the team never gets there. A kernel's ABI is its function's annotated parameters.
+When the tensors depend on how the kernel is made (an optional weight, one input or
+two), `hxl.kernel(operands={"X": hxl.Tensor(...), ...})(fn)` gives the ABI as a dict,
+in ABI order, and calls `fn` with the tensors by name, so `fn` can give the optional
+ones a default of `None`.
 
 **memory.** `hxl.vtcm((block, cols), "float32", stages=2)` gives a buffer with a
 leading stage axis; `buf[s]` is one stage, `buf[s][r]` one row. Each row is padded
@@ -253,7 +257,11 @@ between race on it. The harness reports each of these mistakes:
 - constants and lanes: `splat_f32 zero lane0`, and `const_vec(values, dtype)`, a
   vector literal: one value per lane, known when the kernel is traced (the offsets of
   a gather, rope's frequencies, a lookup table). No instruction: the compiler puts the
-  128 bytes into the object's constant data, like llama.cpp's `static const` tables
+  128 bytes into the object's constant data, like llama.cpp's `static const` tables.
+  `leading_lanes(count, dtype)` is the predicate of the first `count` lanes for a
+  count that is a run-time value: a splat and a compare with the lane numbers, right
+  for none of the lanes, some or all (`Q_vsetq_R` cannot say "all", `Q_vsetq2_R`
+  cannot say "none")
 - f16 <-> f32: `f16_to_f32 f32_to_f16` (element order) and
   `f16_to_f32_shuff f32_to_f16_shuff` (even and odd elements, no shuffle instruction:
   right whenever the computation in between is lane-wise)
@@ -271,7 +279,9 @@ between race on it. The harness reports each of these mistakes:
   scalar argument (a bound, a slope, a scale) is a Python float or a float32 scalar
   parameter of the kernel
 - lanes: `deinterleave_f32` / `interleave_f32` (even and odd elements of 64, one
-  `vdeal` / `vshuff` of words) and `rotate_f32(x0, x1, c, s)` (rope's rotation)
+  `vdeal` / `vshuff` of words), `rotate_f32(x0, x1, c, s)` (rope's rotation) and
+  `fwht32_pair(a, b, scale)` (the Walsh-Hadamard transform of two vectors at once:
+  five levels of two `W_vshuff_VVR`, a qf32 add and a subtract)
 - rows: `row_map(fn, out, ins)` and `row_reduce(fn, init, ins, outs=())` loop over the
   vectors of one VTCM row of any width. The last, partial vector is computed whole
   (its lanes past the row hold padding) and stored masked; in a reduction those lanes
@@ -279,10 +289,14 @@ between race on it. The harness reports each of these mistakes:
   exact, whatever its neutral element. `compute="float32"` lets `fn` see f32 vectors
   for f16 rows: with only f16 rows the halves are the even and odd elements (no
   shuffle), next to f32 rows they are elements 0-31 and 32-63.
+  `row_map(..., index=True)` calls `fn(i, *vectors)` with the row element that is in
+  lane 0, for a function of the position; `row_reduce` with a tuple for `init` folds
+  several accumulators in one pass (`fn` gets the tuple and returns one).
   `store_all(view, v)` stores one vector everywhere in a VTCM view (llama.cpp's
-  `hvx_splat_a`: the tile of a fill), and `repeat_row(row, n, reps)` repeats a row's
+  `hvx_splat_a`: the tile of a fill), `repeat_row(row, n, reps)` repeats a row's
   first `n` elements along it with unaligned stores (`repeat_pitch(n, reps, dtype)`
-  is the row length that takes)
+  is the row length that takes), and `fwht_row(dst, src)` is the Walsh-Hadamard
+  transform of a row of a power of two of elements
 - work: `split(n)`, `row_blocks(rows, block)`; `blocks.of(tensor, cols=)` is the
   window of block `t`, all columns or a column window (one half of a GLU's rows)
 - copies: `copy_shared(dst, src)` (worker 0 copies into shared VTCM, the team waits
@@ -546,15 +560,118 @@ absolute; over twelve decades, `sqrt` is within 5e-7 and `log` within 1e-6 relat
 | a column window that leaves the row | rejected when traced if the column is static; else `out_of_bounds` on the last row, and the run goes on |
 | the wrong number of parameters for an op | rejected when the kernel is made |
 
+## Whole rows: norms, triangles, the Hadamard transform
+
+The rest of `unary-ops.c` is not a function of one element: each of these needs the
+row as a whole. Each is still the unary stream with another row function, and the
+row function is built from the row loops.
+
+**Norms: a reduction, then a map.** Every normalisation is two numbers per row and
+`y = (x - offset) * scale`. So a kind is a row of `NORMS` in `kernels.norm`: the
+function that reduces a VTCM row to the two numbers, and the numpy reference.
+
+```python
+def _rms_stat(x_row, n, eps):
+    squares = hi.row_reduce(
+        lambda acc, v: hi.mac_qf32(acc, v, v), hi.zero(), [x_row], compute="float32"
+    )
+    mean = hi.mul_f32(hi.reduce_sum_f32(hi.from_qf32(squares)), hi.splat_f32(1.0 / n))
+    return hi.rsqrt_f32(hi.add_f32(mean, hi.splat_f32(eps))), None  # scale, no offset
+
+NORMS = {"rms_norm": Norm(_rms_stat, _rms_ref), "norm": ..., "l2_norm": ...}
+```
+
+What llama.cpp fuses behind the RMS norm is a tail of the map, chosen when the
+kernel is made: `weight=` (`* W`: one weight row kept in shared VTCM, a few rows
+that repeat, or a row per row streamed with `X`), `add=True` (`+ B`, a residual),
+`glu=` (`Y = act(Z) * (norm(X) * W)`, with any parameterless row of `GLU`) and
+`scale=` (a `ggml_scale` behind the norm: one multiply per row, none per vector).
+`norm.make_kernel(rows, cols)` is `rms_norm_mul`; `add=True` and `glu="swiglu"` make
+`rms_norm_mul_add` and `rms_norm_mul_glu`, and the same tails work behind `norm` and
+`l2_norm`. `X`, `W`, `B`, `Z` and `Y` are each f32 or f16. llama.cpp has a row
+function per combination of types (4, 8 and 16 for the three RMS ops, and as many
+again for its wide-row mode) and runs the GLU as a second pass over the output; here
+the types are arguments of one loop, the tail is one pass, and the kernel's tensors
+are an `operands=` dict.
+
+HVX instructions per f32 vector, besides the loads and stores; the scale itself (the
+lane reduction and `rsqrt_f32`) is about 40 more per row:
+
+| Kernel | Reduction | Map |
+| --- | --- | --- |
+| `rms_norm`, `l2_norm` | 2: multiply, add | 2: multiply, convert |
+| `rms_norm_mul` | 2 | 4 |
+| `rms_norm_mul_add` | 2 | 6 |
+| `norm` | 1 for the sum, then 4 for the centred squares | 4 |
+| `norm_one_pass` | 3: the sum and the sum of squares in one fold | 4 |
+
+The layer norm is in the table twice. `norm` takes the variance about the mean, in a
+second pass over the row, as ggml's CPU op does. `norm_one_pass` is llama.cpp's
+Hexagon row function: `var = mean(x^2) - mean(x)^2` from one pass with two
+accumulators. That difference cancels when the mean is large against the spread.
+The largest error of `y` on 96 random rows of 256 and 2048 elements with a spread
+of 1, in the harness (which computes qf32 as IEEE f32):
+
+| Mean of the row | `norm` | `norm_one_pass` |
+| --- | --- | --- |
+| 0 | 7e-7 | 7e-7 |
+| 10 | 1.4e-6 | 4.5e-5 |
+| 100 | 1.3e-5 | 6.3e-3 |
+| 1000 | 1.2e-4 | 0.38 |
+
+**tri: a function of the position.** `Y` is `X` with zeros outside one triangle: row
+`r` keeps the columns on one side of an edge that moves with the row. With
+`index=True` the vector function knows where its vector lies, and
+`hi.leading_lanes` is the predicate of the lanes left of the edge:
+
+```python
+def keep(column, v):                               # "lower": the left side stays
+    left = hi.leading_lanes(edge - column, dtype)  # a splat and a compare
+    return H.V_vmux_QVV(left, v, H.V_vzero())
+
+hi.row_map(keep, y[r], [x[r]], index=True)
+```
+
+Three instructions for a vector on either side of the edge or across it. llama.cpp's
+row function branches three ways per vector (copy, zero, or `Q_vsetq_R` and a mux):
+`Q_vsetq_R` counts bytes modulo the vector, so it has no way to say "all 32 lanes".
+The mux moves bits, so f16 rows run on 64 lanes with no conversion (llama.cpp's
+`tri` takes f32 only). A stack of matrices takes `height=`.
+
+**hadamard: the levels of a transform.** A `MUL_MAT` by a matrix that is hinted to
+be a Hadamard matrix is the fast Walsh-Hadamard transform of each row, `H x /
+sqrt(n)`. `hi.fwht_row(dst, src)` is the row function. The five levels inside a
+vector are `hi.fwht32_pair`: one `W_vshuff_VVR` brings the two partners of every
+butterfly of two vectors to the same lane of the two halves, a qf32 add and a
+subtract do the 32 butterflies of the level, and the same shuffle puts the 64
+results back. The sum and difference of the two vectors is the sixth level, and the
+levels beyond are additions between whole vectors of the output row in VTCM, two
+levels a pass. 26 instructions take 64 elements through six levels; every two levels
+more are 3 per vector. Rows are a power of two of at least 32 elements, f32 or f16,
+and the result is f32.
+
+| Mistake | Finding |
+| --- | --- |
+| a norm with no `eps` in its scale | `mismatch` on a row whose mean square is far below `eps`; the other rows pass |
+| the mean over the padded row (128 for 100 elements) | `mismatch` |
+| a layer norm that never subtracts the mean | `mismatch` |
+| the one-pass variance on rows far from zero | `mismatch` |
+| `tri` with the diagonal on the wrong side, or the edge of a stack running on into the next matrix | `mismatch` at the first such element |
+| `tri` with `Q_vsetq_R` for the lanes left of the edge | `mismatch` in the first row with a whole vector left of it (32 lanes read as none) |
+| a Hadamard level with the operands of `W_vshuff_VVR` exchanged (the low half is its second) | `mismatch` |
+| a Hadamard row that is not a power of two, weight rows that do not repeat evenly, an add and a GLU together | rejected when the kernel is made |
+
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
 `make_kernel`, `reference` and `inputs`, for rows of any width: `norm`
-(rms_norm_mul; `X`/`Y` and `W` each f32 or f16), `elementwise` (the 21 unary ops
-of the table above, from `cpy` and `neg` to the three GELUs, with their parameters
-and an optional fused scale and bias, for f32 or f16 rows and a change of type;
-binary add/sub/mul/div with broadcast), `glu` (the eight gated units, from two
-tensors or the halves of one), `softmax`
+(`rms_norm`, `norm` and `l2_norm` with an optional weight, residual, GLU and scale
+behind them; every operand f32 or f16), `tri` (the four triangles of a matrix or a
+stack of them, f32 or f16), `hadamard` (the fast transform of each row),
+`elementwise` (the 21 unary ops of the table above, from `cpy` and `neg` to the three
+GELUs, with their parameters and an optional fused scale and bias, for f32 or f16
+rows and a change of type; binary add/sub/mul/div with broadcast), `glu` (the eight
+gated units, from two tensors or the halves of one), `softmax`
 (scale, optional f32 or f16 mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
 pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
 that HVX dequantizes chunk by chunk under the previous HMX job; worker 0 drives HMX
@@ -599,9 +716,9 @@ than a few vectors (llama.cpp's lookup tables: `const_vec` is one vector).
 
 Of the element-wise family: llama.cpp's sigmoid on f16 lanes
 (`hvx_vec_fast_sigmoid_f16`, 64 elements per instruction; here f16 rows of `sigmoid`,
-`silu`, `tanh`, the GELUs and the GLUs go through f32), the other row functions of
-`unary-ops.c` (`norm`, `l2_norm`, `rms_norm` without the multiply or with an add or a
-GLU fused, `hadamard`, `tri`), binary ops on rows of two types, and op parameters
+`silu`, `tanh`, the GELUs and the GLUs go through f32), llama.cpp's second mode for
+rows too long for VTCM (the unary ops, the norms and `tri` then pass a row in column
+tiles, the norms twice), binary ops on rows of two types, and op parameters
 that are run-time values (the idioms take a scalar of the kernel; the kernel makers
 bake Python floats in). `sqrt_f32(0)` is NaN in the harness, whose qf32 is IEEE
 float (an intermediate of the Newton steps overflows): the idioms are stated for the
