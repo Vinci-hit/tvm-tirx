@@ -28,10 +28,11 @@ of a token), ``Pos`` one position per token.  Pair ``i`` of a row turns by
 
 Like llama.cpp, a worker computes the token's ``[cos | sin]`` cache once per
 token, 32 pairs per ``sincos``, then rotates every head of the token with it;
-tokens stream through VTCM, ``n_heads`` rows at a time.  The frequencies
-(``Freq``, ``d/2`` floats) come from the host, like ggml's optional
-``freq_factors``: hexagon-lite has no constant tables yet.  YaRN scaling,
-partial rotation and M-RoPE are not covered.
+tokens stream through VTCM, ``n_heads`` rows at a time.  The frequencies are
+constants of the kernel: ``d/64`` vector literals (``hi.const_vec``), which the
+compiler keeps in the object's constant data like llama.cpp's static tables.
+A model's own frequencies (ggml's ``freq_factors`` already multiplied in) go
+in as ``freq``.  YaRN scaling, partial rotation and M-RoPE are not covered.
 """
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
@@ -50,11 +51,13 @@ def make_kernel(
     d: int,
     *,
     mode: str = "normal",
+    freq=None,
     workers: int = 6,
     shared_cache: bool = False,
 ):
     """``Y = rope(X, Pos)`` for ``n_tokens`` tokens of ``n_heads`` heads of size ``d``.
 
+    ``freq`` is the ``d/2`` frequencies, by default :func:`frequencies`.
     ``shared_cache=True`` plants a bug: one cos/sin cache for the whole team
     (allocated before ``device_entry``), which the harness reports as a race.
     """
@@ -63,32 +66,36 @@ def make_kernel(
     if d % 64:
         raise ValueError(f"d={d} must be a multiple of 64 (32 pairs per vector)")
     blocks, half = d // 64, d // 2
+    freq = frequencies(d) if freq is None else np.asarray(freq, np.float32)
+    if freq.shape != (half,):
+        raise ValueError(f"rope of d={d} takes {half} frequencies, got {freq.shape}")
 
     @hxl.kernel()
     def rope(
         X: hxl.Tensor((n_tokens * n_heads, d), "float32"),
         Pos: hxl.Tensor((n_tokens,), "int32"),
-        Freq: hxl.Tensor((half,), "float32"),
         Y: hxl.Tensor((n_tokens * n_heads, d), "float32"),
     ):
         pos = hxl.vtcm((n_tokens,), "int32", name="pos")  # shared by the team
-        freq = hxl.vtcm((half,), "float32", name="freq")
         if shared_cache:
             cache = hxl.vtcm((blocks, 64), "float32", name="cache")
         hxl.device_entry(workers=workers)
         hi.copy_shared(hxl.rows(pos), hxl.rows(Pos))
-        hi.copy_shared(hxl.rows(freq), hxl.rows(Freq))
         x_slots = hxl.vtcm((n_heads, d), "float32", stages=2, name="x")
         y_slots = hxl.vtcm((n_heads, d), "float32", stages=2, name="y")
         if not shared_cache:
             cache = hxl.vtcm((blocks, 64), "float32", name="cache")  # per block [cos | sin]
+        table = [  # 32 frequencies per vector literal
+            hi.const_vec(freq[32 * b : 32 * b + 32].tolist(), "float32", name=f"freq{b}")
+            for b in range(blocks)
+        ]
         begin, count = hi.split(n_tokens)
 
         def compute(t, ins, outs):
             (x,), (y,) = ins, outs
             p = hi.splat_f32(hxl.Cast("float32", pos.load(begin + t)))
             for b in range(blocks):  # this token's cos/sin, 32 pairs at a time
-                c, s = hi.sincos_f32(hi.mul_f32(p, freq.vload(32 * b)))
+                c, s = hi.sincos_f32(hi.mul_f32(p, table[b]))
                 cache.vstore(b, 0, c)
                 cache.vstore(b, 32, s)
             with hxl.serial(n_heads) as h:
@@ -126,16 +133,16 @@ def inputs(n_tokens: int, n_heads: int, d: int, *, max_pos: int = 512, seed: int
     return {
         "X": x,
         "Pos": rng.integers(0, max_pos, n_tokens).astype(np.int32),
-        "Freq": frequencies(d),
         "Y": np.zeros_like(x),
     }
 
 
-def reference(X, Pos, Freq, *, mode: str, **_):
+def reference(X, Pos, *, mode: str, freq=None, **_):
     """Exact rotation in float64 (``cos`` / ``sin`` of ``pos * freq``)."""
     n_tokens, d = Pos.shape[0], X.shape[1]
     x = X.reshape(n_tokens, -1, d).astype(np.float64)
-    theta = Pos.astype(np.float64)[:, None, None] * Freq.astype(np.float64)[None, None, :]
+    freq = frequencies(d) if freq is None else np.asarray(freq, np.float32)
+    theta = Pos.astype(np.float64)[:, None, None] * freq.astype(np.float64)[None, None, :]
     c, s = np.cos(theta), np.sin(theta)
     pairs = (
         (slice(0, None, 2), slice(1, None, 2))

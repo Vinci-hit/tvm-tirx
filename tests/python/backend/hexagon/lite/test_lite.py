@@ -27,6 +27,7 @@ from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 F32 = "float32"
 F16 = "float16"
+I32 = "int32"  # a scalar parameter's annotation is its dtype
 
 
 def kinds(report):
@@ -74,6 +75,29 @@ def test_contract_allows_ddr_addresses_for_dma():
         hi.copy(hxl.rows(Y, 0, 4), hxl.rows(buf, 0, 4))
 
     assert hxl.inspect_contract(ok.func) == []
+
+
+def _region(view):
+    return hxl.reinterpret(view, ty="int32")
+
+
+@pytest.mark.parametrize("what", ["region", "destination", "scatter"])
+def test_contract_rejects_a_gather_or_scatter_outside_vtcm(what):
+    kind = "scatter_not_vtcm" if what == "scatter" else "gather_not_vtcm"
+    with pytest.raises(hxl.ContractError, match=rf"{kind}.* X \(global\)"):
+
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((32, 32), F32)):
+            hxl.device_entry(workers=1)
+            buf = hxl.vtcm((32, 32), F32)
+            offsets = hi.const_vec(range(0, 128, 4))
+            ddr, vtcm = hxl.address_of(X[0, 0]), buf.ptr(0, 0)
+            if what == "region":
+                hxl.hvx.vgather_ARMVw(vtcm, _region(ddr), 127, offsets)
+            elif what == "destination":
+                hxl.hvx.vgather_ARMVw(ddr, _region(vtcm), 127, offsets)
+            else:
+                hxl.hvx.vscatter_RMVwV(_region(ddr), 127, offsets, hi.zero())
 
 
 def test_string_annotations_get_a_clear_error():
@@ -1218,6 +1242,303 @@ def test_planted_team_hmx_bug_is_caught(bug, expected):
     report = team_chain_check(bug)
     assert report.verdict == "error", report.format()
     assert expected <= kinds(report), report.format()
+
+
+# -- vector literals, VTCM pitch, run-time row widths, vgather ---------------------------
+
+
+def test_const_vec_is_a_vector_literal():
+    rng = np.random.default_rng(5)
+    want = {
+        "A": rng.integers(-(2**31), 2**31, 32).astype(np.int32),
+        "B": rng.integers(-(2**15), 2**15, 64).astype(np.int16),
+        "C": rng.standard_normal(32).astype(np.float32),
+        "D": rng.integers(0, 256, 128).astype(np.uint8),
+    }
+
+    @hxl.kernel()
+    def k(
+        A: hxl.Tensor((32,), "int32"),
+        B: hxl.Tensor((64,), "int16"),
+        C: hxl.Tensor((32,), F32),
+        D: hxl.Tensor((128,), "uint8"),
+    ):
+        hxl.device_entry(workers=1)
+        for out, values in zip((A, B, C, D), want.values()):
+            dtype = str(values.dtype)
+            buf = hxl.vtcm((values.size,), dtype)
+            buf.vstore(0, hi.const_vec(values.tolist(), dtype))
+            hi.copy(hxl.rows(out), hxl.rows(buf))
+
+    assert "T.hvx." not in k.func.script()  # constant data, not instructions
+    data = {name: np.zeros_like(values) for name, values in want.items()}
+    assert k.check(data, want, rtol=0, atol=0).verdict == "clean"
+
+
+@pytest.mark.parametrize(
+    "values, dtype, message",
+    [
+        (range(31), "int32", "32 lanes, got 31 values"),
+        (range(64), "int32", "32 lanes, got 64 values"),
+        (range(32), "int32x32", "scalar element type"),
+        (range(16), "int64", "scalar element type"),
+        ([True] * 128, "bool", "scalar element type"),
+        ([0.0] * 128, "float8", "scalar element type"),
+        ([40000] * 64, "int16", "40000 is not representable as int16"),
+        ([-1] * 64, "uint16", "-1 is not representable as uint16"),
+        ([0.5] * 32, "int32", "0.5 is not representable as int32"),
+    ],
+)
+def test_const_vec_checks_its_lanes(values, dtype, message):
+    with pytest.raises(ValueError, match=message):
+
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((32,), F32)):
+            hxl.device_entry(workers=1)
+            hi.const_vec(values, dtype)
+
+
+def test_vtcm_pitch_replaces_the_padding():
+    seen = {}
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((4, 10), F32)):
+        hxl.device_entry(workers=1)
+        seen["buf"] = buf = hxl.vtcm((4, 10), F32, stages=2, pitch=11)
+        seen["rows"] = hxl.rows(buf[1], 0, 4)
+
+    buf, rows = seen["buf"], seen["rows"]
+    assert buf.shape == (2, 4, 10) and buf.pitch == 11
+    assert tuple(int(d) for d in buf.tensor.ty.shape) == (2, 4, 11)
+    assert (rows.width, rows.pitch, rows.row_bytes, rows.pitch_bytes) == (10, 11, 40, 44)
+    assert k.session.vtcm_bytes() == 384  # 2 * 4 * 11 * 4 bytes, rounded up to vectors
+
+    def trace(shape, pitch, use=lambda buf: None):
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((4, 10), F32)):
+            hxl.device_entry(workers=1)
+            use(hxl.vtcm(shape, F32, pitch=pitch))
+
+    with pytest.raises(ValueError, match="pitch must be an int >= the row width 10"):
+        trace((4, 10), 9)
+    with pytest.raises(ValueError, match="needs two axes"):
+        trace((10,), 11)
+    # Rows that are not whole vectors apart: for DMA and gathers, not for vmem.
+    with pytest.raises(ValueError, match="not vector aligned"):
+        trace((4, 10), 11, lambda buf: buf.vload(1, 0))
+
+
+def test_dma_takes_run_time_row_widths():
+    # Column blocks of 4, 4 and 2: the width of the last one is a run-time value, and
+    # the two sides of a descriptor agree on it as an expression.
+    @hxl.kernel()
+    def k(X: hxl.Tensor((3, 10), F32), Y: hxl.Tensor((3, 10), F32)):
+        hxl.device_entry(workers=1)
+        buf = hxl.vtcm((3, 4), F32)
+        with hxl.serial(3) as b:
+            here = hxl.rows(buf, 0, 3, cols=(0, hxl.min(4, 10 - 4 * b)))
+            hi.copy(here, hxl.rows(X, 0, 3, cols=(4 * b, hxl.min(4, 10 - 4 * b))))
+            hi.copy(hxl.rows(Y, 0, 3, cols=(4 * b, hxl.min(4, 10 - 4 * b))), here)
+
+    x = np.arange(30, dtype=np.float32).reshape(3, 10)
+    report = k.check({"X": x, "Y": np.zeros_like(x)}, {"Y": x}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+    def trace(dst_width, src_width):
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((3, 10), F32), N: I32):
+            hxl.device_entry(workers=1)
+            buf = hxl.vtcm((3, 8), F32)
+            hxl.dma(
+                hxl.rows(buf, 0, 3, cols=(0, dst_width(N))),
+                hxl.rows(X, 0, 3, cols=(0, src_width(N))),
+            )
+
+    with pytest.raises(ValueError, match="row size mismatch"):
+        trace(lambda n: hxl.min(4, n), lambda n: hxl.min(8, n))
+    with pytest.raises(ValueError, match="row size mismatch"):
+        trace(lambda n: 4, lambda n: hxl.min(4, n))
+    # A static width is checked against the row: X has 10 columns.
+    with pytest.raises(ValueError, match=r"1\.\.10 elements of a row, got 11"):
+        trace(lambda n: 11, lambda n: 11)
+    with pytest.raises(ValueError, match="elements of a row, got 0"):
+        trace(lambda n: 0, lambda n: 0)
+
+
+REVERSE_BUGS = {
+    None: "correct",
+    "no_release": "DMA reads the gathered rows without scatter_release",
+    "element_offsets": "offsets count elements, not bytes",
+    "short_region": "the region stops at half of the row",
+}
+
+
+REVERSE_LANES = {"int32": 32, "int16": 64}
+
+
+def make_reverse_kernel(dtype="int32", bug=None, rows=3):
+    """``Y[r, i] = X[r, L - 1 - i]``: one gather per row, with one constant offsets vector."""
+    lanes = REVERSE_LANES[dtype]
+    size = 128 // lanes
+
+    @hxl.kernel()
+    def reverse(X: hxl.Tensor((rows, lanes), dtype), Y: hxl.Tensor((rows, lanes), dtype)):
+        hxl.device_entry(workers=1)
+        src = hxl.vtcm((rows, lanes), dtype, name="src")
+        out = hxl.vtcm((rows, lanes), dtype, name="out")
+        hi.copy(hxl.rows(src, 0, rows), hxl.rows(X, 0, rows))
+        unit = 1 if bug == "element_offsets" else size
+        offsets = [(lanes - 1 - i) * unit for i in range(lanes)]
+        back = hi.const_vec(offsets, f"int{8 * size}", name="back")
+        with hxl.serial(rows) as r:
+            width = lanes // 2 if bug == "short_region" else lanes
+            out.vgather(r, 0, hxl.rows(src, r, 1, cols=(0, width)), back)
+        if bug != "no_release":
+            hxl.hexagon.scatter_release(out.ptr(0, 0))
+        hi.copy(hxl.rows(Y, 0, rows), hxl.rows(out, 0, rows))
+
+    return reverse
+
+
+def reverse_check(dtype, bug):
+    kernel = make_reverse_kernel(dtype, bug)
+    x = np.random.default_rng(2).integers(-30000, 30000, (3, REVERSE_LANES[dtype])).astype(dtype)
+    return kernel.check({"X": x, "Y": np.zeros_like(x)}, {"Y": x[:, ::-1]}, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", sorted(REVERSE_LANES))
+def test_vgather_reverses_rows(dtype):
+    script = make_reverse_kernel(dtype).func.script()
+    # The form, the base and the limit (the row's last byte) come from the views.
+    form = "vgather_ARMVw" if dtype == "int32" else "vgather_ARMVh"
+    call = f"T.hvx.{form}(T.address_of(out[v, 0]), T.reinterpret(T.address_of(src[v, 0]), "
+    assert call + "ty=T.int32), 127, back)" in script, script
+    report = reverse_check(dtype, None)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize("dtype", sorted(REVERSE_LANES))
+@pytest.mark.parametrize(
+    "bug, expected",
+    [
+        # The gathers may still be writing `out` when the DMA job reads it.
+        ("no_release", {"scatter_unreleased", "write_read"}),
+        # Lane i reads the bytes at 31 - i: pieces of the first elements.
+        ("element_offsets", {"mismatch"}),
+        # Offsets past the region are left alone: half of each row is never written.
+        ("short_region", {"uninitialized_dependency", "mismatch"}),
+    ],
+)
+def test_planted_gather_bug_is_caught(dtype, bug, expected):
+    report = reverse_check(dtype, bug)
+    assert report.verdict == "error", report.format()
+    assert expected <= kinds(report), report.format()
+
+
+def test_masked_vgather_leaves_the_other_lanes():
+    @hxl.kernel()
+    def k(X: hxl.Tensor((32,), F32), Y: hxl.Tensor((32,), F32)):
+        hxl.device_entry(workers=1)
+        src = hxl.vtcm((32,), F32)
+        out = hxl.vtcm((32,), F32)
+        hi.copy(hxl.rows(src), hxl.rows(X))
+        hi.copy(hxl.rows(out), hxl.rows(Y))
+        back = hi.const_vec([4 * (31 - i) for i in range(32)])
+        out.vgather(0, hxl.rows(src), back, mask=hxl.hvx.Q_vsetq_R(4 * 5))  # lanes 0..4
+        hxl.hexagon.scatter_release(out.ptr(0))
+        hi.copy(hxl.rows(Y), hxl.rows(out))
+
+    assert "T.hvx.vgather_AQRMVw(" in k.func.script()
+    x = np.arange(32, dtype=np.float32)
+    y = np.full(32, -1.0, np.float32)
+    want = y.copy()
+    want[:5] = x[::-1][:5]
+    report = k.check({"X": x, "Y": y}, {"Y": want}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def trace_gather(emit):
+    @hxl.kernel()
+    def k(X: hxl.Tensor((32, 32), F32), N: I32):
+        hxl.device_entry(workers=1)
+        emit(X, N)
+
+
+def test_vgather_checks_its_operands():
+    def words():
+        return hi.const_vec(range(0, 128, 4))
+
+    def halves():
+        return hi.const_vec(range(0, 128, 2), "int16")
+
+    def f32(shape=(32, 32)):
+        return hxl.vtcm(shape, F32)
+
+    def f16(shape=(64, 64)):
+        return hxl.vtcm(shape, F16)
+
+    cases = [
+        (TypeError, "region as hxl.rows", lambda X, N: f32().vgather(0, 0, f32(), words())),
+        # Both sides are VTCM: DDR comes in by DMA, registers are not addressable.
+        (ValueError, "VTCM only", lambda X, N: f32().vgather(0, 0, hxl.rows(X), words())),
+        (
+            ValueError,
+            "VTCM only",
+            lambda X, N: hxl.local((32,), F32).vgather(0, hxl.rows(f32()), words()),
+        ),
+        (
+            ValueError,
+            "elements of one size",
+            lambda X, N: f32().vgather(0, 0, hxl.rows(f16()), words()),
+        ),
+        (
+            ValueError,
+            "2- or 4-byte elements",
+            lambda X, N: hxl.vtcm((128,), "int8").vgather(
+                0, hxl.rows(hxl.vtcm((128,), "int8")), words()
+            ),
+        ),
+        (
+            ValueError,
+            "takes 32 integer offsets of 32 bits, got int16x64",
+            lambda X, N: f32().vgather(0, 0, hxl.rows(f32()), halves()),
+        ),
+        (
+            ValueError,
+            "takes 64 integer offsets of 16 bits, got int32x32",
+            lambda X, N: f16().vgather(0, 0, hxl.rows(f16()), words()),
+        ),
+        (
+            ValueError,
+            "takes 32 integer offsets of 32 bits, got float32x32",
+            lambda X, N: f32().vgather(0, 0, hxl.rows(f32()), hi.splat_f32(4.0)),
+        ),
+        (ValueError, "multiple of 32", lambda X, N: f32().vgather(0, 16, hxl.rows(f32()), words())),
+        (
+            ValueError,
+            "at least one row",
+            lambda X, N: f32().vgather(0, 0, hxl.rows(f32(), 0, 0), words()),
+        ),
+        # 16-bit offsets reach 32 KiB: 300 rows of 128 bytes are too many ...
+        (
+            ValueError,
+            "may span 38400 bytes, more than 32768",
+            lambda X, N: f16().vgather(0, 0, hxl.rows(f16((300, 64)), 0, 300), halves()),
+        ),
+        # ... and so are "N rows" of them, as far as anyone can tell.
+        (
+            ValueError,
+            "may span 38400 bytes, more than 32768",
+            lambda X, N: f16().vgather(0, 0, hxl.rows(f16((300, 64)), 0, N), halves()),
+        ),
+    ]
+    for error, message, emit in cases:
+        with pytest.raises(error, match=message):
+            trace_gather(emit)
+    # A row count with a static bound is fine, whatever the buffer's size.
+    trace_gather(
+        lambda X, N: f16().vgather(0, 0, hxl.rows(f16((300, 64)), 0, hxl.min(64, N)), halves())
+    )
 
 
 if __name__ == "__main__":

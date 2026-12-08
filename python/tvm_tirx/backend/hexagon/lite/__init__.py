@@ -35,8 +35,9 @@ traced PTX-level DSL TIRx kernels are written in.  Same three layers::
        share.
    memory
        ``hxl.vtcm(shape, dtype, stages=k)``, ``buf[stage]``,
-       ``buf.vload / vstore / ptr``, ``hxl.rows(...)`` and ``hxl.dma(dst, src)``:
-       VTCM placement and DMA descriptors computed from shapes.
+       ``buf.vload / vstore / ptr``, ``hxl.rows(...)``, ``hxl.dma(dst, src)``
+       and ``buf.vgather(idx, region, offsets)``: VTCM placement, and the
+       fields of a DMA descriptor or a gather computed from shapes.
    pipeline
        ``hxl.stream(n, loads=..., stores=..., compute= | stages=...)``: the
        FIFO DMA ring (llama.cpp's ``dma_pipe_*_run``), which owns every

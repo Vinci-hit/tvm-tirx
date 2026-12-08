@@ -29,6 +29,8 @@ family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
     each VTCM row up with ``hex_round_up(row_size, 128)``: a row of any width
     starts on a vector, and the vector holding its last elements stays inside
     the row.  ``buf.shape`` is the logical shape; ``buf.pitch`` the padded row.
+    ``pitch=`` sets the row distance instead, for a buffer no vector access
+    touches (the staged source of a gather).
 
 ``buf.vload(*idx)`` / ``buf.vstore(*idx, v, count=None)``
     One aligned ``vmem``: the 128-byte HVX vector starting at element ``idx``.
@@ -38,9 +40,17 @@ family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
 ``hxl.rows(t, r0, n, cols=(c0, w))``
     ``n`` rows of a 2-D view of a DDR or VTCM tensor.  ``hxl.dma(dst, src)``
     turns two row views into one ``T.hexagon.dma_push`` whose strides, row size
-    and row count all come from the shapes, so they cannot disagree.
+    and row count all come from the shapes, so they cannot disagree.  ``n`` and
+    ``w`` may be run-time values (the last, short block of a tensor).
 
-Only ``load``/``store``/``vload``/``vstore`` and ``dma`` emit anything.
+``buf.vgather(*idx, region, offsets)``
+    One ``vgather`` into the vector at ``idx``: lane ``i`` gets the element
+    ``offsets[i]`` bytes into ``region`` (``hxl.rows`` of a VTCM view).  The
+    base address, the limit past which a lane is left alone (the instruction's
+    ``Mu``) and the element size come from the views, as a DMA descriptor's
+    fields do.
+
+Only ``load``/``store``/``vload``/``vstore``/``vgather`` and ``dma`` emit anything.
 """
 
 from __future__ import annotations
@@ -66,6 +76,13 @@ def _const(value):
     if isinstance(value, tvm_tirx.ir.IntImm):
         return int(value.value)
     return None
+
+
+def _upper_bound(value) -> int:
+    """The largest value an int expression can take, as far as its own terms tell."""
+    if _const(value) is not None:
+        return _const(value)
+    return int(tvm_tirx.sym.Analyzer().const_int_bound(value).max_value)
 
 
 def _shape_of(tensor):
@@ -206,6 +223,65 @@ class VBuf:
             )
         T.hvx.vmem_QRIV(T.hvx.Q_vsetq_R(count * _itemsize(self.dtype)), self.ptr(*idx), value)
 
+    def vgather(self, *args, mask=None):
+        """``vgather(*idx, region, offsets)``: one ``vgather`` into the vector at ``idx``.
+
+        Lane ``i`` gets the element that lies ``offsets[i]`` bytes past the
+        first element of ``region`` (``hxl.rows`` of a VTCM view).  A lane
+        whose offset is past the region's last element keeps what it held:
+        that is the instruction's limit ``Mu``, here the extent of ``region``,
+        and how a partial block leaves its missing rows out.  The base
+        address, the limit and the element size all come from the two views:
+        ``Q6_vgather_ARMVw`` with 32 word offsets for 4-byte elements,
+        ``Q6_vgather_ARMVh`` with 64 halfword offsets for 2-byte ones.  With
+        ``mask`` (a predicate) it is the ``_AQRM`` form, which gathers only
+        the lanes whose bytes are set.
+
+        Asynchronous: an HVX load of the destination vector waits for it, but
+        scalar code, DMA, HMX and other workers need
+        ``hxl.hexagon.scatter_release(buf.ptr(...))`` first (llama.cpp's
+        ``hvx_gather_sync``).
+        """
+        *idx, region, offsets = args
+        if not isinstance(region, Rows):
+            raise TypeError("vgather takes its region as hxl.rows(...) of a VTCM view")
+        if str(self.tensor.ty.scope) != VTCM or region.scope != VTCM:
+            raise ValueError(
+                "vgather reads and writes VTCM only: move DDR rows in with hxl.dma, and use "
+                "hxl.vtcm for the destination"
+            )
+        size = _itemsize(self.dtype)
+        if size not in (2, 4) or _itemsize(region.dtype) != size:
+            raise ValueError(
+                f"vgather moves 2- or 4-byte elements of one size; {self.name} holds "
+                f"{self.dtype}, the region {region.dtype}"
+            )
+        self._vector_index(idx)  # the destination is one aligned vector
+        if _const(region.n) is not None and _const(region.n) < 1:
+            raise ValueError("a vgather region needs at least one row")  # its limit would wrap
+        dtype = str(offsets.ty.dtype)
+        if dtype not in (f"int{8 * size}x{self.lanes}", f"uint{8 * size}x{self.lanes}"):
+            raise ValueError(
+                f"vgather of {self.dtype} takes {self.lanes} integer offsets of {8 * size} "
+                f"bits, got {dtype}"
+            )
+        limit = region.limit
+        if size == 2:
+            # 16-bit offsets; llama.cpp keeps such regions within 32 KiB.
+            bound = min(_upper_bound(limit), region.extent_bytes - 1)
+            if bound >= HALFWORD_REGION:
+                raise ValueError(
+                    f"a vgather of 2-byte elements addresses its region with 16-bit offsets: "
+                    f"this one may span {bound + 1} bytes, more than {HALFWORD_REGION} (give "
+                    "the region a row count with a static bound, such as hxl.min(64, ...))"
+                )
+        form = "Vw" if size == 4 else "Vh"
+        where = T.reinterpret(region.ptr(), ty="int32")
+        if mask is None:
+            getattr(T.hvx, f"vgather_ARM{form}")(self.ptr(*idx), where, limit, offsets)
+        else:
+            getattr(T.hvx, f"vgather_AQRM{form}")(self.ptr(*idx), mask, where, limit, offsets)
+
     def __repr__(self):
         return f"<hxl.VBuf {self.name} {self.shape} {self.dtype}>"
 
@@ -217,6 +293,7 @@ def vtcm(
     stages: int | None = None,
     name: str | None = None,
     align: int | None = None,
+    pitch: int | None = None,
 ):
     """Allocate a VTCM tensor of ``shape`` (with ``stages`` copies in front).
 
@@ -226,6 +303,13 @@ def vtcm(
     axis is padded to whole vectors (see the module docstring); the view keeps
     the logical width, so ``hxl.rows`` moves only the data and the row loops
     of ``hxl.idioms`` mask the last vector.
+
+    ``pitch`` (elements from one row to the next, at least the width) replaces
+    that padding, for a buffer that only DMA and ``vgather`` address: its rows
+    are not vector aligned, so ``vload`` / ``vstore`` of them raise.  llama.cpp
+    gives the staged source of a gather ``width + 1`` ("pad row pitch by 1
+    element to avoid VTCM bank conflicts": the lanes of one gather are a pitch
+    apart).
     """
     shape = tuple(shape)
     if align is not None and (align < VECTOR_BYTES or align & (align - 1)):
@@ -234,7 +318,13 @@ def vtcm(
     if not shape or not all(isinstance(d, int) for d in shape):
         raise TypeError(f"VTCM shapes are static; got {shape}")
     width = shape[-1]
-    shape = (*shape[:-1], padded(width, dtype))
+    if pitch is None:
+        pitch = padded(width, dtype)
+    elif len(shape) < 2:
+        raise ValueError("pitch is the distance between the rows of a buffer: it needs two axes")
+    elif not isinstance(pitch, int) or pitch < width:
+        raise ValueError(f"pitch must be an int >= the row width {width}, got {pitch!r}")
+    shape = (*shape[:-1], pitch)
     if stages is not None:
         if not isinstance(stages, int) or stages < 1:
             raise ValueError(f"stages must be a positive int, got {stages!r}")
@@ -298,14 +388,15 @@ def local(shape, dtype: str = "float32", *, name: str | None = None):
 
 @dataclass(frozen=True)
 class Rows:
-    """``n`` rows of a 2-D view of a tensor: the operand of one DMA descriptor."""
+    """``n`` rows of a 2-D view of a tensor: the operand of one DMA descriptor, or
+    the region of a gather."""
 
     tensor: object
     lead: tuple  # fixed leading indices of the tensor
     r0: object
     n: object
     c0: object
-    width: int  # elements per row moved
+    width: object  # elements per row moved: an int, or an expression (a last, short block)
     pitch: int  # elements between two rows of the tensor
 
     @property
@@ -313,12 +404,24 @@ class Rows:
         return _dtype_of(self.tensor)
 
     @property
-    def row_bytes(self) -> int:
+    def row_bytes(self):
         return self.width * _itemsize(self.dtype)
 
     @property
     def pitch_bytes(self) -> int:
         return self.pitch * _itemsize(self.dtype)
+
+    @property
+    def limit(self):
+        """Byte offset of the view's last byte from its first: the ``Mu`` of a gather."""
+        return ((self.n - 1) * self.pitch + self.width) * _itemsize(self.dtype) - 1
+
+    @property
+    def extent_bytes(self) -> int:
+        """Bytes of the tensor's last two axes: no view of them spans more."""
+        shape = _shape_of(self.tensor)
+        count = shape[-2] if len(shape) > 1 else 1
+        return count * self.pitch_bytes
 
     @property
     def scope(self) -> str:
@@ -355,13 +458,26 @@ def rows(t, r0=0, n=1, *, cols=None):
     elif left != 2:
         raise ValueError(f"rows() needs a 2-D view; this one has {left} axes left")
     c0, width = (0, data) if cols is None else cols
-    if not isinstance(width, int):
-        raise TypeError("the column width of a DMA row view must be static")
+    if _const(width) is not None:
+        width = _const(width)
+        if not 0 < width <= pitch:
+            raise ValueError(f"a row view takes 1..{pitch} elements of a row, got {width}")
     return Rows(tensor, lead, r0, n, c0, width, pitch)
 
 
 #: The UDMA descriptor's row count field is 16 bits (llama.cpp dma_queue).
 MAX_DMA_ROWS = 65535
+
+#: Bytes a ``vgather`` of 2-byte elements may span: its offsets are 16 bits, and
+#: llama.cpp keeps them non-negative as ``int16`` (``region_size <= 32768``).
+HALFWORD_REGION = 32768
+
+
+def _same_size(a, b) -> bool:
+    """Whether two row sizes are surely equal: one int, or one expression."""
+    if _const(a) is not None or _const(b) is not None:
+        return _const(a) == _const(b)
+    return tvm_ffi.structural_equal(a, b)
 
 
 def dma(dst: Rows, src: Rows, *, nrows=None):
@@ -369,9 +485,11 @@ def dma(dst: Rows, src: Rows, *, nrows=None):
 
     Emits exactly one ``T.hexagon.dma_push(dst, src, dst_pitch, src_pitch,
     row_bytes, nrows)``.  ``nrows`` defaults to ``src.n``; pass ``0`` for a
-    dummy push that only occupies a queue slot.
+    dummy push that only occupies a queue slot.  A row width that is only
+    known at run time (the last, short block of a row) must be the same
+    expression on both sides.
     """
-    if dst.row_bytes != src.row_bytes:
+    if not _same_size(dst.row_bytes, src.row_bytes):
         raise ValueError(
             f"DMA row size mismatch: dst rows are {dst.row_bytes} B, src rows {src.row_bytes} B"
         )

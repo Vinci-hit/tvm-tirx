@@ -189,6 +189,89 @@ def test_scatter_never_released():
     assert kinds(report) == {"scatter_unreleased"}, report.format()
 
 
+# -- offsets that are not loaded, and operations that follow each other -----------------
+
+
+def vector_literal(values, dtype="int16"):
+    """A vector whose lanes are immediates: a ``Shuffle`` of scalars."""
+    lanes = [ir.IntImm(dtype, int(v)) for v in values]
+    return ir.prim.Shuffle(lanes, [ir.IntImm("int32", i) for i in range(len(lanes))])
+
+
+def test_gather_offsets_from_a_ramp_and_from_a_vector_literal():
+    """A Ramp and a Shuffle of immediates are vector values of their element type."""
+    words = N // 2  # int32 lanes
+    literal = vector_literal(2 * PERM)
+
+    # fmt: off
+    @T.function
+    def gather(X: T.Tensor((N,), "int16"), W: T.Tensor((words,), "int32"),
+               Y: T.Tensor((N,), "int16"), Z: T.Tensor((words,), "int32")):
+        TAB = T.alloc_tensor(ty_args=[T.Tensor((N,), "int16", scope=VTCM)])
+        WTAB = T.alloc_tensor(ty_args=[T.Tensor((words,), "int32", scope=VTCM)])
+        G = T.alloc_tensor(ty_args=[T.Tensor((N,), "int16", scope=VTCM)])
+        WG = T.alloc_tensor(ty_args=[T.Tensor((words,), "int32", scope=VTCM)])
+        TAB[T.Ramp(0, 1, N)] = X[T.Ramp(0, 1, N)]
+        WTAB[T.Ramp(0, 1, words)] = W[T.Ramp(0, 1, words)]
+        T.hvx.vgather_ARMVh(T.address_of(G[0]), T.reinterpret(T.address_of(TAB[0]), ty="int32"),
+                            2 * N - 1, literal)
+        T.hvx.vgather_ARMVw(T.address_of(WG[0]), T.reinterpret(T.address_of(WTAB[0]), ty="int32"),
+                            4 * words - 1, T.Ramp(4 * (words - 1), -4, words))
+        Y[T.Ramp(0, 1, N)] = G[T.Ramp(0, 1, N)]
+        Z[T.Ramp(0, 1, words)] = WG[T.Ramp(0, 1, words)]
+        T.hexagon.scatter_release(T.address_of(G[0]))
+    # fmt: on
+
+    x = RNG.integers(-1000, 1000, N).astype(np.int16)
+    w = RNG.integers(-(2**31), 2**31, words).astype(np.int32)
+    data = {"X": x, "W": w, "Y": np.zeros(N, np.int16), "Z": np.zeros(words, np.int32)}
+    report = harness.check(gather, data, {"Y": x[PERM], "Z": w[::-1]}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def make_chain(release=True, count=40):
+    """``count`` scatters and gathers on one table and one vector, one after the other.
+
+    The unit runs them in order, so none of them races with another: each scatter
+    writes the vector into the table one place up, the gather after it reads the
+    table back.
+    """
+    up = vector_literal([2 * ((i + 1) % N) for i in range(N)])
+    same = vector_literal([2 * i for i in range(N)])
+
+    # fmt: off
+    @T.function
+    def chain(X: T.Tensor((N,), "int16"), Y: T.Tensor((N,), "int16")):
+        TAB = T.alloc_tensor(ty_args=[T.Tensor((N,), "int16", scope=VTCM)])
+        G = T.alloc_tensor(ty_args=[T.Tensor((N,), "int16", scope=VTCM)])
+        TAB[T.Ramp(0, 1, N)] = X[T.Ramp(0, 1, N)]
+        G[T.Ramp(0, 1, N)] = X[T.Ramp(0, 1, N)]
+        for _ in range(count):
+            # TAB[(i + 1) % N] = G[i], then G[i] = TAB[i]
+            T.hvx.vscatter_RMVhV(T.reinterpret(T.address_of(TAB[0]), ty="int32"), 2 * N - 1,
+                                 up, G[T.Ramp(0, 1, N)])
+            T.hvx.vgather_ARMVh(T.address_of(G[0]), T.reinterpret(T.address_of(TAB[0]), ty="int32"),
+                                2 * N - 1, same)
+        if release:
+            T.hexagon.scatter_release(T.address_of(G[0]))
+        Y[T.Ramp(0, 1, N)] = G[T.Ramp(0, 1, N)]
+    # fmt: on
+
+    return chain
+
+
+def test_a_long_chain_of_scatters_and_gathers_is_ordered():
+    x = RNG.integers(-1000, 1000, N).astype(np.int16)
+    data = {"X": x, "Y": np.zeros(N, np.int16)}
+    want = {"Y": np.roll(x, 40)}
+    report = harness.check(make_chain(), data, want, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    # The last vector load waits for the gathers into G by itself, and each of them
+    # waited for what the unit ran before it: only the missing release is reported.
+    report = harness.check(make_chain(release=False), data, want, rtol=0, atol=0)
+    assert kinds(report) == {"scatter_unreleased"}, report.format()
+
+
 def test_symcheck_does_not_claim_gather_scatter_bounds():
     result = harness.symcheck(make_permute())
     assert "bounds" not in result.proven

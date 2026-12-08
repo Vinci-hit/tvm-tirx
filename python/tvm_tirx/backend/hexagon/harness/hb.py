@@ -206,16 +206,21 @@ class HBState:
             if waiter.vc.get(key, 0) < value:
                 waiter.vc[key] = value
         waiter.tick()
-        self.prune()
+        if waiter.kind == "thread":
+            self.prune()
 
     def join_own(self, waiter: Actor, done: Actor) -> None:
         """``waiter`` waits for ``done``'s own accesses only, not for what ``done`` waited for."""
         waiter.vc[done.id] = max(waiter.vc.get(done.id, 0), done.vc.get(done.id, 0))
         waiter.tick()
-        self.prune()
+        if waiter.kind == "thread":
+            self.prune()
 
     def prune(self) -> None:
-        """Drop asynchronous records that every live thread is ordered after."""
+        """Drop asynchronous records that every live thread is ordered after.
+
+        Only a thread's clock decides that, so only a thread's join calls it.
+        """
         threads = [a for a in self.actors if a.kind == "thread" and a.alive]
         self._async = [
             r for r in self._async if not all(t.vc.get(r.actor.id, 0) >= r.clock for t in threads)
