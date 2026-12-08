@@ -33,6 +33,11 @@ Hexagon hardware threads the way llama.cpp's ``work_queue_run`` does:
 CUDA analogy: a team is one thread block whose "threads" are the Hexagon
 hardware threads, and the barrier is ``__syncthreads()``.  Each worker also
 has its own DMA queue, so a ``dma_pop`` only waits for the worker's own jobs.
+HMX is the opposite: one unit and one job queue for the whole chip.  Any
+worker may push or pop, and a pop retires the oldest job whoever pushed it,
+but the runtime does not lock the queue, so two workers that use it need a
+barrier between them (the usual shape: worker 0 drives HMX, the team does the
+HVX work around each job).
 
 Happens-before edges: the launching thread forks every worker (everything
 before the region is visible to all of them), a barrier joins all workers'
@@ -66,7 +71,6 @@ class Context:
     thread: object  # hb.Actor
     queue: deque = field(default_factory=deque)
     vtcm_pending: list = field(default_factory=list)  # outstanding vscatter/vgather, oldest first
-    hmx_queue: deque = field(default_factory=deque)  # outstanding HMX jobs, oldest first
     stmt: object = None
     team: Team | None = None
     worker: int | None = None

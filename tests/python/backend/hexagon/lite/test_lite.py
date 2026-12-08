@@ -18,6 +18,8 @@
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
 
+import contextlib
+
 import numpy as np
 import pytest
 
@@ -187,6 +189,26 @@ def test_worker_ids_cover_the_team():
     assert report.verdict == "clean", report.format()
 
 
+def leader_and_parallel(workers):
+    @hxl.kernel()
+    def k(X: hxl.Tensor((32,), F32)):
+        buf = hxl.vtcm((4, 32), F32, name="buf")
+        hxl.device_entry(workers=workers)
+        with hxl.leader():
+            buf.vstore(0, 0, hi.zero())
+        with hxl.parallel(4) as i:
+            buf.vstore(i, 0, hi.zero())
+
+    return k.func.script()
+
+
+def test_leader_and_parallel_are_plain_code_for_one_worker():
+    team = leader_and_parallel(6)
+    assert "if worker == 0:" in team and "T.parallel(0, 4)" in team, team
+    one = leader_and_parallel(1)
+    assert "if " not in one and "parallel" not in one and "range(4)" in one, one
+
+
 # -- the DMA stream ----------------------------------------------------------------
 
 
@@ -270,6 +292,61 @@ def test_stream_with_loads_only_and_stores_only():
         atol=1e-5,
     )
     assert report.verdict == "clean", report.format()
+
+
+def make_shared_copy_kernel(rows, cols=64, block=4, depth=2, workers=6):
+    """Y = X + 1 through one stream for the whole team: worker 0 moves blocks of
+    rows, every worker adds 1 to its share of each block's vectors."""
+    per_row = cols // 32
+
+    @hxl.kernel()
+    def plus_one_team(X: hxl.Tensor((rows, cols), F32), Y: hxl.Tensor((rows, cols), F32)):
+        xs = hxl.vtcm((block, cols), F32, stages=depth, name="xs")  # shared: before the entry
+        ys = hxl.vtcm((block, cols), F32, stages=depth, name="ys")
+        hxl.device_entry(workers=workers)
+
+        def nrows(t):
+            return hxl.min(block, rows - t * block)
+
+        def compute(t, ins, outs):
+            one = hi.splat_f32(1.0)
+            with hxl.parallel(block * per_row) as u:
+                r, c = u // per_row, u % per_row
+                with hxl.if_(r < nrows(t)), hxl.then_():
+                    outs[0].vstore(r, 32 * c, hi.add_f32(ins[0].vload(r, 32 * c), one))
+
+        hxl.stream(
+            -(-rows // block),
+            loads=[(xs, lambda t: hxl.rows(X, t * block, nrows(t)))],
+            stores=[(ys, lambda t: hxl.rows(Y, t * block, nrows(t)))],
+            compute=compute,
+            depth=depth,
+            shared=True,
+        )
+
+    return plus_one_team
+
+
+@pytest.mark.parametrize("rows", [1, 4, 5, 13])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_shared_stream_is_clean_for_any_task_count(rows, depth):
+    x = np.random.default_rng(rows).standard_normal((rows, 64)).astype(np.float32)
+    report = make_shared_copy_kernel(rows, depth=depth).check(
+        {"X": x, "Y": np.zeros_like(x)}, {"Y": x + 1}, rtol=1e-6, atol=1e-6
+    )
+    assert report.verdict == "clean", report.format()
+
+
+def test_shared_stream_needs_shared_slots():
+    with pytest.raises(ValueError, match=r"before hxl\.device_entry"):
+
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((4, 32), F32)):
+            hxl.device_entry(workers=6)
+            xs = hxl.vtcm((1, 32), F32, stages=2)  # private to each worker
+            hxl.stream(
+                4, loads=[(xs, lambda t: hxl.rows(X, t, 1))], compute=lambda *_: None, shared=True
+            )
 
 
 # -- bugs that hexagon-lite still lets an agent write, and the harness catches ----
@@ -679,8 +756,12 @@ def test_staged_stream_options_are_checked():
 # -- HMX tiles and jobs ----------------------------------------------------------------
 
 
-def test_tiles_from_rows_is_the_hmx_tile_layout():
+# workers=6: the team shares each conversion (parallel=True), with barriers between.
+@pytest.mark.parametrize("workers", [1, 6])
+def test_tiles_from_rows_is_the_hmx_tile_layout(workers):
     from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
+
+    team = workers > 1
 
     @hxl.kernel()
     def tiles(
@@ -688,15 +769,18 @@ def test_tiles_from_rows_is_the_hmx_tile_layout():
         Tiles: hxl.Tensor((6, 1024), "float16"),
         Z: hxl.Tensor((64, 96), F32),
     ):
-        hxl.device_entry(workers=1)
         xv = hxl.vtcm((64, 96), F32)
         tv = hxl.hmx_tiles(6)
         zv = hxl.vtcm((64, 96), F32)
-        hi.copy(hxl.rows(xv, 0, 64), hxl.rows(X, 0, 64))
-        hi.tiles_from_rows(tv, xv, 2, 3)
-        hi.rows_from_tiles(zv, tv, 2, 3)
-        hi.copy(hxl.rows(Tiles, 0, 6), hxl.rows(tv, 0, 6))
-        hi.copy(hxl.rows(Z, 0, 64), hxl.rows(zv, 0, 64))
+        hxl.device_entry(workers=workers)
+        hi.copy_shared(hxl.rows(xv, 0, 64), hxl.rows(X, 0, 64))
+        hi.tiles_from_rows(tv, xv, 2, 3, parallel=team)
+        hxl.barrier()
+        hi.rows_from_tiles(zv, tv, 2, 3, parallel=team)
+        hxl.barrier()
+        with hxl.leader():
+            hi.copy(hxl.rows(Tiles, 0, 6), hxl.rows(tv, 0, 6))
+            hi.copy(hxl.rows(Z, 0, 64), hxl.rows(zv, 0, 64))
 
     x = np.random.default_rng(2).standard_normal((64, 96)).astype(np.float32)
     x16 = x.astype(np.float16)
@@ -709,10 +793,12 @@ def test_tiles_from_rows_is_the_hmx_tile_layout():
     assert report.verdict == "clean", report.format()
 
 
-def test_f16_rows_to_tiles_natural_and_transposed():
+@pytest.mark.parametrize("workers", [1, 6])
+def test_f16_rows_to_tiles_natural_and_transposed(workers):
     from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
 
     rt, ct = 2, 4  # a 64 x 128 f16 matrix
+    team = workers > 1
 
     @hxl.kernel()
     def f16_tiles(
@@ -720,14 +806,17 @@ def test_f16_rows_to_tiles_natural_and_transposed():
         Tt: hxl.Tensor((rt * ct, 1024), "float16"),
         Tn: hxl.Tensor((rt * ct, 1024), "float16"),
     ):
-        hxl.device_entry(workers=1)
         xv = hxl.vtcm((32 * rt, 32 * ct), "float16")
         tt, tn = hxl.hmx_tiles(rt * ct), hxl.hmx_tiles(rt * ct)
-        hi.copy(hxl.rows(xv, 0, 32 * rt), hxl.rows(X, 0, 32 * rt))
-        hi.tiles_from_rows(tt, xv, rt, ct, transpose=True)
-        hi.tiles_from_rows(tn, xv, rt, ct, index=lambda r, c: c * rt + r)  # column major
-        hi.copy(hxl.rows(Tt, 0, rt * ct), hxl.rows(tt, 0, rt * ct))
-        hi.copy(hxl.rows(Tn, 0, rt * ct), hxl.rows(tn, 0, rt * ct))
+        hxl.device_entry(workers=workers)
+        hi.copy_shared(hxl.rows(xv, 0, 32 * rt), hxl.rows(X, 0, 32 * rt))
+        hi.tiles_from_rows(tt, xv, rt, ct, transpose=True, parallel=team)
+        column_major = lambda r, c: c * rt + r  # noqa: E731
+        hi.tiles_from_rows(tn, xv, rt, ct, index=column_major, parallel=team)
+        hxl.barrier()
+        with hxl.leader():
+            hi.copy(hxl.rows(Tt, 0, rt * ct), hxl.rows(tt, 0, rt * ct))
+            hi.copy(hxl.rows(Tn, 0, rt * ct), hxl.rows(tn, 0, rt * ct))
 
     x = np.random.default_rng(0).standard_normal((32 * rt, 32 * ct)).astype(np.float16)
     block = lambda r, c: x[32 * r : 32 * r + 32, 32 * c : 32 * c + 32]  # noqa: E731
@@ -819,7 +908,7 @@ def make_hmx_chain(schedule):
     return hmx_chain
 
 
-def hmx_chain_check(schedule):
+def _chain_data():
     from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
 
     rng = np.random.default_rng(3)
@@ -833,7 +922,12 @@ def hmx_chain_check(schedule):
         "A": hmx.to_tile(a)[None],
         "Y": np.zeros((3, 1024), np.float16),
     }
-    return make_hmx_chain(schedule).check(data, {"Y": np.stack(want)}, rtol=2e-3, atol=1e-3)
+    return data, {"Y": np.stack(want)}
+
+
+def hmx_chain_check(schedule):
+    data, want = _chain_data()
+    return make_hmx_chain(schedule).check(data, want, rtol=2e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("schedule", ["sync", "pipelined"])
@@ -854,6 +948,102 @@ def test_one_hmx_out_buffer_in_a_staged_stream_is_a_race():
 def test_a_staged_hmx_stream_without_its_pop_is_caught():
     report = hmx_chain_check("no_pop")
     assert "hmx_outstanding_at_exit" in kinds(report), report.format()
+
+
+def make_team_hmx_chain(bug=None):
+    """The pipelined chain on a team of six, as the HMX matmul runs: worker 0 does the
+    DMA and drives HMX, the team copies tiles.
+
+    Stage 0 of task ``t``: every worker copies its share of weight tile ``t`` into
+    ``w16[t % 2]`` (where the matmul dequantizes), a barrier, worker 0 pushes job
+    ``t``.  Stage 1: worker 0 pops it, a barrier, the team copies the result out.
+    ``bug`` plants one mistake.
+    """
+
+    @hxl.kernel()
+    def team_chain(
+        Wt: hxl.Tensor((3, 1024), "float16"),
+        A: hxl.Tensor((1, 1024), "float16"),
+        Y: hxl.Tensor((3, 1024), "float16"),
+    ):
+        act = hxl.hmx_tiles(1, name="act")
+        scales = hxl.vtcm((128,), "float16", name="scales", align=256)
+        w = hxl.hmx_tiles(1, stages=3, name="w")
+        w16 = hxl.hmx_tiles(1, stages=2, name="w16")
+        y = hxl.hmx_tiles(1, stages=3, name="y")
+        out = hxl.hmx_tiles(1, stages=2, name="out")
+        hxl.device_entry(workers=6)
+        with hxl.leader():
+            hi.copy(hxl.rows(act, 0, 1), hxl.rows(A, 0, 1))
+            hi.hmx_scales(scales)
+        hxl.barrier()
+        drives_hmx = contextlib.nullcontext if bug == "every_worker_drives_hmx" else hxl.leader
+
+        def team_copy(dst, src):  # 16 vectors, three per worker
+            with hxl.parallel(16) as p:
+                dst.vstore(0, 64 * p, src.vload(0, 64 * p))
+
+        def start(t, ins, outs):
+            team_copy(w16[t % 2], ins[0])
+            if bug != "no_barrier_before_push":
+                hxl.barrier()
+            with drives_hmx():
+                tiles = (out[t % 2].ptr(0, 0), act.ptr(0, 0), w16[t % 2].ptr(0, 0), scales.ptr(0))
+                hxl.hexagon.hmx_push(*tiles, 1, 1, 1)
+
+        def finish(t, ins, outs):
+            if bug in ("handoff", "pop_on_another_worker"):
+                if bug == "handoff":
+                    hxl.barrier()
+                with hxl.if_(hxl.worker_id() == 1), hxl.then_():
+                    hxl.hexagon.hmx_pop()
+            else:
+                with drives_hmx():
+                    hxl.hexagon.hmx_pop()
+            if bug != "no_barrier_after_pop":
+                hxl.barrier()
+            team_copy(outs[0], out[t % 2])
+
+        hxl.stream(
+            3,
+            loads=[(w, lambda t: hxl.rows(Wt, t, 1))],
+            stores=[(y, lambda t: hxl.rows(Y, t, 1))],
+            stages=[start, finish],
+            depth=3,
+            shared=True,
+        )
+
+    return team_chain
+
+
+def team_chain_check(bug):
+    data, want = _chain_data()
+    return make_team_hmx_chain(bug).check(data, want, rtol=2e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("bug", [None, "handoff"])
+def test_hmx_driven_by_one_worker_while_the_team_converts_is_clean(bug):
+    # "handoff": worker 1 pops what worker 0 pushed, after a barrier: legal.
+    report = team_chain_check(bug)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize(
+    "bug, expected",
+    [
+        # HMX job t reads w16 while workers 1-5 may still be writing their share.
+        ("no_barrier_before_push", {"read_write"}),
+        # Workers 1-5 read the job's output that only worker 0 waited for.
+        ("no_barrier_after_pop", {"write_read"}),
+        # The one job queue used by two workers at once.
+        ("pop_on_another_worker", {"hmx_queue_race"}),
+        ("every_worker_drives_hmx", {"hmx_queue_race"}),
+    ],
+)
+def test_planted_team_hmx_bug_is_caught(bug, expected):
+    report = team_chain_check(bug)
+    assert report.verdict == "error", report.format()
+    assert expected <= kinds(report), report.format()
 
 
 if __name__ == "__main__":

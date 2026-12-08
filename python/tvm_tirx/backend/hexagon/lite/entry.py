@@ -29,6 +29,7 @@ n_hvx)`` and reads ``ith`` / ``nth`` in ``fn``.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import sys
 import threading
@@ -288,3 +289,41 @@ def barrier():
         from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
 
         T.cpu_parallel_barrier()
+
+
+@contextlib.contextmanager
+def leader():
+    """``with hxl.leader():`` the body runs on worker 0 only (``if (threadIdx.x == 0)``).
+
+    No barrier: the other workers go on at once, like OpenMP ``master``.  For
+    what one thread does for the team: shared DMA (``copy_shared``, a
+    ``stream(..., shared=True)``) and driving HMX, whose one job queue must
+    not be used by two workers at once.  Put ``hxl.barrier()`` between what
+    the leader does and what the others read.
+    """
+    from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
+
+    session = current()
+    if session.workers == 1:
+        yield
+        return
+    with T.if_(session.worker_id == 0):
+        with T.then_():
+            yield
+
+
+def parallel(n):
+    """``with hxl.parallel(n) as i:``: the team shares the iterations ``0 .. n-1``.
+
+    Each worker runs a contiguous chunk of ``ceil(n / num_workers())``
+    iterations (the last ones may get fewer or none), like an OpenMP ``for``
+    inside a parallel region or llama.cpp's per-thread range from ``ith`` /
+    ``nth``.  ``T.parallel`` inside the device region; a serial loop for one
+    worker.  No barrier at the end, and none allowed inside.  Every worker must
+    reach it with the same ``n``.
+    """
+    from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
+
+    if current().workers == 1:
+        return T.serial(n)
+    return T.parallel(n)

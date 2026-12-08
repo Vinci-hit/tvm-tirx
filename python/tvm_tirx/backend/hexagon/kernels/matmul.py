@@ -31,10 +31,12 @@ ggml's convention: ``W`` is ``N x K`` (weights, ``src0``), ``X`` is ``M x K``
 arrive pre-tiled (the host repack, ``htp-repack.cpp``) and stream through VTCM
 a chunk of ``nc`` column tiles at a time.  Each chunk is one HMX job; HVX
 turns the output tiles of job ``t - 1`` back into f32 rows of ``Y`` while HMX
-runs job ``t``, and the weight DMA of the next chunk overlaps both.  Quantized
+runs job ``t``, and the weight DMA of a later chunk overlaps both.  Quantized
 weights (``Q4_0`` / ``Q8_0`` in llama.cpp's tiled format) stream the same way
 and HVX dequantizes each chunk into fp16 tiles before its job starts, while
-HMX still runs the previous one.
+HMX still runs the previous one.  As in llama.cpp, one thread drives HMX and
+the DMA, and the whole team does the HVX work: the activation tiles, the
+dequantization and the output conversion are each split over the workers.
 """
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
@@ -95,8 +97,9 @@ def make_hmx_kernel(
     *,
     weights: str = "f16",
     nc: int = 2,
-    depth: int = 2,
+    depth: int = 3,
     w16_stages: int = 2,
+    workers: int = 6,
 ):
     """``Y (m x n) = X (m x k) @ W (n x k)^T`` on HMX: f32 activations, fp16 or quantized weights.
 
@@ -104,17 +107,21 @@ def make_hmx_kernel(
     tiles, column tile major, either fp16 tiles in HMX layout (``weights="f16"``)
     or llama.cpp's ``q4_0`` / ``q8_0`` tiles (``hexagon.quant``).  ``m`` is
     padded up to whole 32-row tiles with zero rows; ``k`` and ``n`` must be
-    multiples of 32 (``n`` of ``32 * nc``).  One HVX thread drives HMX (the
-    harness does not model HMX in a team yet).
+    multiples of 32 (``n`` of ``32 * nc``).
 
-    The chunk loop is a two-stage ``hxl.stream``: stage 0 of chunk ``t``
-    dequantizes its weights into fp16 tiles ``w16[t % 2]`` (quantized weights
-    only), then pushes HMX job ``t`` into output buffer ``t % 2`` and returns at
-    once; stage 1 runs one iteration later, after job ``t + 1`` has started: it
-    pops job ``t`` and converts its tiles while HMX computes the next chunk.  So
-    HMX job ``t - 1`` runs under the dequantization of chunk ``t`` and job ``t``
-    under the conversion of chunk ``t - 1``.  ``w16_stages=1`` plants the bug of
-    one dequant buffer (the harness reports it).
+    Worker 0 drives HMX and every DMA (the chip has one HMX unit with one job
+    queue); the ``workers`` HVX threads share the conversions, as llama.cpp
+    runs them with ``work_queue_run``: the activation tiles once, then per
+    chunk the dequantization and the output tiles.  The chunk loop is a
+    two-stage shared ``hxl.stream``: stage 0 of chunk ``t`` dequantizes its
+    weights into fp16 tiles ``w16[t % 2]`` (quantized weights only; a barrier,
+    then worker 0 pushes HMX job ``t`` into output buffer ``t % 2`` and returns
+    at once); stage 1 runs one iteration later, after job ``t + 1`` has
+    started: worker 0 pops job ``t``, and after a barrier the team converts its
+    tiles while HMX computes the next chunk.  ``depth=3`` (one slot more than
+    the stages) lets the weight DMA of a chunk run under the iteration before
+    it.  ``w16_stages=1`` plants the bug of one dequant buffer (the harness
+    reports it).
     """
     if weights not in WEIGHTS:
         raise ValueError(f"unknown weights {weights!r}; expected one of {WEIGHTS}")
@@ -129,18 +136,10 @@ def make_hmx_kernel(
 
     @hxl.kernel()
     def matmul_hmx(Wt: w_type, X: hxl.Tensor((m, k), "float32"), Y: hxl.Tensor((m, n), "float32")):
-        hxl.device_entry(workers=1)
-        # Activations: DDR -> VTCM rows (zero padding rows) -> fp16 tiles [r][d].
+        # Every buffer is shared by the team: allocated before the entry.
         x_rows = hxl.vtcm((mt * TILE, k), "float32", name="x_rows")
-        if m < mt * TILE:
-            with hxl.serial(m, mt * TILE) as i, hxl.serial(kt) as d:
-                x_rows.vstore(i, d * TILE, hi.splat_f32(0.0))
-        hi.copy(hxl.rows(x_rows, 0, m), hxl.rows(X, 0, m))
         act = hxl.hmx_tiles(mt * kt, name="act")
-        hi.tiles_from_rows(act, x_rows, mt, kt)
         scales = hxl.vtcm((128,), "float16", name="scales", align=256)
-        hi.hmx_scales(scales)
-
         if quantized:
             w_slots = hxl.vtcm(
                 (nc * kt, quant.TILE_BYTES[weights]), "uint8", stages=depth, name="wq"
@@ -150,20 +149,35 @@ def make_hmx_kernel(
             w_slots = hxl.hmx_tiles(nc * kt, stages=depth, name="w")
         y_slots = hxl.vtcm((mt * TILE, nc * TILE), "float32", stages=depth, name="y")
         out = hxl.hmx_tiles(mt * nc, stages=2, name="out")  # job t writes out[t % 2]
+        hxl.device_entry(workers=workers)
 
-        def start(t, ins, outs):  # stage 0: (dequantize, then) start HMX job t
+        with hxl.leader():  # activations DDR -> VTCM rows (zero padding rows), HMX scales
+            if m < mt * TILE:
+                with hxl.serial(m, mt * TILE) as i, hxl.serial(kt) as d:
+                    x_rows.vstore(i, d * TILE, hi.splat_f32(0.0))
+            hi.copy(hxl.rows(x_rows, 0, m), hxl.rows(X, 0, m))
+            hi.hmx_scales(scales)
+        hxl.barrier()
+        hi.tiles_from_rows(act, x_rows, mt, kt, parallel=True)  # fp16 tiles [r][d]
+        hxl.barrier()
+
+        def start(t, ins, outs):  # stage 0: (dequantize,) then start HMX job t
             w = ins[0]
             if quantized:
                 w = w16[t % w16_stages]
-                with hxl.serial(nc * kt) as i:
+                with hxl.parallel(nc * kt) as i:  # each worker dequantizes its tiles
                     hi.dequant_tile(w, i, ins[0], i, weights)
-            hxl.hexagon.hmx_push(
-                out[t % 2].ptr(0, 0), act.ptr(0, 0), w.ptr(0, 0), scales.ptr(0), mt, nc, kt
-            )
+                hxl.barrier()
+            with hxl.leader():
+                hxl.hexagon.hmx_push(
+                    out[t % 2].ptr(0, 0), act.ptr(0, 0), w.ptr(0, 0), scales.ptr(0), mt, nc, kt
+                )
 
         def finish(t, ins, outs):  # stage 1, one iteration later: job t's tiles -> f32 rows
-            hxl.hexagon.hmx_pop()
-            hi.rows_from_tiles(outs[0], out[t % 2], mt, nc)
+            with hxl.leader():
+                hxl.hexagon.hmx_pop()
+            hxl.barrier()
+            hi.rows_from_tiles(outs[0], out[t % 2], mt, nc, parallel=True)
 
         hxl.stream(
             n_chunks,
@@ -171,6 +185,7 @@ def make_hmx_kernel(
             stores=[(y_slots, lambda t: hxl.rows(Y, 0, m, cols=(t * nc * TILE, nc * TILE)))],
             stages=[start, finish],
             depth=depth,
+            shared=True,
         )
 
     return matmul_hmx

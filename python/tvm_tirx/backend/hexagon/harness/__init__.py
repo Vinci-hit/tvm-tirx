@@ -57,6 +57,10 @@ DMA or HMX of that data without a release is reported as a race.
 HMX matrix jobs (``T.hexagon.hmx_push`` / ``hmx_pop``) are async actors too:
 the job reads its VTCM tiles at the push and writes the output tiles at the
 matching pop; see :mod:`tvm_tirx.backend.hexagon.hmx` for the tile layout.
+The chip has one HMX job queue: any thread of a team may push or pop, but two
+threads that do without a barrier between them are reported
+(``hmx_queue_race``), as are HVX writes of an operand not ordered before the
+push and HVX reads of the output not ordered after the pop.
 
 Hardware threads: ``T.parallel_launch`` / ``T.parallel`` loops run on a team
 of threads (``num-cores`` of the target, 6 on SM8750), each with its own DMA

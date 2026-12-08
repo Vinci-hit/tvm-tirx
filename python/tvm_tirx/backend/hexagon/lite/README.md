@@ -60,9 +60,9 @@ for the chip (default `qcom/sm8750`).
 | Layer | hexagon-lite | tirx-lite (CUDA) |
 | --- | --- | --- |
 | Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
-| Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
+| Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()`, `leader()`, `parallel(n)` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
 | Primitive: memory | `vtcm(shape, dtype, stages=, align=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
-| Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
+| Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=, shared=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
 | Library | `hxl.idioms` | `txl.idioms` |
 
 Primitives exist only for what the ISA has no word for. Everything else is either
@@ -89,6 +89,11 @@ Checked when the kernel is traced (`hxl.contract`); a violation raises
 every worker (SPMD, like a CUDA block whose threads are the HVX hardware threads).
 `hxl.worker_id()` is `threadIdx.x`; `hxl.barrier()` is `__syncthreads()`. VTCM
 allocated *before* the entry is shared by the team; *after* it, private per worker.
+`with hxl.leader():` runs its body on worker 0 only, with no barrier (`if
+(threadIdx.x == 0)`): what one thread does for all, such as shared DMA or driving
+HMX. `with hxl.parallel(n) as i:` shares a loop: each worker runs a contiguous chunk
+of the iterations (an OpenMP `for` inside the region, llama.cpp's range from `ith` /
+`nth`), with no barrier at the end. For one worker both are plain code.
 
 **memory.** `hxl.vtcm((block, cols), "float32", stages=2)` gives a buffer with a
 leading stage axis; `buf[s]` is one stage, `buf[s][r]` one row. Each row is padded
@@ -115,6 +120,12 @@ Loads only (reductions) and stores only (generators) are the same call. `src(t)`
 may read memory: `get_rows` loads its row index from VTCM inside `src`, so each DMA
 descriptor takes a data-dependent source row.
 
+`shared=True` runs one stream for the whole team instead of one per worker: the
+slots are shared VTCM, worker 0 issues every push and pop, every worker runs every
+stage and does its share of it (`hxl.parallel`), and the protocol puts a barrier
+after the pops (the loads are in) and one before the stores (the results are out):
+the fork and join of llama.cpp's `work_queue_run`, once per task.
+
 `hxl.copies(n, dst=, src=, in_flight=8)` is the ring without slots, for copies that
 need no compute (same-type `get_rows`, `cpy`, `concat`): one push per task, then
 `dma_wait(in_flight)` so at most `in_flight` jobs are outstanding (the queue holds
@@ -128,27 +139,54 @@ task `t` while HVX finishes older tasks (llama.cpp's `hmx_f16_mm_2d_pipelined`).
 A task keeps its slots from its first stage to its last, so `depth >= len(stages)`;
 its store and refill are pushed after its last stage. HMX jobs retire in push
 order like DMA jobs, so the pops of a kernel's own jobs line up by construction.
-The HMX matmul is two stages, with the job's output tiles double-buffered:
+A task keeps its slots for all its stages, so a slot is free for the next DMA only
+one task later: `depth = len(stages) + 1` lets each load run under the iteration
+before it. The HMX matmul is two stages, with the job's output tiles
+double-buffered:
 
 ```python
 out = hxl.hmx_tiles(mt * nc, stages=2)                    # job t writes out[t % 2]
 
 def start(t, ins, outs):                                  # stage 0: start HMX job t
-    hxl.hexagon.hmx_push(out[t % 2].ptr(0, 0), act.ptr(0, 0), ins[0].ptr(0, 0),
-                         scales.ptr(0), mt, nc, kt)
+    with hxl.leader():                                    # one HMX unit, one job queue
+        hxl.hexagon.hmx_push(out[t % 2].ptr(0, 0), act.ptr(0, 0), ins[0].ptr(0, 0),
+                             scales.ptr(0), mt, nc, kt)
 
 def finish(t, ins, outs):                                 # stage 1: job t is done
-    hxl.hexagon.hmx_pop()
-    hi.rows_from_tiles(outs[0], out[t % 2], mt, nc)
+    with hxl.leader():
+        hxl.hexagon.hmx_pop()
+    hxl.barrier()                                         # its tiles, for every worker
+    hi.rows_from_tiles(outs[0], out[t % 2], mt, nc, parallel=True)
 
 hxl.stream(n_chunks, loads=[(w_slots, weights)], stores=[(y_slots, results)],
-           stages=[start, finish])
+           stages=[start, finish], depth=3, shared=True)
 ```
 
 One output buffer instead of two still produces the right numbers in the
 interpreter (HMX output lands at its pop), but the harness reports the HMX write
 racing the HVX read of the previous result. Flash attention is three stages with two
 HMX jobs per task (QK in stage 0, PV in stage 1, the f32 accumulation in stage 2).
+
+## HMX and the team
+
+The chip has one HMX unit and one job queue, next to six HVX threads that each have
+their own DMA queue. llama.cpp drives HMX from one thread and fork-joins the HVX
+threads around each job for the dequantization and the tile conversions
+(`work_queue_run`); a kernel here does the same in SPMD form. Worker 0 pushes and
+pops every job inside `hxl.leader()`, the team writes the operand tiles with
+`hxl.parallel` (or `parallel=True` on the conversions), and two barriers hand the
+work over: one between the team's writes and the push, one between the pop and the
+team's reads. Any worker may push or pop, and a pop retires the oldest job whoever
+pushed it, but the runtime does not lock the queue: two workers that use it with no
+barrier in between race on it. The harness reports each of these mistakes:
+
+| Mistake | Finding |
+| --- | --- |
+| no barrier between the team's operand writes and the push | `read_write` or `write_read` on the operand (HMX reads it at the push) |
+| no barrier between the pop and the team's reads of the output | `write_read` on the output tiles |
+| two workers push or pop with no barrier between them | `hmx_queue_race` |
+| a job never popped, or popped twice | `hmx_outstanding_at_exit`, `hmx_pop_empty` |
+| more than 16 jobs outstanding | `hmx_queue_overflow` |
 
 ## Idioms (`hxl.idioms`)
 
@@ -173,7 +211,8 @@ HMX jobs per task (QK in stage 0, PV in stage 1, the f32 accumulation in stage 2
   `copy_shared(dst, src)` (worker 0 copies, the team waits at a barrier)
 - HMX: `tiles_from_rows(tiles, src, row_tiles, col_tiles, transpose=, index=)` and
   `rows_from_tiles(dst, tiles, row_tiles, col_tiles, index=, combine=)` convert VTCM
-  rows to and from fp16 tiles (llama.cpp's `hmx_f16_transfer_act` / `_output`).
+  rows to and from fp16 tiles (llama.cpp's `hmx_f16_transfer_act` / `_output`);
+  `parallel=True` splits the tile row pairs over the team.
   f32 rows convert through qf32 with no shuffle (`tile_pair_from_f32` /
   `f32_from_tile_pair`); f16 rows interleave a row pair with one `vshuff`; with
   `transpose=True` f16 rows become the tiles of their transpose (K for `Q K^T`) by a
@@ -209,7 +248,8 @@ cpy/neg/exp/sigmoid/silu computed in f32 for f32 or f16 rows, `cpy` converting
 between them; binary add/sub/mul with broadcast, on f16 rows in IEEE half), `softmax`
 (scale, optional f32 or f16 mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
 pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
-that HVX dequantizes chunk by chunk under the previous HMX job), `flash_attn` (one
+that HVX dequantizes chunk by chunk under the previous HMX job; worker 0 drives HMX
+and the DMA, the six HVX threads share every conversion), `flash_attn` (one
 head on HMX: f32 Q and O, f16 K, V and mask, online softmax on HVX, a three-stage
 stream over the KV blocks). `tvm_tirx.backend.hexagon.quant` is the host side of the
 quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
@@ -220,8 +260,8 @@ take their row or position from data.
 
 ## Not covered yet
 
-HMX driven from a thread team (the harness models HMX on one thread only, so the
-dequantization runs on the HMX thread too), the other quantized formats (K-quants,
+Flash attention on a team (it still runs on one HVX thread: the row-wise softmax
+between its two HMX jobs is the part to split), the other quantized formats (K-quants,
 IQ, MXFP4), `vgather` / `vscatter` kernels (`cpy` of permuted tensors, `im2col`,
 `upscale`), rope's YaRN scaling, partial rotation and M-RoPE, f16 rope and flash
 attention rows that are not whole tiles (matmul and attention still need `k`, `n`

@@ -49,6 +49,8 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
 
 from __future__ import annotations
 
+import contextlib
+import math
 import struct
 from collections.abc import Callable, Sequence
 
@@ -246,6 +248,31 @@ def f32_from_tile_pair(v):
     return f16_to_f32_shuff(v)
 
 
+@contextlib.contextmanager
+def _grid(extents: Sequence[int], names: Sequence[str], parallel: bool):
+    """Loops over ``extents`` (outermost first); yields their index variables.
+
+    ``parallel=False``: nested serial loops.  ``parallel=True``: one
+    ``hxl.parallel`` loop over the product, so each worker takes a contiguous
+    share of the iterations; the indices come back with ``//`` and ``%``.
+    """
+    if not parallel:
+        with contextlib.ExitStack() as stack:
+            index = [stack.enter_context(T.serial(e)) for e in extents]
+            IRBuilder.name_many(list(names), index)
+            yield index
+        return
+    total = math.prod(extents)
+    with entry.parallel(total) as u:
+        IRBuilder.name("u", u)
+        index, stride = [], total
+        for k, (name, extent) in enumerate(zip(names, extents)):
+            stride //= extent
+            value = u // stride if stride > 1 else u
+            index.append(let(value % extent if k else value, name=name))
+        yield index
+
+
 def _bitrev5(j: int) -> int:
     return int(f"{j:05b}"[::-1], 2)
 
@@ -281,6 +308,7 @@ def tiles_from_rows(
     *,
     transpose: bool = False,
     index: Callable | None = None,
+    parallel: bool = False,
 ):
     """Rows -> fp16 HMX tiles: block ``(r, c)`` of ``src`` (rows ``32r..``, columns
     ``32c..``) becomes tile ``index(r, c)`` (default ``r * col_tiles + c``).
@@ -299,13 +327,19 @@ def tiles_from_rows(
       32-bit word column, so the tile transpose is a word transpose.
 
     f16 rows go 64 columns (two tiles) per vector, so ``col_tiles`` is even.
+
+    ``parallel=True`` splits the work over the team (one ``hxl.parallel`` loop
+    over the tile row pairs, or over the tile pairs when transposing); every
+    worker calls it, and a barrier must follow before HMX or another worker
+    reads the tiles.  llama.cpp runs the same conversion with
+    ``work_queue_run`` over the HVX threads.
     """
     index = index or (lambda r, c: r * col_tiles + c)
     if src.dtype == "float32":
         if transpose:
             raise NotImplementedError("transposed tiles from f32 rows: convert to f16 first")
-        with T.serial(row_tiles) as r, T.serial(col_tiles) as c, T.serial(HMX_TILE // 2) as p:
-            IRBuilder.name_many(["r", "c", "p"], [r, c, p])
+        grid = [row_tiles, col_tiles, HMX_TILE // 2]
+        with _grid(grid, ["r", "c", "p"], parallel) as (r, c, p):
             a = src.vload(HMX_TILE * r + 2 * p, HMX_TILE * c)
             b = src.vload(HMX_TILE * r + 2 * p + 1, HMX_TILE * c)
             tiles.vstore(index(r, c), 64 * p, tile_pair_from_f32(a, b))
@@ -315,15 +349,14 @@ def tiles_from_rows(
     if col_tiles % 2:
         raise ValueError(f"f16 rows go two tiles per vector; col_tiles={col_tiles} is odd")
     if transpose:
-        with T.serial(row_tiles) as r, T.serial(col_tiles // 2) as h:
-            IRBuilder.name_many(["r", "h"], [r, h])
+        with _grid([row_tiles, col_tiles // 2], ["r", "h"], parallel) as (r, h):
             cols = transpose_words_32([src.vload(HMX_TILE * r + j, 64 * h) for j in range(32)])
             for q in range(16):
                 tiles.vstore(index(r, 2 * h), 64 * q, cols[q])
                 tiles.vstore(index(r, 2 * h + 1), 64 * q, cols[16 + q])
         return
-    with T.serial(row_tiles) as r, T.serial(col_tiles // 2) as h, T.serial(HMX_TILE // 2) as p:
-        IRBuilder.name_many(["r", "h", "p"], [r, h, p])
+    grid = [row_tiles, col_tiles // 2, HMX_TILE // 2]
+    with _grid(grid, ["r", "h", "p"], parallel) as (r, h, p):
         v0 = src.vload(HMX_TILE * r + 2 * p, 64 * h)
         v1 = src.vload(HMX_TILE * r + 2 * p + 1, 64 * h)
         pair = let(H.W_vshuff_VVR(v1, v0, -2))
@@ -339,6 +372,7 @@ def rows_from_tiles(
     *,
     index: Callable | None = None,
     combine: Callable | None = None,
+    parallel: bool = False,
 ):
     """fp16 tiles -> f32 rows, the inverse of :func:`tiles_from_rows` for f32 rows.
 
@@ -346,11 +380,11 @@ def rows_from_tiles(
     stores); llama.cpp's ``hmx_f16_transfer_output``.  With ``combine``, each
     row vector is ``combine(old, new, row)`` of the vector already in ``dst``
     and the tile's (one more load per store): an epilogue such as attention's
-    ``o = o * alpha[row] + pv``.
+    ``o = o * alpha[row] + pv``.  ``parallel=True`` splits the tile row pairs
+    over the team, as in :func:`tiles_from_rows`.
     """
     index = index or (lambda r, c: r * col_tiles + c)
-    with T.serial(row_tiles) as r, T.serial(col_tiles) as c, T.serial(HMX_TILE // 2) as p:
-        IRBuilder.name_many(["r", "c", "p"], [r, c, p])
+    with _grid([row_tiles, col_tiles, HMX_TILE // 2], ["r", "c", "p"], parallel) as (r, c, p):
         pair = f32_from_tile_pair(tiles.vload(index(r, c), 64 * p))
         for half, value in enumerate(pair):
             row = HMX_TILE * r + 2 * p + half
@@ -432,7 +466,8 @@ def hmx_matmul(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles):
     ``hmx_tiles``; arguments are the first tile of each buffer (``buf.ptr(0, 0)``
     or a stage view's).  llama.cpp's ``hmx_f16_mm_2d_seq`` waits the same way;
     to overlap the job with HVX work, push it in one stage of a staged
-    ``hxl.stream`` and pop it in a later one (see ``kernels/matmul.py``).
+    ``hxl.stream`` and pop it in a later one (see ``kernels/matmul.py``).  In
+    a team, one worker calls it (``with hxl.leader():``), between barriers.
     """
     T.hexagon.hmx_push(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles)
     T.hexagon.hmx_pop()
@@ -957,9 +992,8 @@ def copy_shared(dst, src):
             "copy_shared writes a VTCM buffer that only worker 0 would see: allocate the "
             "destination with hxl.vtcm(...) before hxl.device_entry so the team shares it"
         )
-    with T.if_(entry.worker_id() == 0):
-        with T.then_():
-            copy(dst, src)
+    with entry.leader():
+        copy(dst, src)
     entry.barrier()
 
 

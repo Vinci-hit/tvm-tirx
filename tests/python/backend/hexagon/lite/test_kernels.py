@@ -139,13 +139,22 @@ def test_matmul(m, n, k):
     assert_clean(kernel.check(matmul.inputs(m, n, k), matmul.reference, rtol=1e-4, atol=1e-4))
 
 
-# m: one partial row tile, exact tiles, a partial second tile; depth 3 and one-tile chunks.
+# m: one partial row tile, exact tiles, a partial second tile; depth 2 (no slot to
+# prefetch into) and one-tile chunks; the team of six and one HVX thread alone.
 @pytest.mark.parametrize(
-    "m, n, k, nc, depth",
-    [(1, 64, 64, 2, 2), (5, 128, 96, 2, 2), (32, 64, 32, 1, 2), (33, 192, 64, 1, 3)],
+    "m, n, k, nc, depth, workers",
+    [
+        (1, 64, 64, 2, 2, 6),
+        (5, 128, 96, 2, 3, 6),
+        (32, 64, 32, 1, 3, 6),
+        (33, 192, 64, 1, 3, 6),
+        (70, 128, 64, 2, 2, 6),
+        (5, 128, 96, 2, 3, 1),
+        (33, 192, 64, 1, 2, 1),
+    ],
 )
-def test_matmul_hmx(m, n, k, nc, depth):
-    kernel = matmul.make_hmx_kernel(m, n, k, nc=nc, depth=depth)
+def test_matmul_hmx(m, n, k, nc, depth, workers):
+    kernel = matmul.make_hmx_kernel(m, n, k, nc=nc, depth=depth, workers=workers)
     data = matmul.hmx_inputs(m, n, k)
     assert_clean(kernel.check(data, matmul.hmx_reference, rtol=2e-3, atol=1e-3))
 
@@ -157,18 +166,21 @@ def test_matmul_hmx_needs_whole_tiles():
         matmul.make_hmx_kernel(4, 64, 64, weights="q4_k")
 
 
-# Quantized weights dequantized into fp16 tiles on HVX, chunk by chunk.
+# Quantized weights dequantized into fp16 tiles on HVX, chunk by chunk, by the team.
 @pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
-@pytest.mark.parametrize("m, n, k, nc", [(5, 128, 96, 2), (33, 64, 64, 1)])
-def test_matmul_hmx_quantized(weights, m, n, k, nc):
-    kernel = matmul.make_hmx_kernel(m, n, k, weights=weights, nc=nc)
+@pytest.mark.parametrize(
+    "m, n, k, nc, workers", [(5, 128, 96, 2, 6), (33, 64, 64, 1, 6), (5, 128, 96, 2, 1)]
+)
+def test_matmul_hmx_quantized(weights, m, n, k, nc, workers):
+    kernel = matmul.make_hmx_kernel(m, n, k, weights=weights, nc=nc, workers=workers)
     data = matmul.hmx_inputs(m, n, k, weights=weights)
     ref = functools.partial(matmul.hmx_reference, weights=weights)
     assert_clean(kernel.check(data, ref, rtol=2e-3, atol=1e-3))
 
 
-def test_matmul_hmx_with_one_dequant_buffer_is_a_race():
-    kernel = matmul.make_hmx_kernel(5, 128, 64, weights="q4_0", w16_stages=1)
+@pytest.mark.parametrize("workers", [1, 6])
+def test_matmul_hmx_with_one_dequant_buffer_is_a_race(workers):
+    kernel = matmul.make_hmx_kernel(5, 128, 64, weights="q4_0", w16_stages=1, workers=workers)
     data = matmul.hmx_inputs(5, 128, 64, weights="q4_0")
     ref = functools.partial(matmul.hmx_reference, weights="q4_0")
     report = kernel.check(data, ref, rtol=2e-3, atol=1e-3)
@@ -342,6 +354,8 @@ def test_hmx_matmul_compiles_with_aligned_tiles():
     ll = matmul.make_hmx_kernel(5, 128, 96).llvm_ir()
     assert "tirx_hexagon_hmx_push" in ll and "tirx_hexagon_hmx_pop" in ll
     assert "llvm.hexagon.V6." in ll
+    # The team: one launch, barriers between the leader's HMX calls and the team's tiles.
+    assert "TVMBackendParallelLaunch" in ll and "TVMBackendParallelBarrier" in ll
     # VTCM arena offsets of the HMX operands: tiles 2048-byte, scales 256-byte aligned.
     offsets = dict(
         re.findall(r"%(act|w|out|scales) = getelementptr inbounds[^,]*, ptr %\w+, i32 (\d+)", ll)

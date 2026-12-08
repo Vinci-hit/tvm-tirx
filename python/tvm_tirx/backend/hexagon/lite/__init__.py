@@ -29,8 +29,10 @@ traced PTX-level DSL TIRx kernels are written in.  Same three layers::
 
    entry
        ``@hxl.kernel``, ``hxl.device_entry(workers=6)``, ``hxl.worker_id()``,
-       ``hxl.num_workers()``, ``hxl.barrier()``: the team of HVX hardware
-       threads (llama.cpp's ``work_queue_run``).
+       ``hxl.num_workers()``, ``hxl.barrier()``, ``hxl.leader()``,
+       ``hxl.parallel(n)``: the team of HVX hardware threads (llama.cpp's
+       ``work_queue_run``), what one of them does for all, and a loop they
+       share.
    memory
        ``hxl.vtcm(shape, dtype, stages=k)``, ``buf[stage]``,
        ``buf.vload / vstore / ptr``, ``hxl.rows(...)`` and ``hxl.dma(dst, src)``:
@@ -57,7 +59,7 @@ from tvm_tirx.script import tirx as _T
 
 from . import idioms
 from .contract import ContractError, check_contract, inspect_contract
-from .entry import Kernel, barrier, device_entry, kernel, num_workers, worker_id
+from .entry import Kernel, barrier, device_entry, kernel, leader, num_workers, parallel, worker_id
 from .memory import Rows, VBuf, dma, hmx_tiles, local, rows, vtcm
 from .pipeline import copies, stream
 
@@ -87,8 +89,10 @@ __all__ = [
     "idioms",
     "inspect_contract",
     "kernel",
+    "leader",
     "local",
     "num_workers",
+    "parallel",
     "rows",
     "stream",
     "vtcm",
