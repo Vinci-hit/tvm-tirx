@@ -61,7 +61,7 @@ for the chip (default `qcom/sm8750`).
 | --- | --- | --- |
 | Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
 | Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()`, `leader()`, `parallel(n)` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
-| Primitive: memory | `vtcm(shape, dtype, stages=, align=, pitch=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)`, `buf.vgather(idx, region, offsets)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
+| Primitive: memory | `vtcm(shape, dtype, stages=, align=, pitch=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/vloadu/vstoreu/load/store/ptr`, `rows(...)`, `view.take(...)`, `dma(dst, src)`, `buf.vgather(idx, region, offsets)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
 | Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=, shared=)`, `stage(work, before=, after=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
 | Library | `hxl.idioms` | `txl.idioms` |
 
@@ -81,7 +81,9 @@ Checked when the kernel is traced (`hxl.contract`); a violation raises
 - VTCM sizes are static and must fit the chip (shared + workers x private).
 - Vector accesses are aligned `vmem`: the element index is a multiple of the lanes
   (32 for f32, 64 for f16). `hxl.vtcm` pads every row to whole vectors, so any row
-  width works; a masked `vmem` store (`vmem_QRIV`) may only target VTCM.
+  width works; a masked `vmem` store (`vmem_QRIV`) may only target VTCM. The
+  unaligned form is asked for by name (`vloadu` / `vstoreu`, one `vmemu`) and must
+  stay inside its row.
 - `vgather` and `vscatter` work within VTCM: the destination vector of a gather and
   the region of either.
 
@@ -108,11 +110,16 @@ and `buf.vstore(r, c, v)` are one aligned `vmem` each (the value is reinterprete
 the buffer's element type, so qf32 or integer results store without a cast);
 `buf.vstore(r, c, v, count=k)` writes only the first `k` elements
 (`vmem_QRIV(Q_vsetq_R(k * size), ...)`, llama.cpp's `hvx_vec_store_a`).
+`buf.vloadu(r, c)` and `buf.vstoreu(r, c, v)` are the same vector at any element,
+one `vmemu` each, for a position that the data's shape decides and not the vector
+size (see "Unaligned vectors" below).
 `hxl.rows(t, r0, n, cols=(c0, w))` names `n` rows of a tensor or view;
 `hxl.dma(dst, src)` emits one `dma_push` whose strides, row size and row count come
 from the two views, so they cannot disagree. `n` and `w` may be run-time values (the
 short last block of a tensor); a run-time width must be the same expression on both
-sides. `hxl.hmx_tiles(count, stages=)` is a `(count, 1024)` fp16 buffer of HMX
+sides. `view.take(first, n, cols=(c0, w))` is a window of a window, counted from the
+view's own first row and column: how a copy in blocks steps through any view.
+`hxl.hmx_tiles(count, stages=)` is a `(count, 1024)` fp16 buffer of HMX
 tiles, 2048-byte aligned in the VTCM arena; `buf.ptr(i, 0)` is tile `i` as
 `hmx_push` takes it.
 
@@ -138,9 +145,9 @@ may read memory: `get_rows` loads its row index from VTCM inside `src`, so each 
 descriptor takes a data-dependent source row.
 
 `hxl.copies(n, dst=, src=, in_flight=8)` is the ring without slots, for copies that
-need no compute (same-type `get_rows`, `cpy`, `concat`): one push per task, then
-`dma_wait(in_flight)` so at most `in_flight` jobs are outstanding (the queue holds
-255), then a flush. It is llama.cpp's push-until-full loop.
+need no compute (same-type `get_rows` and `set_rows`, the pieces of a fill): one push
+per task, then `dma_wait(in_flight)` so at most `in_flight` jobs are outstanding (the
+queue holds 255), then a flush. It is llama.cpp's push-until-full loop.
 
 With `stages=[f0, f1, ...]` instead of `compute=` the stream is a software
 pipeline: stage `k` of task `t` runs in iteration `t + k`, and an iteration runs
@@ -261,8 +268,17 @@ between race on it. The harness reports each of these mistakes:
   exact, whatever its neutral element. `compute="float32"` lets `fn` see f32 vectors
   for f16 rows: with only f16 rows the halves are the even and odd elements (no
   shuffle), next to f32 rows they are elements 0-31 and 32-63.
-- work and copies: `split(n)`, `row_blocks(rows, block)`, `copy(dst, src)`,
-  `copy_shared(dst, src)` (worker 0 copies, the team waits at a barrier)
+  `store_all(view, v)` stores one vector everywhere in a VTCM view (llama.cpp's
+  `hvx_splat_a`: the tile of a fill), and `repeat_row(row, n, reps)` repeats a row's
+  first `n` elements along it with unaligned stores (`repeat_pitch(n, reps, dtype)`
+  is the row length that takes)
+- work: `split(n)`, `row_blocks(rows, block)`
+- copies: `copy_shared(dst, src)` (worker 0 copies into shared VTCM, the team waits
+  at a barrier), and three that are DMA alone, each ending in a `dma_wait(0)`:
+  `copy(dst, src)` (a window from a window, in blocks of at most 65535 rows),
+  `copy_wrapped(dst, src, origin)` (the source read cyclically in both directions,
+  cut into runs by `wrap_runs`) and `fill(dst, tile)` (a window written from a tile
+  of one value, split over the team)
 - HMX: `tiles_from_rows(tiles, src, row_tiles, col_tiles, transpose=, index=)` and
   `rows_from_tiles(dst, tiles, row_tiles, col_tiles, index=, combine=)` convert VTCM
   rows to and from fp16 tiles (llama.cpp's `hmx_f16_transfer_act` / `_output`);
@@ -330,6 +346,96 @@ Offsets of 2-byte elements are 16 bits: `buf.vgather` rejects a region that may 
 more than 32768 bytes (llama.cpp's bound), so give a run-time row count a static
 bound (`hxl.min(64, ...)`).
 
+## Copies and fills by DMA alone
+
+A 2-D DMA descriptor is a window copy: a row count, a row size, and a stride of its
+own on each side. An operator that only moves data is therefore some windows of the
+result written from some windows of the source, and `hi.copy(dst, src)` writes one
+(in blocks of rows when it has more than the 65535 a descriptor can count):
+
+| Operator | Windows |
+| --- | --- |
+| `cpy` of one type | all of `Y` from all of `X` |
+| `concat` | each input into its part of `Y` |
+| `roll` | `X` cut where it wraps: two runs of rows x two of columns |
+| circular `pad` | the same with a larger `Y`: three runs x three for a border no wider than `X` |
+| `fill` | `Y` from a VTCM tile of one value |
+| zero `pad` | `X` into the interior of `Y`, and up to four border windows from a tile of zeros |
+
+`hi.copy_wrapped(dst, src, origin=(r, c))` is the cyclic read: `dst[i, j] =
+src[(r + i) mod R, (c + j) mod C]`. `hi.wrap_runs` cuts each axis where the source
+wraps, and each pair of a row run and a column run is one window copy. So `cpy`,
+`concat`, `roll` and the circular `pad` are DDR to DDR descriptors from one thread,
+with no VTCM, no HVX and no team. In CUDA terms the DMA engine is a strided `memcpy`
+that runs beside the kernel, and these kernels only queue copies.
+
+`hi.fill(dst, tile)` uses the other freedom of a descriptor: its two sides need not
+have the same stride. A tile that holds one value reads as rows of any width, so one
+descriptor writes `tile // width` rows of the window from the tile's first elements,
+and a row wider than the tile goes in tile-sized pieces. The tile is a 1-D VTCM
+buffer that `hi.store_all(tile, hi.splat_f32(v))` fills once, which is the only HVX
+work. The pieces are split over the team, each worker with a tile of its own
+(llama.cpp's `fill_thread_contiguous`, 16 KiB at most); many jobs that read the same
+bytes do not race.
+
+The symbolic check proves every descriptor of the one-thread kernels in range and in
+bounds, for tensors too large to run (100000 rows are two descriptors). It does not
+bound a team's worker id yet, so it proves `fill` for one worker and leaves a team's
+`fill` to the run.
+
+```python
+hxl.device_entry(workers=workers)
+tile = hxl.vtcm((elems,), dtype)                 # after the entry: one per worker
+hi.store_all(tile, hi.splat_f32(value))
+hi.fill(hxl.rows(Y, 0, rows), tile)              # this worker's share of the pieces
+```
+
+| Mistake | Finding |
+| --- | --- |
+| only the tile's first vector stored | `uninitialized_dependency` (the jobs read all of it) |
+| one tile for the team, stored by every worker | `write_write`, `write_read` on the tile |
+| a border window of `pad` left out | `mismatch`: the tests hand `Y` over holding other data |
+| `set_rows` with one index twice | `write_write` on `Y` when the two DMA jobs are in flight together, on one queue too |
+| a `set_rows` index out of range | `out_of_bounds` |
+
+## Unaligned vectors
+
+`vmemu` moves a vector at any byte. A kernel needs it where a position follows from
+the data's shape: the repetitions of a 7-element row start at elements 7, 14, 21.
+`buf.vloadu` and `buf.vstoreu` are that instruction (where the compiler can prove the
+element a multiple of the lanes it emits the aligned `vmem`). A `vmemu` store has no
+masked form: all 128 bytes are written, so the bytes behind the ones that matter
+must be free to overwrite. Two rules do that:
+
+- store in rising order, so each store covers what the one before spilled;
+- give the row room for the last store: a `pitch=` of whole vectors, longer than the
+  data.
+
+`hi.repeat_row(row, n, reps)` follows both. It doubles what is in place: with `f`
+elements there, the next `min(f, n * reps - f)` are a copy of the row's start, `f`
+elements further on, one aligned load and one unaligned store per vector.
+
+```python
+pitch = hi.repeat_pitch(cols, reps, dtype)       # the data, plus room for the last store
+y_slots = hxl.vtcm((block, cols * reps), dtype, stages=2, pitch=pitch)
+
+def compute(t, ins, outs):
+    with hxl.serial(blocks.nrows(t)) as r:
+        hi.row_map(lambda v: v, outs[0][r], [ins[0][r]], cols)   # X's row, at the start
+        hi.repeat_row(outs[0][r], cols, reps)                    # then along the row
+```
+
+The cost follows the row's length and not the unit, about `n * reps / lanes +
+log2(reps)` stores: one element broadcast to a thousand is ten passes and 36 stores,
+with no special case (llama.cpp's `repeat_fill_vtcm_same` copies the unit `reps`
+times and has a splat for a unit of one). The harness interprets a `vmemu` at its
+exact bytes:
+
+| Mistake | Finding |
+| --- | --- |
+| runs stored in falling order: a store spills into what is in place | `mismatch` |
+| no room in the row for a vector | rejected when traced if the element is static, else `out_of_bounds` |
+
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
@@ -351,25 +457,29 @@ DDR -> DDR copies, f16 -> f32 through HVX) and `rope` (normal and neox, f32: a
 per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it;
 the frequencies are vector literals) take their row or position from data.
 
-The operators that only move data need no compute at all, or one gather. `cpy` of
-one type and `concat` (two copies into two windows of the result,
-`hxl.rows(Y, r0, n, cols=(c0, w))`) are DDR -> DDR descriptors from one thread
-(`hxl.copies`): no VTCM, no HVX, no team, and the symbolic check proves every
-descriptor in range and in bounds, also for tensors too large to run. `cpy` to
-another float type is the identity of the unary kernel. `cpy.make_transposed`
-(`ggml_cont` of a permuted view) streams tiles of llama.cpp's layout (about 64 KiB:
-up to 256 source rows, f16 at most 256 columns) and turns each with gathers, as
-above.
+The operators that only move data need little or no compute. `cpy` of one type,
+`concat`, `roll` and a circular `pad` are window copies, and `fill` and a zero `pad`
+write windows from a tile (both above). `repeat` (`np.tile`, also f32 <-> f16)
+streams the rows of `X` through VTCM and builds each result row there with
+`hi.repeat_row`. `set_rows` (`Y[Idx[i]] = X[i]`) mirrors `get_rows`: the destination
+row of each descriptor is read from VTCM, rows of one type are DDR -> DDR copies and
+f32 <-> f16 rows stream through HVX. `cpy` to another float type is the identity of
+the unary kernel. `cpy.make_transposed` (`ggml_cont` of a permuted view) streams
+tiles of llama.cpp's layout (about 64 KiB: up to 256 source rows, f16 at most 256
+columns) and turns each with gathers, as above. Where llama.cpp streams rows through
+VTCM for `pad` and a same-type `set_rows`, these kernels move the same bytes with
+DMA alone; which is faster on the device is not measured.
 
 ## Not covered yet
 
 The other quantized formats (K-quants, IQ, MXFP4), the other gather users (`im2col`,
 `upscale`, top-k, llama.cpp's `gather_rows` packing of narrow strided rows and the
 `packed` transposition of short rows) and every `vscatter` kernel (the harness
-models scatters; the library has no primitive for them yet), the other operators
-that move data (`repeat`, `pad`, `roll`, `fill`, `set_rows`: llama.cpp streams their
-rows through VTCM with a vector copy or splat in between), `concat` and transposing
-`cpy` with a type change, rope's YaRN scaling, partial rotation and M-RoPE, f16 rope
+models scatters; the library has no primitive for them yet), what the operators that
+move data leave out (`set_rows` into Q8_0 rows, `repeat` of rows too long for VTCM,
+`fill` of a tensor whose rows are not contiguous, the VTCM path that llama.cpp's
+`roll` takes on several devices, `concat` and transposing `cpy` with a type change),
+rope's YaRN scaling, partial rotation and M-RoPE, f16 rope
 and flash attention rows that are not whole tiles (matmul and attention still need
 `k`, `n` and head sizes that are multiples of 32), the f16 sum-of-squares fast path
 (`Wsf_vmpyacc_WsfVhfVhf`; the row loops widen first), and constant tables larger

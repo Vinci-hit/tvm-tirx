@@ -32,11 +32,16 @@ from tvm_tirx.backend.hexagon.kernels import (
     concat,
     cpy,
     elementwise,
+    fill,
     flash_attn,
     get_rows,
     matmul,
     norm,
+    pad,
+    repeat,
+    roll,
     rope,
+    set_rows,
     softmax,
 )
 
@@ -47,6 +52,8 @@ ROW_SHAPES = [(1, 32), (5, 64), (13, 64), (16, 128)]
 # Row widths with a partial last vector: less than one f32 vector, one f16 vector + a bit,
 # three f32 vectors + 4 elements.
 TAIL_COLS = [7, 37, 100]
+# An f32 VTCM allocation of the shape given, as the script prints it.
+VTCM_F32 = 'T.alloc_tensor(ty_args=[T.Tensor(({}), T.float32, scope="global.vtcm")])'
 
 
 def assert_clean(report):
@@ -360,9 +367,8 @@ def test_cpy_transposed_tiles_follow_llama_cpp():
     # The staged tile's rows are one element more than its width apart; the offsets of
     # a gather are that pitch in bytes, and its limit the last row a short tile has.
     script = cpy.make_transposed(70, 100).func.script()
-    vtcm = 'T.alloc_tensor(ty_args=[T.Tensor(({}), T.float32, scope="global.vtcm")])'
-    assert "staged = " + vtcm.format("2, 96, 129") in script
-    assert "turned = " + vtcm.format("2, 128, 96") in script
+    assert "staged = " + VTCM_F32.format("2, 96, 129") in script
+    assert "turned = " + VTCM_F32.format("2, 128, 96") in script
     assert "T.Shuffle([T.int32(0), T.int32(516), T.int32(1032)," in script
     assert "- 1) * 129 + 1) * 4 - 1, down)" in script
     with pytest.raises(ValueError, match="whole vectors of source rows"):
@@ -422,12 +428,233 @@ def test_concat_is_one_descriptor_per_side():
         concat.make_kernel((4, 6), (4, 6), 2)
 
 
+# -- fill, roll, pad, repeat, set_rows -------------------------------------------------
+
+
+# A tile of one vector, rows wider than a 16 KiB tile (f32: pieces of a row), one worker.
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize(
+    "rows, cols, workers", [(10, 7, 6), (3, 300, 6), (40, 33, 1), (2, 5000, 6)]
+)
+def test_fill(dtype, rows, cols, workers):
+    kernel = fill.make_kernel(rows, cols, -2.5, dtype=dtype, workers=workers)
+    script = kernel.func.script()
+    # One splat per worker; after that the DMA engine does the work.
+    assert script.count("T.hvx.") == 1 and "dma_pop" not in script
+    ref = functools.partial(fill.reference, value=-2.5)
+    assert_clean(kernel.check(fill.inputs(rows, cols, dtype=dtype), ref, rtol=0, atol=0))
+
+
+def test_fill_tiles_follow_llama_cpp():
+    # htp_kparams_solve_fill: a worker's share of the tensor in whole vectors, at most 16 KiB.
+    assert fill.tile_elems(10, 7) == 32  # 2 rows of 28 bytes: one vector
+    assert fill.tile_elems(6, 100, workers=1) == 608  # 2400 bytes round up to 2432
+    assert fill.tile_elems(600, 64) == 4096 and fill.tile_elems(600, 128, F16) == 8192
+    kernel = fill.make_kernel(3, 40, 1.0)
+    assert kernel.workers == 3  # no more workers than rows
+    assert "tile = " + VTCM_F32.format("64,") in kernel.func.script()
+    assert "T.hvx.Vh_vsplat_R(" in fill.make_kernel(3, 40, 1.0, dtype=F16).func.script()
+    with pytest.raises(ValueError, match="fill writes"):
+        fill.make_kernel(3, 40, 1.0, dtype="int32")
+
+
+# Both axes, one axis, no shift (one copy), shifts past the size and negative ones.
+ROLLS = [
+    ((10, 7), (3, -2), 4),
+    ((10, 7), (0, 0), 1),
+    ((10, 7), (-13, 9), 4),
+    ((1, 300), (0, 5), 2),
+    ((6, 1), (2, 0), 2),
+    ((10, 7), (20, 3), 2),
+]
+
+
+@pytest.mark.parametrize("dtype", [F32, F16, "int8"])
+@pytest.mark.parametrize("shape, shift, windows", ROLLS)
+def test_roll(dtype, shape, shift, windows):
+    kernel = roll.make_kernel(*shape, shift, dtype=dtype)
+    script = kernel.func.script()
+    # llama.cpp's roll_dma_contiguous: a descriptor per window, DDR to DDR, one thread.
+    assert kernel.workers == 1 and kernel.session.vtcm_bytes() == 0
+    assert script.count("T.hexagon.dma_push(") == windows and "T.hvx." not in script
+    ref = functools.partial(roll.reference, shift=shift)
+    assert_clean(kernel.check(roll.inputs(*shape, dtype=dtype), ref, rtol=0, atol=0))
+
+
+def test_roll_of_many_rows_goes_in_blocks():
+    kernel = roll.make_kernel(10, 7, (3, 2), block=2)
+    # Four windows of 3, 3, 7 and 7 rows, two rows to a descriptor.
+    loops = re.findall(r"for t(?:_\d+)? in range\((\d+)\)", kernel.func.script())
+    assert loops == ["2", "2", "4", "4"]
+    ref = functools.partial(roll.reference, shift=(3, 2))
+    assert_clean(kernel.check(roll.inputs(10, 7), ref, rtol=0, atol=0))
+
+
+# A border on every side, on one side, none, around rows wider than the zeros tile.
+PADS = [
+    ((10, 7), ((2, 1), (3, 4)), 4),
+    ((10, 7), ((0, 0), (0, 5)), 1),
+    ((10, 7), ((3, 0), (0, 0)), 1),
+    ((5, 6), ((0, 0), (0, 0)), 0),
+    ((4, 5000), ((1, 1), (2, 2)), 4),
+]
+
+
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize("shape, pads, borders", PADS)
+def test_pad_with_zeros(dtype, shape, pads, borders):
+    kernel = pad.make_kernel(*shape, pads, dtype=dtype)
+    script = kernel.func.script()
+    assert kernel.workers == 1 and len(pad.border(*shape, pads)) == borders
+    # X is one copy into the interior window; the border is DMA from a tile of zeros.
+    assert script.count("T.hexagon.dma_push(") == 1 + borders and "dma_pop" not in script
+    assert script.count("T.hvx.") == (1 if borders else 0)  # V_vzero for the tile
+    assert kernel.session.vtcm_bytes() <= 16 * 1024 + 128
+    ref = functools.partial(pad.reference, pads=pads)
+    assert_clean(kernel.check(pad.inputs(*shape, pads, dtype=dtype), ref, rtol=0, atol=0))
+
+
+def test_pad_zeros_tile_holds_the_largest_border_window():
+    def zeros(shape, pads, dtype=F32):
+        script = pad.make_kernel(*shape, pads, dtype=dtype).func.script()
+        return int(re.search(r"zeros = .*T\.Tensor\(\((\d+),\)", script).group(1))
+
+    assert zeros((10, 7), ((2, 1), (3, 4))) == 64  # 10 rows x 4 columns = 160 B -> 256 B
+    assert zeros((10, 7), ((0, 0), (0, 1))) == 32
+    assert zeros((4, 5000), ((1, 1), (2, 2))) == 4096  # 16 KiB at most
+    assert zeros((4, 5000), ((1, 1), (2, 2)), F16) == 5056  # a row of 5004 fits
+
+
+def test_pad_border_window_left_out_is_caught(monkeypatch):
+    # Y arrives holding other data: a border that is not written shows it.
+    shape, pads = (10, 7), ((2, 1), (3, 4))
+    border = pad.border
+    monkeypatch.setattr(pad, "border", lambda *args: border(*args)[:-1])
+    kernel = pad.make_kernel(*shape, pads)
+    monkeypatch.undo()
+    ref = functools.partial(pad.reference, pads=pads)
+    report = kernel.check(pad.inputs(*shape, pads), ref, rtol=0, atol=0)
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+
+
+# The same borders, and one wider than the tensor (the source wraps more than once).
+CIRCULAR = [*[(shape, pads) for shape, pads, _ in PADS[:4]], ((3, 4), ((7, 2), (5, 9)))]
+
+
+@pytest.mark.parametrize("dtype", [F32, "int8"])
+@pytest.mark.parametrize("shape, pads", CIRCULAR)
+def test_pad_circular(dtype, shape, pads):
+    kernel = pad.make_kernel(*shape, pads, mode="circular", dtype=dtype)
+    script = kernel.func.script()
+    assert kernel.workers == 1 and kernel.session.vtcm_bytes() == 0 and "T.hvx." not in script
+    ref = functools.partial(pad.reference, pads=pads, mode="circular")
+    assert_clean(kernel.check(pad.inputs(*shape, pads, dtype=dtype), ref, rtol=0, atol=0))
+
+
+def test_pad_options_are_checked():
+    with pytest.raises(ValueError, match="mode must be one of"):
+        pad.make_kernel(4, 4, ((1, 1), (1, 1)), mode="reflect")
+    with pytest.raises(ValueError, match="pads are not negative"):
+        pad.make_kernel(4, 4, ((1, -1), (1, 1)))
+
+
+# A short row tiled both ways, a column and a row broadcast, both conversions, whole
+# vectors (no store past the data), several rows per slot with a short last block, and
+# nothing to repeat.
+REPEATS = [
+    (5, 7, (2, 3), F32, None, {}),
+    (4, 1, (1, 200), F32, None, {}),
+    (1, 37, (9, 1), F16, None, {}),
+    (13, 33, (2, 4), F32, F16, {}),
+    (13, 100, (3, 2), F16, F32, {"block": 2}),
+    (3, 64, (2, 2), F32, None, {"workers": 1}),
+    (7, 5, (1, 1), F32, None, {}),
+    (11, 3, (2, 50), F16, None, {"block": 4, "workers": 2}),
+]
+
+
+@pytest.mark.parametrize("rows, cols, reps, dtype, out_dtype, options", REPEATS)
+def test_repeat(rows, cols, reps, dtype, out_dtype, options):
+    kernel = repeat.make_kernel(rows, cols, reps, dtype=dtype, out_dtype=out_dtype, **options)
+    data = repeat.inputs(rows, cols, reps, dtype=dtype, out_dtype=out_dtype)
+    assert_clean(kernel.check(data, repeat.reference, rtol=0, atol=0))
+
+
+def test_repeat_builds_each_row_in_vtcm():
+    # 7 elements, 3 times: 21 pad to 32, but the store at 14 is a whole vector.
+    script = repeat.make_kernel(5, 7, (2, 3)).func.script()
+    assert "y = " + VTCM_F32.format("2, 5, 64") in script
+    assert len(re.findall(r"y\[t % 2, \w+, (7:39|14:46)\] = ", script)) == 2, script
+    # A column of 4 broadcast to 200: 8 doubling passes, not 199 copies.
+    script = repeat.make_kernel(4, 1, (1, 200)).func.script()
+    assert len(re.findall(r"y\[t % 2, .*:.*\] = ", script)) == 8, script
+    # By default a slot holds 32 KiB of result rows.
+    script = repeat.make_kernel(600, 64, (1, 2)).func.script()
+    assert "y = " + VTCM_F32.format("2, 64, 128") in script
+    with pytest.raises(ValueError, match="repeat moves"):
+        repeat.make_kernel(4, 4, (2, 2), dtype="int32")
+    with pytest.raises(ValueError, match="reps are at least 1"):
+        repeat.make_kernel(4, 4, (0, 2))
+
+
+SET_ROWS_TYPES = [(F32, F32), (F16, F16), (F32, F16), (F16, F32)]
+
+
+@pytest.mark.parametrize("dtype, out_dtype", SET_ROWS_TYPES)
+@pytest.mark.parametrize("n_dst, n_idx, cols", [(20, 9, 70), (5, 5, 33)])
+def test_set_rows(dtype, out_dtype, n_dst, n_idx, cols):
+    kernel = set_rows.make_kernel(n_dst, n_idx, cols, dtype=dtype, out_dtype=out_dtype)
+    script = kernel.func.script()
+    assert ("T.hvx." in script) == (dtype != out_dtype)  # one type: DDR -> DDR copies only
+    data = set_rows.inputs(n_dst, n_idx, cols, dtype=dtype, out_dtype=out_dtype)
+    assert_clean(kernel.check(data, set_rows.reference, rtol=0, atol=0))
+
+
+# Two rows of X go to row 3 of Y: rows 0 and 8 belong to different workers, rows 0
+# and 1 to one worker, whose two DMA jobs are in flight together.
+@pytest.mark.parametrize("idx", [[3, 0, 1, 2, 4, 5, 6, 7, 3], [3, 3, 1, 2, 4, 5, 6, 7, 8]])
+@pytest.mark.parametrize("dtype, out_dtype", [(F32, F32), (F32, F16)])
+def test_set_rows_twice_to_one_row_is_a_race(dtype, out_dtype, idx):
+    kernel = set_rows.make_kernel(20, 9, 70, dtype=dtype, out_dtype=out_dtype)
+    data = set_rows.inputs(20, 9, 70, dtype=dtype, out_dtype=out_dtype)
+    data["Idx"] = np.array(idx, np.int32)
+    report = kernel.check(data, set_rows.reference, rtol=0, atol=0)
+    assert {f.kind for f in report.findings} == {"write_write"}, report.format()
+    assert all("Y" in f.message for f in report.findings)
+
+
+def test_set_rows_twice_in_turn_is_the_later_row():
+    # One worker converting rows: the store of row 0 has landed long before row 8 is
+    # pushed, so the two are ordered and row 8 stays, as in the reference.
+    kernel = set_rows.make_kernel(20, 9, 70, out_dtype=F16, workers=1)
+    data = set_rows.inputs(20, 9, 70, out_dtype=F16)
+    data["Idx"] = np.array([3, 0, 1, 2, 4, 5, 6, 7, 3], np.int32)
+    assert_clean(kernel.check(data, set_rows.reference, rtol=0, atol=0))
+
+
+def test_set_rows_index_out_of_range_is_caught():
+    kernel = set_rows.make_kernel(20, 9, 70)
+    data = set_rows.inputs(20, 9, 70)
+    data["Idx"][4] = 20
+    report = kernel.check(data, {"Y": data["Y"]}, rtol=0, atol=0)
+    assert "out_of_bounds" in {f.kind for f in report.findings}, report.format()
+
+
 def test_dma_only_copies_are_proven_for_tensors_too_large_to_run():
     # 100000 rows are two descriptors, of at most 65535 rows each.  The symbolic check
     # proves every descriptor in range and in bounds without running the kernel ...
-    for kernel in (cpy.make_kernel(100000, 4), concat.make_kernel((70000, 5), (70000, 3), 1)):
+    big = ((70000, 5), (3, 4))  # a border of 70000 rows above
+    for kernel in (
+        cpy.make_kernel(100000, 4),
+        concat.make_kernel((70000, 5), (70000, 3), 1),
+        roll.make_kernel(100000, 40, (70000, -3)),
+        pad.make_kernel(100000, 40, big),
+        pad.make_kernel(100000, 40, big, mode="circular"),
+        fill.make_kernel(100000, 40, 1.5, workers=1),
+        repeat.make_kernel(50, 7, (2, 3), workers=1),
+    ):
         result = harness.symcheck(kernel.func)
-        assert result.report.verdict == "clean", result.report.format()
+        assert result.report.verdict == "clean", (kernel, result.report.format())
         assert set(result.proven) == {"bounds", "vtcm", "dma"}
     # ... and finds the one of a block that is too large.
     report = harness.symcheck(cpy.make_kernel(100000, 4, block=70000).func).report
@@ -502,6 +729,8 @@ KERNELS = {
     "softmax_mask_f16_tail": lambda: softmax.make_kernel(13, 100, mask=True, mask_dtype=F16),
     "cpy_f32_f16": lambda: cpy.make_kernel(13, 100, out_dtype=F16),
     "cpy_transposed": lambda: cpy.make_transposed(70, 100),
+    "repeat": lambda: repeat.make_kernel(13, 33, (2, 4)),
+    "set_rows_f32_f16": lambda: set_rows.make_kernel(40, 13, 100, out_dtype=F16),
 }
 
 
@@ -539,11 +768,37 @@ def test_get_rows_copies_compile():
 @needs_llvm
 @pytest.mark.usefixtures("fake_hexagon_linker")
 def test_dma_only_copies_compile_without_hvx_or_a_team():
-    for kernel in (cpy.make_kernel(100, 64), concat.make_kernel((5, 64), (5, 32), 1)):
+    pads = ((2, 1), (3, 4))
+    for kernel in (
+        cpy.make_kernel(100, 64),
+        roll.make_kernel(10, 64, (3, -2)),
+        pad.make_kernel(10, 64, pads, mode="circular"),
+        concat.make_kernel((5, 64), (5, 32), 1),
+    ):
         ll = kernel.llvm_ir()
-        assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_flush" in ll
+        assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_wait" in ll
         assert "llvm.hexagon.V6." not in ll and "TVMBackendParallelLaunch" not in ll
     assert len(re.findall(r"call [^@]*@tirx_hexagon_dma_push\(", ll)) == 2  # one per side
+    # A fill is one splat per worker, zeros for a pad need no instruction but the stores.
+    ll = fill.make_kernel(13, 100, 2.5).llvm_ir()
+    assert "TVMBackendParallelLaunch" in ll and "tirx_hexagon_dma_pop" not in ll
+    ll = pad.make_kernel(10, 64, pads).llvm_ir()
+    assert "TVMBackendParallelLaunch" not in ll and "zeroinitializer" in ll
+    assert len(re.findall(r"call [^@]*@tirx_hexagon_dma_push\(", ll)) == 5
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_repeat_compiles_to_unaligned_stores():
+    # Repetition k of a 33-element unit starts at element 33 * k: vmemu, the load vmem.
+    asm = repeat.make_kernel(13, 33, (2, 4)).compile().mod.imports[0].inspect_source("s")
+    stores = [line for line in asm.splitlines() if "vmem" in line and "= vmem" not in line]
+    loads = [line for line in asm.splitlines() if "= vmem" in line]
+    assert any("vmemu(" in line for line in stores), asm
+    assert loads and not any("vmemu(" in line for line in loads), asm
+    # Whole vectors repeated: every repetition starts on a vector, so no vmemu at all.
+    asm = repeat.make_kernel(13, 64, (2, 4)).compile().mod.imports[0].inspect_source("s")
+    assert "vmemu(" not in asm
 
 
 @needs_llvm

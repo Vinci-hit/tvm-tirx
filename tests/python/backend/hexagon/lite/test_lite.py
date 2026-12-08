@@ -18,6 +18,8 @@
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
 
+import re
+
 import numpy as np
 import pytest
 
@@ -1543,3 +1545,389 @@ def test_vgather_checks_its_operands():
 
 if __name__ == "__main__":
     tvm_tirx.testing.main()
+
+
+# -- unaligned vectors, windows of windows, copies and fills by DMA alone ----------------
+
+
+def make_row_roll_kernel(n=70, first=45, bug=None):
+    """``Y[i] = X[(first + i) mod n]`` inside VTCM (llama.cpp's ``roll_copy_row_vtcm``).
+
+    Two runs: the row's end to the front (unaligned loads, aligned stores), then its
+    start behind that (aligned loads, unaligned stores).  Every access is a whole
+    vector, so each run reaches past its last element.
+    """
+    front = n - first  # elements of the first run
+    room = 0 if bug == "no_room" else 32
+
+    @hxl.kernel()
+    def row_roll(X: hxl.Tensor((1, n), F32), Y: hxl.Tensor((1, n), F32)):
+        hxl.device_entry(workers=1)
+        x = hxl.vtcm((1, n), F32, pitch=hi.padded(n, F32) + room, name="x")
+        y = hxl.vtcm((1, n), F32, pitch=hi.padded(n, F32) + room, name="y")
+        hi.copy(hxl.rows(x), hxl.rows(X))
+
+        def end_to_front():
+            with hxl.serial(-(-front // 32)) as v:
+                y.vstore(0, 32 * v, x.vloadu(0, first + 32 * v))
+
+        def start_behind_it():
+            with hxl.serial(-(-first // 32)) as v:
+                y.vstoreu(0, front + 32 * v, x.vload(0, 32 * v))
+
+        # Rising order: what a run writes past its end, the next run overwrites.
+        runs = [end_to_front, start_behind_it]
+        for run in reversed(runs) if bug == "falling" else runs:
+            run()
+        hi.copy(hxl.rows(Y), hxl.rows(y))
+
+    return row_roll
+
+
+def row_roll_check(bug=None, n=70, first=45):
+    x = np.arange(n, dtype=np.float32).reshape(1, n) + 1
+    kernel = make_row_roll_kernel(n, first, bug)
+    return kernel.check({"X": x, "Y": np.zeros_like(x)}, {"Y": np.roll(x, -first)}, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("n, first", [(70, 45), (70, 3), (64, 32), (33, 32), (200, 101)])
+def test_vloadu_and_vstoreu_move_a_vector_at_any_element(n, first):
+    script = make_row_roll_kernel(n, first).func.script()
+    assert f"x[0, T.Ramp({first}" in script or f"x[0, T.Ramp(v * 32 + {first}" in script, script
+    assert "T.hvx." not in script  # tensor loads and stores: vmem or vmemu by the address
+    report = row_roll_check(n=n, first=first)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize(
+    "bug, first, expected",
+    [
+        # The first run's last store reaches into what the second one has written.
+        ("falling", 45, {"mismatch"}),
+        # The load at element 67 is a whole vector: 3 elements past the padded row.
+        ("no_room", 3, {"out_of_bounds"}),
+    ],
+)
+def test_planted_unaligned_bug_is_caught(bug, first, expected):
+    report = row_roll_check(bug, first=first)
+    assert report.verdict == "error", report.format()
+    assert expected <= kinds(report), report.format()
+
+
+def trace_vtcm(emit, shape=(2, 100), **options):
+    @hxl.kernel()
+    def k(X: hxl.Tensor((32,), F32)):
+        hxl.device_entry(workers=1)
+        emit(hxl.vtcm(shape, F32, name="buf", **options))
+
+    return k
+
+
+def test_unaligned_access_is_checked_against_the_row():
+    # 100 elements pad to 128: a vector may start at 96 at most.
+    trace_vtcm(lambda buf: buf.vloadu(1, 96))
+    with pytest.raises(ValueError, match="vmemu at element 97 of buf moves 32 elements"):
+        trace_vtcm(lambda buf: buf.vloadu(1, 97))
+    with pytest.raises(ValueError, match=r"past the 128 of its row.*pitch="):
+        trace_vtcm(lambda buf: buf.vstoreu(0, 100, hi.zero()))
+    trace_vtcm(lambda buf: buf.vstoreu(0, 100, hi.zero()), pitch=160)
+    # The aligned form names the other one.
+    with pytest.raises(ValueError, match="vloadu / vstoreu take any element"):
+        trace_vtcm(lambda buf: buf.vload(0, 5))
+    # A buffer whose rows are not whole vectors has no aligned form, but an unaligned one.
+    with pytest.raises(ValueError, match="rows are not vector aligned"):
+        trace_vtcm(lambda buf: buf.vload(1, 0), pitch=101)
+    trace_vtcm(lambda buf: buf.vloadu(1, 0), pitch=101)
+
+
+def test_take_is_a_window_of_a_window():
+    seen = {}
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((9, 40), F32), N: I32):
+        hxl.device_entry(workers=1)
+        window = hxl.rows(X, 2, 6, cols=(3, 10))
+        seen.update(
+            inner=window.take(1, 2, cols=(4, 5)),
+            rows=window.take(4, 2),
+            run_time=window.take(N, hxl.min(2, 6 - N)),
+            window=window,
+        )
+
+    inner = seen["inner"]
+    assert (inner.r0, inner.n, inner.c0, inner.width, inner.pitch) == (3, 2, 7, 5, 40)
+    assert (seen["rows"].r0, seen["rows"].n, seen["rows"].c0, seen["rows"].width) == (6, 2, 3, 10)
+    assert "N" in str(seen["run_time"].r0)
+    window = seen["window"]
+    with pytest.raises(ValueError, match=r"rows 5\.\.6 are not inside a view of 6"):
+        window.take(5, 2)
+    with pytest.raises(ValueError, match=r"columns 8\.\.10 are not inside a view of 10"):
+        window.take(0, 1, cols=(8, 3))
+    with pytest.raises(ValueError, match="rows -1"):
+        window.take(-1, 2)
+
+
+def make_window_copy(n_rows, block, **options):
+    """``Y[1 + i, 2 : 9] = X[i, 5 : 12]``: a window from a window, in blocks of rows."""
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n_rows, 20), F32), Y: hxl.Tensor((n_rows + 2, 11), F32)):
+        hxl.device_entry(workers=1)
+        src = hxl.rows(X, 0, n_rows, cols=(5, 7))
+        hi.copy(hxl.rows(Y, 1, n_rows, cols=(2, 7)), src, block=block, **options)
+
+    return k
+
+
+# One descriptor, blocks with a short last one, whole blocks, more blocks than may be
+# in flight (the default 8, then 2).
+@pytest.mark.parametrize(
+    "n_rows, block, options, pushes, waits",
+    [
+        (10, 65535, {}, 1, 0),
+        (10, 4, {}, 3, 0),
+        (12, 4, {}, 3, 0),
+        (19, 2, {}, 10, 8),
+        (10, 4, {"in_flight": 2}, 3, 2),
+    ],
+)
+def test_copy_moves_a_window_in_blocks_of_rows(n_rows, block, options, pushes, waits):
+    kernel = make_window_copy(n_rows, block, **options)
+    script = kernel.func.script()
+    assert script.count("T.hexagon.dma_push(") == 1
+    assert (f"for t in range({pushes}):" in script) == (pushes > 1), script
+    # A wait after each push only where the queue would hold more than in_flight jobs.
+    waited = re.findall(r"T\.hexagon\.dma_wait\((\d+)\)", script)
+    assert waited == ([str(waits)] if waits else []) + ["0"], script
+    assert kernel.session.vtcm_bytes() == 0 and "T.hvx." not in script
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((n_rows, 20)).astype(np.float32)
+    y = rng.standard_normal((n_rows + 2, 11)).astype(np.float32)
+    want = y.copy()
+    want[1 : 1 + n_rows, 2:9] = x[:, 5:12]
+    assert kernel.check({"X": x, "Y": y}, {"Y": want}, rtol=0, atol=0).verdict == "clean"
+
+
+@pytest.mark.parametrize(
+    "dst_rows, options, message",
+    [
+        (9, {"block": 4}, "needs 10 destination rows, got 9"),
+        (10, {"block": 0}, "a descriptor moves at least one row"),
+        (10, {"in_flight": 255}, "the queue holds 255 jobs"),
+        (10, {"in_flight": 0}, "must be in 1..254"),
+    ],
+)
+def test_copy_checks_its_blocks(dst_rows, options, message):
+    with pytest.raises(ValueError, match=message):
+
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((10, 8), F32), Y: hxl.Tensor((10, 8), F32)):
+            hxl.device_entry(workers=1)
+            hi.copy(hxl.rows(Y, 0, dst_rows), hxl.rows(X, 0, 10), **options)
+
+
+def test_wrap_runs_cut_where_the_source_wraps():
+    assert hi.wrap_runs(10, 10, 0) == [(0, 0, 10)]
+    assert hi.wrap_runs(10, 10, -3) == [(0, 7, 3), (3, 0, 7)]
+    assert hi.wrap_runs(10, 10, 13) == [(0, 3, 7), (7, 0, 3)]
+    assert hi.wrap_runs(14, 10, -2) == [(0, 8, 2), (2, 0, 10), (12, 0, 2)]
+    assert hi.wrap_runs(25, 10, -12) == [(0, 8, 2), (2, 0, 10), (12, 0, 10), (22, 0, 3)]
+    assert hi.wrap_runs(4, 10, 8) == [(0, 8, 2), (2, 0, 2)]
+    with pytest.raises(ValueError, match="positive sizes"):
+        hi.wrap_runs(0, 10, 0)
+
+
+# Rolled in place, a border that continues the tensor, a crop, a tiling, more windows
+# than may be in flight (5 runs of rows x 4 of columns), and blocks of rows inside a window.
+WRAPPED = [
+    ((10, 7), (10, 7), (-3, 2), {}, 4),
+    ((10, 7), (10, 7), (0, 0), {}, 1),
+    ((13, 14), (10, 7), (-2, -3), {}, 9),
+    ((4, 5), (10, 7), (8, 4), {}, 4),
+    ((30, 14), (10, 7), (0, 0), {}, 6),
+    ((32, 20), (10, 7), (-1, -3), {}, 20),
+    ((13, 7), (10, 7), (-2, 0), {"block": 4}, 3),
+]
+
+
+@pytest.mark.parametrize("dst_shape, src_shape, origin, options, windows", WRAPPED)
+def test_copy_wrapped_reads_the_source_cyclically(dst_shape, src_shape, origin, options, windows):
+    @hxl.kernel()
+    def k(X: hxl.Tensor(src_shape, F32), Y: hxl.Tensor(dst_shape, F32)):
+        hxl.device_entry(workers=1)
+        hi.copy_wrapped(Y, X, origin, **options)
+
+    script = k.func.script()
+    assert script.count("T.hexagon.dma_push(") == windows, script
+    assert script.rstrip().endswith("T.hexagon.dma_wait(0)")
+    assert k.session.vtcm_bytes() == 0 and "T.hvx." not in script
+    rng = np.random.default_rng(4)
+    x = rng.standard_normal(src_shape).astype(np.float32)
+    rows = (origin[0] + np.arange(dst_shape[0])) % src_shape[0]
+    cols = (origin[1] + np.arange(dst_shape[1])) % src_shape[1]
+    y = rng.standard_normal(dst_shape).astype(np.float32)  # every element is written
+    report = k.check({"X": x, "Y": y}, {"Y": x[rows][:, cols]}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def test_copy_wrapped_takes_windows():
+    # Rows 2..5 x columns 1..5 of X, read cyclically into a 6 x 9 window of Y; the
+    # rest of both tensors stays out of it.
+    @hxl.kernel()
+    def k(X: hxl.Tensor((8, 7), F32), Y: hxl.Tensor((9, 12), F32), N: I32):
+        hxl.device_entry(workers=1)
+        hi.copy_wrapped(hxl.rows(Y, 1, 6, cols=(2, 9)), hxl.rows(X, 2, 4, cols=(1, 5)), (-1, 2))
+        with pytest.raises(ValueError, match="windows of static size"):
+            hi.copy_wrapped(hxl.rows(Y, 0, N), X)
+
+    script = k.func.script()
+    assert script.count("T.hexagon.dma_push(") == 9  # 3 runs of rows x 3 of columns
+    assert script.count("T.hexagon.dma_wait(8)") == 9  # more than may be in flight
+    rng = np.random.default_rng(8)
+    x = rng.standard_normal((8, 7)).astype(np.float32)
+    y = rng.standard_normal((9, 12)).astype(np.float32)
+    want = y.copy()
+    want[1:7, 2:11] = x[2:6, 1:6][(np.arange(6) - 1) % 4][:, (np.arange(9) + 2) % 5]
+    report = k.check({"X": x, "Y": y, "N": 3}, {"Y": want}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def make_fill_kernel(window, tile_elems, workers=1, bug=None, shape=(12, 300)):
+    """``Y[window] = 7`` from a tile of sevens; the rest of ``Y`` stays."""
+    r0, n, c0, width = window
+
+    @hxl.kernel()
+    def k(Y: hxl.Tensor(shape, F32)):
+        if bug == "shared_tile":
+            tile = hxl.vtcm((tile_elems,), F32, name="tile")
+        hxl.device_entry(workers=workers)
+        if bug != "shared_tile":
+            tile = hxl.vtcm((tile_elems,), F32, name="tile")
+        if bug == "first_vector_only":
+            tile.vstore(0, hi.splat_f32(7.0))
+        else:
+            hi.store_all(tile, hi.splat_f32(7.0))
+        hi.fill(hxl.rows(Y, r0, n, cols=(c0, width)), tile)
+
+    return k
+
+
+def fill_check(window, tile_elems, **options):
+    kernel = make_fill_kernel(window, tile_elems, **options)
+    r0, n, c0, width = window
+    y = np.random.default_rng(5).standard_normal(options.get("shape", (12, 300)))
+    y = y.astype(np.float32)
+    want = y.copy()
+    want[r0 : r0 + n, c0 : c0 + width] = 7
+    return kernel, kernel.check({"Y": y}, {"Y": want}, rtol=0, atol=0)
+
+
+# (window, tile elements, workers, the descriptor's row size and row count).  One
+# descriptor for the window; tile // width rows each, the last ones fewer; a tile that
+# holds less than a row, so pieces of a row, the last one short; the same over a team.
+FILLS = [
+    ((2, 9, 10, 50), 512, 1, "200, 9"),
+    ((0, 12, 0, 300), 1024, 1, "1200, 3"),
+    ((1, 10, 3, 7), 32, 1, "28, T.min(4, 10 - g * 4)"),
+    ((3, 4, 20, 250), 96, 1, "T.min(96, 250 - g % 3 * 96) * 4, 1"),
+    ((0, 12, 0, 300), 1024, 6, "1200, 3"),
+    ((1, 10, 3, 7), 32, 6, "28, T.min(4, 10 - g * 4)"),
+    ((3, 4, 20, 250), 96, 4, "T.min(96, 250 - g % 3 * 96) * 4, 1"),
+    ((5, 1, 0, 300), 64, 6, "T.min(64, 300 - g % 5 * 64) * 4, 1"),
+]
+
+
+@pytest.mark.parametrize("window, tile_elems, workers, descriptor", FILLS)
+def test_fill_writes_a_window_from_a_tile(window, tile_elems, workers, descriptor):
+    kernel, report = fill_check(window, tile_elems, workers=workers)
+    assert report.verdict == "clean", report.format()
+    script = kernel.func.script()
+    (push,) = re.findall(r"T\.hexagon\.dma_push\((.*)\)\n", script)
+    piece = re.sub(r"\((begin|worker) \+ t\)|\bt\b", "g", push)  # g: this worker's piece t
+    # Every piece reads the tile from its start, as rows of the piece's own width.
+    assert ", T.address_of(tile[0]), 1200, " in piece and piece.endswith(descriptor), script
+    assert ("for t in" in script) == (descriptor != "200, 9") and "dma_pop" not in script
+    assert script.count("T.hvx.") == 1  # the splat; the stores are plain vmem
+
+
+@pytest.mark.parametrize(
+    "bug, workers, expected",
+    [
+        # The DMA jobs read all of the tile; only its first vector was stored.
+        ("first_vector_only", 1, {"uninitialized_dependency"}),
+        # One tile for the team, and every worker stores it while others' jobs read it.
+        ("shared_tile", 6, {"write_write", "write_read"}),
+    ],
+)
+def test_planted_fill_bug_is_caught(bug, workers, expected):
+    _, report = fill_check((0, 12, 0, 300), 512, workers=workers, bug=bug)
+    assert report.verdict == "error", report.format()
+    assert expected <= kinds(report), report.format()
+
+
+def test_fill_checks_its_tile():
+    def trace(tile_shape, dtype=F32):
+        @hxl.kernel()
+        def k(Y: hxl.Tensor((4, 40), F32)):
+            hxl.device_entry(workers=1)
+            hi.fill(hxl.rows(Y, 0, 4), hxl.vtcm(tile_shape, dtype))
+
+    with pytest.raises(ValueError, match="1-D VTCM buffer"):
+        trace((2, 64))
+    with pytest.raises(TypeError, match="float32 rows from a tile of float16"):
+        trace((64,), F16)
+
+
+def make_repeat_row_kernel(n, reps, dtype=F32, pitch=True):
+    @hxl.kernel()
+    def k(X: hxl.Tensor((1, n), dtype), Y: hxl.Tensor((1, n * reps), dtype)):
+        hxl.device_entry(workers=1)
+        room = {"pitch": hi.repeat_pitch(n, reps, dtype)} if pitch else {}
+        row = hxl.vtcm((1, n * reps), dtype, name="row", **room)
+        hi.copy(hxl.rows(row, 0, 1, cols=(0, n)), hxl.rows(X))
+        hi.repeat_row(row[0], n, reps)
+        hi.copy(hxl.rows(Y), hxl.rows(row))
+
+    return k
+
+
+# A unit of one element, less than a vector, exactly one, one and a bit, several; f16.
+REPEATED = [
+    (1, 100, F32, 7),
+    (5, 7, F32, 3),
+    (32, 3, F32, 2),
+    (33, 4, F32, 2),
+    (100, 3, F32, 2),
+    (7, 1, F32, 0),
+    (1, 300, F16, 9),
+    (70, 5, F16, 3),
+]
+
+
+@pytest.mark.parametrize("n, reps, dtype, passes", REPEATED)
+def test_repeat_row_doubles_what_is_in_place(n, reps, dtype, passes):
+    kernel = make_repeat_row_kernel(n, reps, dtype)
+    script = kernel.func.script()
+    # One vmemu store per pass, in a loop where a pass is several vectors.
+    assert len(re.findall(r"row\[0, .*:.*\] = ", script)) == passes, script
+    x = np.random.default_rng(6).standard_normal((1, n)).astype(dtype)
+    data = {"X": x, "Y": np.zeros((1, n * reps), dtype)}
+    report = kernel.check(data, {"Y": np.tile(x, (1, reps))}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def test_repeat_row_needs_room_for_its_last_store():
+    # 35 elements pad to 64; the last store of the last pass is the vector at 20.
+    assert hi.repeat_pitch(5, 7, F32) == 64
+    # 300 pad to 320, but the vector at 200 + 96 ends at 328.
+    assert hi.repeat_pitch(100, 3, F32) == 352
+    # Whole vectors repeated: no store reaches past the data.
+    assert hi.repeat_pitch(64, 4, F32) == 256 and hi.repeat_pitch(1, 4096, F32) == 4096
+    assert hi.repeat_pitch(7, 1, F32) == 32
+    with pytest.raises(ValueError, match=r"pitch=hi\.repeat_pitch\(100, 3, 'float32'\)"):
+        make_repeat_row_kernel(100, 3, pitch=False)
+    make_repeat_row_kernel(64, 4, pitch=False)  # fits the padded row as it is
+    with pytest.raises(ValueError, match="static unit and count"):
+        trace_vtcm(lambda buf: hi.repeat_row(buf[0], 5, 0))
+    with pytest.raises(ValueError, match=r"takes one row \(buf\[stage\]\[r\]\)"):
+        trace_vtcm(lambda buf: hi.repeat_row(buf, 5, 2))

@@ -22,7 +22,7 @@ this module:
 
 * same type and shape (``cpy_sameshape_sametype``): DMA does all of it, DDR to
   DDR, with no VTCM hop, no HVX and no team.  One descriptor moves up to
-  65535 rows (its row count is 16 bits): ``hxl.copies`` over such blocks;
+  65535 rows (its row count is 16 bits): ``hi.copy``, in such blocks;
 * another float type (``cpy_sameshape_convert``): the identity of the
   element-wise unary kernel, whose row loop converts f16 <-> f32, over blocks
   that fill a 32 KiB VTCM slot;
@@ -104,8 +104,7 @@ def make_kernel(
     @hxl.kernel()
     def cpy(X: hxl.Tensor((rows, cols), dtype), Y: hxl.Tensor((rows, cols), dtype)):
         hxl.device_entry(workers=1)  # nothing to compute: the DMA engine does the work
-        blocks = hi.row_blocks(rows, block)
-        hxl.copies(blocks.count, dst=blocks.of(Y), src=blocks.of(X))
+        hi.copy(hxl.rows(Y, 0, rows), hxl.rows(X, 0, rows), block=block)
 
     return cpy
 
