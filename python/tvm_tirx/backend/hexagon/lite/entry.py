@@ -1,0 +1,290 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Kernel entry: ``hxl.kernel``, ``hxl.device_entry`` and the worker coordinates.
+
+The decorator owns an ``IRBuilder`` and traces the decorated function once, at
+decoration time.  Plain Python in the body is macro expansion; runtime control
+flow is spelled ``with hxl.serial(n) as i:`` / ``with hxl.if_(c), hxl.then_():``.
+Nothing goes through the TVMScript parser.
+
+CUDA analogy: ``device_entry(workers=6)`` is a launch of one thread block whose
+"threads" are the six HVX hardware threads of SM8750, and ``worker_id()`` is
+``threadIdx.x``.  llama.cpp spells the same thing ``work_queue_run(q, fn, data,
+n_hvx)`` and reads ``ith`` / ``nth`` in ``fn``.
+"""
+
+from __future__ import annotations
+
+import inspect
+import sys
+import threading
+from pathlib import Path
+
+import tvm_tirx
+from tvm_tirx.script.ir_builder import IRBuilder
+from tvm_tirx.tirx.script import ir_builder as I
+
+#: SM8750 (Snapdragon 8 Elite): six HVX contexts, 8 MiB of VTCM.
+DEFAULT_TARGET = "qcom/sm8750"
+
+_TLS = threading.local()
+_LITE_ROOT = Path(__file__).resolve().parent
+
+
+def current(required: bool = True) -> Session | None:
+    """The device session being traced on this thread."""
+    session = getattr(_TLS, "session", None)
+    if session is None and required:
+        raise RuntimeError("this call needs an active hxl.device_entry inside an @hxl.kernel body")
+    return session
+
+
+class Session:
+    """Trace-time state of the device region of one ``@hxl.kernel``."""
+
+    def __init__(self, name: str, workers: int, vtcm_capacity: int):
+        self.name = name
+        self.workers = workers
+        self.vtcm_capacity = vtcm_capacity
+        self.worker_id = None
+        #: VTCM bytes of buffers shared by the team, and per worker.
+        self.vtcm_shared = 0
+        self.vtcm_private = 0
+
+    def vtcm_bytes(self) -> int:
+        return self.vtcm_shared + self.workers * self.vtcm_private
+
+
+class Kernel:
+    """A traced kernel: the TIRx ``Function`` plus its launch facts.
+
+    ``func`` is what the harness, the symbolic checker and the compiler read.
+    """
+
+    def __init__(self, func, session: Session, target: str):
+        self.func = func
+        self.session = session
+        self.name = session.name
+        self.workers = session.workers
+        self.target = target
+
+    @property
+    def mod(self):
+        return tvm_tirx.IRModule({"main": self.func})
+
+    def run(self, inputs, **kwargs):
+        """Interpret once in the harness with this kernel's team size."""
+        from tvm_tirx.backend.hexagon import harness  # pylint: disable=import-outside-toplevel
+
+        kwargs.setdefault("num_threads", self.workers)
+        kwargs.setdefault("target", self.target)
+        return harness.run(self.func, inputs, **kwargs)
+
+    def check(self, inputs, expected, **kwargs):
+        """``harness.check`` with this kernel's team size: races, DMA protocol, numerics."""
+        from tvm_tirx.backend.hexagon import harness  # pylint: disable=import-outside-toplevel
+
+        kwargs.setdefault("num_threads", self.workers)
+        kwargs.setdefault("target", self.target)
+        return harness.check(self.func, inputs, expected, **kwargs)
+
+    def compile(self, target=None):
+        """Compile for Hexagon (default: the kernel's chip tag)."""
+        target = tvm_tirx.target.Target(target or self.target)
+        mod = tvm_tirx.IRModule({"main": self.func.with_attr("tirx.noalias", True)})
+        return tvm_tirx.compile(mod, target=tvm_tirx.target.Target(target, target))
+
+    def llvm_ir(self, target=None) -> str:
+        return self.compile(target).mod.imports[0].inspect_source("ll")
+
+    def __repr__(self):
+        return f"<hxl.kernel {self.name} workers={self.workers}>"
+
+
+class _TraceContext:
+    def __init__(self, name, params, builder, target):
+        self.name = name
+        self.params = params
+        self.builder = builder
+        self.function_frame = builder.frames[-1]
+        self.target = target
+        self.entry = None
+        #: VTCM bytes allocated before the entry (shared by the team).
+        self.vtcm_shared = 0
+        #: The VTCM tensors every worker sees (allocated before the entry).
+        self.shared_tensors = []
+
+
+class _DeviceEntry:
+    """The worker team, opened once at function scope and closed by the decorator."""
+
+    def __init__(self, context: _TraceContext, workers: int):
+        if context.entry is not None:
+            raise RuntimeError("an hxl.kernel declares exactly one device_entry")
+        if not context.builder.frames[-1].same_as(context.function_frame):
+            raise RuntimeError("device_entry must be at function scope, outside loops and branches")
+        target = tvm_tirx.target.Target(context.target)
+        cores = int(target.attrs.get("num-cores", 0) or 0)
+        if workers is None:
+            workers = cores or 1
+        if not isinstance(workers, int) or workers < 1:
+            raise ValueError(f"workers must be a positive int, got {workers!r}")
+        if cores and workers > cores:
+            raise ValueError(f"{context.target} has {cores} HVX threads; workers={workers}")
+        capacity = int(target.attrs.get("vtcm-capacity", 0) or 0)
+        self.session = Session(context.name, workers, capacity)
+        self.session.vtcm_shared = context.vtcm_shared
+        self.frame = None
+        if workers > 1:
+            self.frame = I.parallel_launch()
+            self.frame.__enter__()
+        context.entry = self
+        _TLS.session = self.session
+        self.session.worker_id = self._bind_worker_id(workers)
+
+    @staticmethod
+    def _bind_worker_id(workers: int):
+        # ``for t in T.parallel(W)`` gives each of the W workers one iteration,
+        # so the loop variable is the worker id.  Its value is kept in a
+        # one-element register tensor, read once after the loop.
+        if workers == 1:
+            return tvm_tirx.ir.IntImm("int32", 0)
+        me = I.bind_(I.alloc_tensor(ty_args=[I.Tensor((1,), "int32", scope="local")]), name="me")
+        with I.parallel(workers) as t:
+            I.tensor_store(me, [0], t)
+        return I.bind_(me[0], name="worker")
+
+    def close(self, exc_type=None, exc=None, tb=None):
+        try:
+            if self.frame is not None:
+                self.frame.__exit__(exc_type, exc, tb)
+        finally:
+            _TLS.session = None
+
+
+def device_entry(*, workers: int | None = None):
+    """Start the device region: a team of ``workers`` HVX hardware threads.
+
+    Everything after the call, to the end of the function, runs once on every
+    worker (SPMD).  ``workers`` defaults to the chip's HVX count (6 on SM8750).
+    VTCM tensors allocated after the entry are private to each worker; those
+    allocated before it are shared by the team.
+    """
+    context = getattr(_TLS, "trace", None)
+    if context is None:
+        raise RuntimeError("device_entry is only valid inside an @hxl.kernel body")
+    _DeviceEntry(context, workers)
+
+
+def _declare_param(name, annotation):
+    if isinstance(annotation, str):
+        try:
+            annotation = tvm_tirx.ir.PrimType(annotation)
+        except ValueError:
+            raise TypeError(
+                f"kernel parameter {name!r} has the annotation string {annotation!r}. "
+                "hexagon-lite reads live annotations: remove `from __future__ import "
+                "annotations` from the kernel's module"
+            ) from None
+    return I.arg_(name, annotation)
+
+
+def kernel(*, target: str = DEFAULT_TARGET, check_ir: bool = True):
+    """Trace a function with one ``hxl.device_entry`` into a Hexagon kernel.
+
+    Parameter annotations are the ABI: ``hxl.Tensor((rows, cols), "float32")``
+    for DDR tensors, a dtype string for scalars.  ``check_ir`` runs the
+    hexagon-lite IR contract (:mod:`.contract`) on the traced function.
+    """
+
+    def decorator(fn):
+        sig = inspect.signature(fn)
+        params = {}
+        previous_trace = getattr(_TLS, "trace", None)
+        previous_session = getattr(_TLS, "session", None)
+        function_loc = None
+        context = None
+        try:
+            _TLS.trace = None
+            _TLS.session = None
+            with IRBuilder() as ib:
+                tracer = ib.line_trace_scope(exclude_paths=(_LITE_ROOT,))
+                code = getattr(fn, "__code__", None)
+                if code is not None:
+                    function_loc = tracer.source_loc(code.co_filename, code.co_firstlineno)
+                with I.function_():
+                    I.func_name_(fn.__name__)
+                    I.func_attr({"global_symbol": fn.__name__})
+                    args = []
+                    for pname, param in sig.parameters.items():
+                        if param.annotation is inspect.Parameter.empty:
+                            raise TypeError(f"kernel parameter {pname!r} needs an annotation")
+                        params[pname] = value = _declare_param(pname, param.annotation)
+                        args.append(value)
+                    context = _TraceContext(fn.__name__, params, ib, target)
+                    _TLS.trace = context
+                    with tracer:
+                        try:
+                            fn(*args)
+                        except BaseException:
+                            if context.entry is not None:
+                                context.entry.close(*sys.exc_info())
+                            raise
+                        if context.entry is None:
+                            raise RuntimeError("an hxl.kernel declares exactly one device_entry")
+                        context.entry.close()
+                    session = context.entry.session
+            func = ib.get()
+        finally:
+            _TLS.trace = previous_trace
+            _TLS.session = previous_session
+        if function_loc is not None:
+            func = func.with_body(func.body, loc=function_loc)
+        if session.vtcm_capacity and session.vtcm_bytes() > session.vtcm_capacity:
+            raise ValueError(
+                f"{fn.__name__} needs {session.vtcm_bytes()} bytes of VTCM "
+                f"({session.vtcm_shared} shared + {session.workers} x {session.vtcm_private} "
+                f"per worker); {target} has {session.vtcm_capacity}"
+            )
+        if check_ir:
+            from .contract import check_contract  # pylint: disable=import-outside-toplevel
+
+            check_contract(func)
+        return Kernel(func, session, target)
+
+    return decorator
+
+
+def worker_id():
+    """This worker's index in ``[0, num_workers())``, like ``threadIdx.x``."""
+    return current().worker_id
+
+
+def num_workers() -> int:
+    """The team size, a trace-time int (llama.cpp's ``nth``)."""
+    return current().workers
+
+
+def barrier():
+    """Wait until every worker of the team arrives (``__syncthreads()``).
+
+    Lowers to ``TVMBackendParallelBarrier``.  Not valid inside ``hxl.parallel``.
+    """
+    if current().workers > 1:
+        from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
+
+        T.cpu_parallel_barrier()
