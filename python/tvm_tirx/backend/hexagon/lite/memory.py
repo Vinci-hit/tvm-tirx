@@ -32,10 +32,12 @@ family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
     ``pitch=`` sets the row distance instead, for a buffer no vector access
     touches (the staged source of a gather).
 
-``buf.vload(*idx)`` / ``buf.vstore(*idx, v, count=None)``
+``buf.vload(*idx)`` / ``buf.vstore(*idx, v, count=None, mask=None)``
     One aligned ``vmem``: the 128-byte HVX vector starting at element ``idx``.
     With ``count``, a masked store of the first ``count`` elements only
     (``if (Q) vmem = v`` with ``Q = vsetq(count * size)``): a row's tail.
+    With ``mask``, the same store under any predicate (one lane of a vector:
+    a result that is one number per row).
 
 ``buf.vloadu(*idx)`` / ``buf.vstoreu(*idx, v)``
     One ``vmemu``: the same vector at any element, for an offset that the
@@ -213,7 +215,7 @@ class VBuf:
         """One aligned ``vmem`` load: the vector at elements ``idx[-1] ... + lanes - 1``."""
         return I.bind_(self.tensor[self._vector_index(idx)])
 
-    def vstore(self, *args, count: int | None = None):
+    def vstore(self, *args, count: int | None = None, mask=None):
         """``vstore(*idx, value)``: one aligned ``vmem`` store of an HVX vector.
 
         The value is reinterpreted to this buffer's element type, so qf32 or
@@ -221,11 +223,21 @@ class VBuf:
         With ``count`` (``0 < count < lanes``, static), only the first ``count``
         elements are written: ``vmem_QRIV(Q_vsetq_R(count * size), ptr, value)``
         (llama.cpp ``hvx_vec_store_a``), the store of a row's last vector.
+        With ``mask`` (a predicate), only the elements whose bytes it sets are
+        written: ``vmem_QRIV(mask, ptr, value)``.  The index is the first
+        element of an aligned vector, as for every ``vstore``, also when it is
+        a run-time value: an aligned ``vmem`` ignores the low bits of its
+        address (the harness reports ``hvx_unaligned``).
         """
         *idx, value = args
         index = self._vector_index(idx)
         if str(value.ty.dtype) != self.vector_dtype:
             value = T.reinterpret(value, ty=self.vector_dtype)
+        if mask is not None:
+            if count is not None:
+                raise ValueError("a masked vstore takes count= or mask=, not both")
+            T.hvx.vmem_QRIV(mask, self.ptr(*idx), value)
+            return
         if count is None or count == self.lanes:
             I.tensor_store(self.tensor, index, value)
             return

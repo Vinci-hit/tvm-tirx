@@ -32,9 +32,13 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   f16_to_f32 f32_to_f16`` (about two thirds of all ``hvx_vec_*`` calls), the
   shuffle-free ``f16_to_f32_shuff`` / ``f32_to_f16_shuff`` and IEEE half
   ``add_f16 sub_f16 mul_f16 splat_f16``; ``const_vec`` for a vector literal
-  (gather offsets, lane indices, tables) and ``leading_lanes`` for the
-  predicate of the first lanes, any number of them;
-* reductions: ``reduce_sum_f32 reduce_max_f32 lane0``;
+  (gather offsets, lane indices, tables), ``leading_lanes`` for the
+  predicate of the first lanes, any number of them, and ``one_lane`` for
+  that of a single one;
+* the lanes of a vector: ``reduce_sum_f32 reduce_max_f32 reduce_argmax_f32``
+  (all 32 combined, the result in every lane), ``lane0``, ``prefix_sum_f32``
+  (the running sum along the vector) and ``splat_lane_f32`` (one lane in
+  every lane: its carry);
 * math: ``exp_f32 inverse_f32 rsqrt_f32 sqrt_f32 log_f32 erf_f32 sincos_f32``
   (+ ``floor_f32 truncate_f32 ceil_f32``) and ``div_f32``, a multiply by the
   guarded inverse;
@@ -51,10 +55,12 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   transform of two vectors at once, on ``W_vshuff_VVR``);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row of
   any width (the last vector masked), f16 rows computed in f32 if asked; the
-  map's function may take its position in the row (``index=True``) and the
-  reduction may fold several accumulators in one pass; ``store_all`` (one
-  vector everywhere), ``repeat_row`` (a row's start repeated along it, with
-  unaligned stores) and ``fwht_row`` (the Walsh-Hadamard transform of a row);
+  map's function may take its position in the row (``index=True``), and the
+  reduction may fold several accumulators in one pass or run in element
+  order (``ordered=True``: a scan, an argmax); ``store_all`` (one vector
+  everywhere), ``store_lane`` (one element: a result that is one number per
+  row), ``repeat_row`` (a row's start repeated along it, with unaligned
+  stores) and ``fwht_row`` (the Walsh-Hadamard transform of a row);
 * work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``,
   ``copy_wrapped`` (a tensor read cyclically: ``roll``, a circular ``pad``) and
   ``fill`` (a window written from a tile of one value); the last three are
@@ -191,17 +197,38 @@ def leading_lanes(count, dtype: str = "float32"):
     being a vector literal.  ``count`` is clamped to ``0 .. lanes`` first (a
     scalar min and max), so any integer is taken: negative is none.
     """
-    size = _itemsize(dtype) if dtype in _LITERALS else 0
-    if size not in (2, 4):
-        raise ValueError(f"leading_lanes takes a 2-byte or 4-byte element type, got {dtype}")
-    width = VECTOR_BYTES // size
+    width = _lane_count("leading_lanes", dtype)
     if isinstance(count, int):
         count = max(0, min(count, width))
     else:
         count = T.cast(T.max(T.min(count, width), 0), "int32")
-    if size == 4:
+    if width == F32_LANES:
         return let(H.Q_vcmp_gt_VwVw(H.V_vsplat_R(count), const_vec(range(width), "int32")))
     return let(H.Q_vcmp_gt_VhVh(H.Vh_vsplat_R(count), const_vec(range(width), "int16")))
+
+
+def _lane_count(what: str, dtype: str) -> int:
+    size = _itemsize(dtype) if dtype in _LITERALS else 0
+    if size not in (2, 4):
+        raise ValueError(f"{what} takes a 2-byte or 4-byte element type, got {dtype}")
+    return VECTOR_BYTES // size
+
+
+def one_lane(i, dtype: str = "float32"):
+    """The predicate of lane ``i`` alone of a ``dtype`` vector, ``i`` at run time.
+
+    ``Q_vcmp_eq_VwVw(V_vsplat_R(i), [0, 1, 2, ...])`` on 4-byte lanes,
+    ``Q_vcmp_eq_VhVh(Vh_vsplat_R(i), ...)`` on 2-byte lanes (which see the low
+    16 bits of ``i``): an ``i`` that is not a lane of the vector selects
+    nothing.  (llama.cpp builds it from ``Q_vsetq_R(4 i)`` and
+    ``Q_vsetq2_R(4 i + 4)``, three instructions.)
+    """
+    width = _lane_count("one_lane", dtype)
+    if not isinstance(i, int):
+        i = T.cast(i, "int32")
+    if width == F32_LANES:
+        return let(H.Q_vcmp_eq_VwVw(H.V_vsplat_R(i), const_vec(range(width), "int32")))
+    return let(H.Q_vcmp_eq_VhVh(H.Vh_vsplat_R(i), const_vec(range(width), "int16")))
 
 
 def to_qf32(a):
@@ -597,9 +624,67 @@ def reduce_max_f32(v):
     return v
 
 
+def reduce_argmax_f32(value, index):
+    """The largest of 32 f32 lanes and the index that came with it, each in every lane.
+
+    ``value`` and ``index`` (int32 lanes) are pairs.  Five rounds: both
+    rotated by 64, 32, ... 4 bytes (``V_vror_VR``), and a lane takes the rotated
+    pair if its value is greater (``Q_vcmp_gt_VsfVsf``), or if neither value is
+    greater and its index is smaller (``Q_vcmp_gt_VwVw``): of equal maxima the
+    one with the smallest index wins, in every lane.  9 instructions a round.
+
+    The tail of llama.cpp's ``hvx_argmax_chunk_f32``, which calls two values
+    equal when their bits are (``Q_vcmp_eq_VwVw``), so that ``0.0`` and
+    ``-0.0`` are two maxima there and one here.  The values must not be NaN
+    (a NaN is equal to everything by this test); a fold that starts from
+    ``-inf`` and takes what is greater never keeps one.
+    """
+    for shift in (64, 32, 16, 8, 4):
+        other, where = let(H.V_vror_VR(value, shift)), let(H.V_vror_VR(index, shift))
+        greater = H.Q_vcmp_gt_VsfVsf(other, value)
+        earlier = H.Q_and_QQn(H.Q_vcmp_gt_VwVw(index, where), H.Q_vcmp_gt_VsfVsf(value, other))
+        take = let(H.Q_or_QQ(greater, earlier))
+        value = let(H.V_vmux_QVV(take, other, value))
+        index = let(H.V_vmux_QVV(take, where, index))
+    return value, index
+
+
 def lane0(v, dtype: str = "float32"):
     """Lane 0 as a scalar: ``R_vextract_VR(v, 0)`` reinterpreted to ``dtype``."""
     return let(T.reinterpret(H.R_vextract_VR(v, 0), ty=dtype))
+
+
+#: ``V_vdelta_VV`` controls that copy word 0 to every word (llama.cpp's ``hvx_vec_repl4``):
+#: word ``w`` takes the word that lies its lowest set bit below it, level by level.
+_REPLICATE_WORD = [(w & -w) * 4 for w in range(F32_LANES) for _ in range(4)]
+
+
+def splat_lane_f32(v, lane: int = 0):
+    """Lane ``lane`` of ``v`` in every lane: ``V_vror_VR`` and one ``V_vdelta_VV``.
+
+    The rotation by ``4 * lane`` bytes brings the lane to lane 0 (none for
+    lane 0); the permute network then copies word 0 to all 32, its controls a
+    vector literal (llama.cpp's ``hvx_vec_repl4``).  ``lane=-1`` is the last
+    lane: the carry of a prefix sum (``hvx_splat_last_f32``).
+    """
+    lane %= F32_LANES
+    if lane:
+        v = H.V_vror_VR(v, 4 * lane)
+    return let(H.V_vdelta_VV(v, const_vec(_REPLICATE_WORD, "uint8")))
+
+
+def prefix_sum_f32(v):
+    """Lane ``k`` gets ``v[0] + ... + v[k]``: 5 x (``V_vlalign_VVR`` + ``Vsf_vadd_VsfVsf``).
+
+    ``hvx_prefix_scan_f32``: ``v`` plus itself moved up by 1, 2, 4, 8 and 16
+    lanes, zeros moving in, so after round ``j`` a lane holds the sum of the
+    ``2 ** (j + 1)`` lanes that end at it.  The additions are IEEE ones, as
+    llama.cpp's are on v79.
+    """
+    zero_v = zero()
+    for size in (4, 8, 16, 32, 64):
+        v = let(H.Vsf_vadd_VsfVsf(v, H.V_vlalign_VVR(v, zero_v, size)))
+    return v
 
 
 # ---------------------------------------------------------------------------
@@ -1155,11 +1240,11 @@ class _RowLoop:
     load and narrowed on store, so a step is 64 elements in two halves.  If
     every view is f16 the halves are the even and odd elements
     (:func:`f16_to_f32_shuff`, no shuffle instruction, like llama.cpp's
-    ``_shuff`` loops); with f32 views among them, elements 0-31 and 32-63
-    (:func:`f16_to_f32`, :func:`f32_to_f16`).
+    ``_shuff`` loops); with f32 views among them, or when ``ordered``, elements
+    0-31 and 32-63 (:func:`f16_to_f32`, :func:`f32_to_f16`).
     """
 
-    def __init__(self, views: Sequence[VBuf], n: int, compute: str | None):
+    def __init__(self, views: Sequence[VBuf], n: int, compute: str | None, ordered: bool = False):
         dtypes = {v.dtype for v in views}
         if compute is None:
             if len({v.lanes for v in views}) != 1:
@@ -1174,7 +1259,8 @@ class _RowLoop:
             if "float16" not in dtypes:
                 self.mode, self.step = "same", F32_LANES
             else:
-                self.mode = "shuffled" if dtypes == {"float16"} else "natural"
+                even_odd = dtypes == {"float16"} and not ordered
+                self.mode = "shuffled" if even_odd else "natural"
                 self.step = F16_LANES
         else:
             raise ValueError(f"compute must be None or 'float32', got {compute!r}")
@@ -1191,12 +1277,10 @@ class _RowLoop:
         return [min(count, F32_LANES), max(count - F32_LANES, 0)]
 
     def first(self, col, half: int):
-        """The row element in lane 0 of ``half`` of the step at ``col``: ``fn``'s ``index``."""
-        if self.mode == "shuffled":
-            raise ValueError(
-                "index=True needs lanes in element order, and f16 rows computed in f32 are "
-                "split into even and odd elements: run fn on the f16 vectors (compute=None)"
-            )
+        """The row element in lane 0 of ``half`` of the step at ``col``: ``fn``'s ``index``.
+
+        Only for loops in element order (``ordered``): not the even and odd halves.
+        """
         return col + F32_LANES * half if self.mode == "natural" else col
 
     def load(self, view: VBuf, col, live: list[int]) -> list:
@@ -1267,11 +1351,12 @@ def row_map(
 
     ``index=True``: ``fn(i, *vectors)`` also gets the row element that is in
     lane 0, for a function of the position (a triangle's edge, a ramp).  The
-    lanes must be in element order then, so not f16 rows computed in f32.
+    lanes are in element order then: the halves of f16 rows computed in f32
+    are elements 0-31 and 32-63 (two shuffles more per step).
     """
     outs = tuple(out) if isinstance(out, (tuple, list)) else (out,)
     n = _row_len(list(outs) + list(ins)) if n is None else n
-    loop = _RowLoop(list(outs) + list(ins), n, compute)
+    loop = _RowLoop(list(outs) + list(ins), n, compute, ordered=index)
 
     def step(col, count):
         live = loop.live(count)
@@ -1297,6 +1382,7 @@ def row_reduce(
     n: int | None = None,
     *,
     compute=None,
+    ordered: bool = False,
 ):
     """Fold ``acc = fn(acc, *[x[i:i+L] for x in ins])`` over one VTCM row; returns ``acc``.
 
@@ -1317,12 +1403,23 @@ def row_reduce(
     ``init`` may be a tuple: several accumulators folded in one pass (a sum
     and a sum of squares).  ``fn`` then gets the tuple and returns one.
 
+    ``ordered=True``: ``fn`` gets the row 32 (or ``L``) consecutive elements
+    at a time, in the row's order, also from f16 rows computed in f32 (halves
+    of elements 0-31 and 32-63 then: two shuffles more per step).  That is
+    the loop of a reduction that tells positions apart (an argmax keeps the
+    position of each lane in an accumulator), and of a scan, whose
+    accumulator is what one vector hands to the next and need not be
+    lane-wise (the carry of a prefix sum).  In the row's last, partial vector
+    the lanes past the row are padding, so what a scan stores for a lane may
+    depend on the lanes before it and never on those after it, and its
+    accumulator is of no use after that vector: only ``outs`` are.
+
     Expands to one ``vstore`` of ``init``, a serial loop of ``vload`` x
     (1 + len(ins)), ``fn``, ``vstore`` x (1 + len(outs)), the tail, and a final
     ``vload``; with ``k`` accumulators, ``k`` of each of their loads and stores.
     """
     n = _row_len(list(ins) + list(outs)) if n is None else n
-    loop = _RowLoop(list(ins) + list(outs), n, compute)
+    loop = _RowLoop(list(ins) + list(outs), n, compute, ordered)
     acc_dtype = ins[0].dtype if loop.mode == "same" else "float32"
     several = isinstance(init, (tuple, list))
     inits = tuple(init) if several else (init,)
@@ -1388,6 +1485,31 @@ def store_all(view: VBuf, value):
     with T.serial(view.shape[0]) as r:
         IRBuilder.name("r", r)
         row(view[r])
+
+
+def store_lane(view: VBuf, i, value):
+    """Element ``i`` of a VTCM row gets lane ``i mod L`` of ``value``: one masked ``vmem``.
+
+    For a result that is one number per row (a sum, an index).  The lane
+    reductions leave the number in every lane, and this writes the one element
+    it belongs to: ``view.vstore(i - i mod L, value, mask=one_lane(i mod L))``.
+    So the numbers of a block of rows lie next to each other in VTCM and go to
+    DDR as one DMA row (the store of llama.cpp's ``sum_rows_block_*`` and its
+    ``hvx_vtcm_store_lane_i32``).  ``i`` may be a run-time value.
+    """
+    if len(view.shape) != 1:
+        raise ValueError(f"store_lane writes an element of a row, got a view of shape {view.shape}")
+    if isinstance(i, int) and not 0 <= i < view.shape[0]:
+        raise ValueError(f"store_lane: element {i} is not in a row of {view.shape[0]}")
+    width = view.lanes
+    if view.pitch <= width:  # one vector: the element is its lane
+        base, lane = 0, i
+    elif isinstance(i, int):
+        base, lane = i - i % width, i % width
+    else:
+        base = let(T.floordiv(i, width) * width)
+        lane = i - base
+    view.vstore(base, value, mask=one_lane(lane, view.dtype))
 
 
 def _repeat_passes(n: int, reps: int, width: int) -> list[tuple[int, int]]:
@@ -1574,6 +1696,8 @@ class RowBlocks:
     ``row0(t)`` / ``nrows(t)`` are block ``t``'s first row and row count, and
     ``of(X)`` is the ``src``/``dst`` callback ``t -> hxl.rows(X, row0(t), nrows(t))``
     (``of(X, cols=(c0, w))`` for ``w`` columns from ``c0`` of each row).
+    ``per_row(Y)`` is the callback of a 1-D ``Y`` with one element per row (a
+    reduction's results): block ``t``'s elements as one DMA row.
     """
 
     def __init__(self, n_rows: int, block: int):
@@ -1591,6 +1715,10 @@ class RowBlocks:
 
     def of(self, tensor, cols=None):
         return lambda t: rows(tensor, self.row0(t), self.nrows(t), cols=cols)
+
+    def per_row(self, tensor):
+        """``t ->`` the elements of a 1-D ``tensor`` that belong to block ``t``, one per row."""
+        return lambda t: rows(tensor, 0, 1, cols=(self.row0(t), self.nrows(t)))
 
 
 def row_blocks(n_rows: int, block: int) -> RowBlocks:
@@ -1838,6 +1966,9 @@ __all__ = [
     "mul_f32",
     "neg_f16",
     "neg_f32",
+    "one_lane",
+    "prefix_sum_f32",
+    "reduce_argmax_f32",
     "reduce_max_f32",
     "reduce_sum_f32",
     "relu_f16",
@@ -1859,11 +1990,13 @@ __all__ = [
     "softplus_f32",
     "splat_f16",
     "splat_f32",
+    "splat_lane_f32",
     "split",
     "sqrt_f32",
     "step_f16",
     "step_f32",
     "store_all",
+    "store_lane",
     "sub_f16",
     "sub_f32",
     "tanh_f32",

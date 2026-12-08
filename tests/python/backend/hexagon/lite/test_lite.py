@@ -844,7 +844,7 @@ def test_f16_arithmetic_matches_numpy():
 # -- rows of any width, f16 rows -------------------------------------------------------
 
 
-def _row_loop_script(dtypes, *, n=100, reduce=False):
+def _row_loop_script(dtypes, *, n=100, reduce=False, ordered=False):
     """The traced code of one row loop over views of ``dtypes``; the first is the output
     (unused by a reduction)."""
 
@@ -853,7 +853,7 @@ def _row_loop_script(dtypes, *, n=100, reduce=False):
         hxl.device_entry(workers=1)
         views = [hxl.vtcm((n,), dtype) for dtype in dtypes]
         if reduce:
-            hi.row_reduce(hi.add_f32, hi.zero(), views[1:], compute="float32")
+            hi.row_reduce(hi.add_f32, hi.zero(), views[1:], compute="float32", ordered=ordered)
         else:
             hi.row_map(hi.add_f32, views[0], views[1:], compute="float32")
 
@@ -877,6 +877,10 @@ def test_f16_row_loops_convert_without_shuffles_unless_f32_rows_share_the_loop()
     # 100 = 64 + 36: in the shuffled order the tail is 18 even and 18 odd elements.
     reduced = _row_loop_script([F16, F16], reduce=True)
     assert reduced.count("T.hvx.Q_vsetq_R(72)") == 2
+    # An ordered reduction takes the shuffle: elements 64-95, then the 4 that are left.
+    ordered = _row_loop_script([F16, F16], reduce=True, ordered=True)
+    assert "Vh_vshuff_Vh" in ordered and "Q_vsetq_R(72)" not in ordered
+    assert ordered.count("T.hvx.Q_vsetq_R(16)") == 1
 
 
 def test_row_loop_dtypes_are_checked():
@@ -2176,6 +2180,7 @@ def make_position_kernel(out_dtype, in_dtype, n=100, compute=None):
         ("int16", "int16", None),  # 64 lanes a step
         (F32, F16, F32),  # f16 next to f32 rows: two halves of 32, in element order
         (F16, F32, F32),
+        (F16, F16, F32),  # only f16 rows: a function of the position gets them in order too
     ],
 )
 def test_row_map_hands_fn_the_element_in_lane_0(out_dtype, in_dtype, compute):
@@ -2186,10 +2191,11 @@ def test_row_map_hands_fn_the_element_in_lane_0(out_dtype, in_dtype, compute):
     assert report.verdict == "clean", report.format()
 
 
-def test_row_map_positions_need_lanes_in_element_order():
-    # f16 rows computed in f32 with no f32 row among them: even and odd elements.
-    with pytest.raises(ValueError, match="index=True needs lanes in element order"):
-        make_position_kernel(F16, F16, compute=F32)
+def test_row_map_positions_put_f16_rows_in_element_order():
+    # f16 rows computed in f32 with no f32 row among them are even and odd elements for
+    # a lane-wise function (no shuffle); with index=True they take the shuffle.
+    assert "Vh_vshuff_Vh" in make_position_kernel(F16, F16, compute=F32).func.script()
+    assert "vshuff" not in _row_loop_script([F16, F16, F16])
 
 
 def make_stats_kernel(dtype, n=100, rows=3):
@@ -2396,3 +2402,317 @@ def test_kernel_operands_may_be_given_by_name():
     assert one.name == "cpy" and [p.name for p in one.func.params] == ["A", "Out"]
     report = one.check({"A": a, "Out": out}, {"Out": a}, rtol=0, atol=0)
     assert report.verdict == "clean", report.format()
+
+
+# -- one lane of a vector, a result per row, scans -------------------------------------
+
+
+def test_masked_vstore_takes_any_predicate():
+    @hxl.kernel()
+    def k(X: hxl.Tensor((64,), F32), Y: hxl.Tensor((64,), F32)):
+        hxl.device_entry(workers=1)
+        v, out = hxl.vtcm((64,), F32), hxl.vtcm((64,), F32)
+        hi.copy(hxl.rows(v), hxl.rows(X))
+        hi.copy(hxl.rows(out), hxl.rows(Y))
+        second = v.vload(32)
+        out.vstore(32, second, mask=H.Q_vcmp_gt_VsfVsf(second, H.V_vzero()))
+        hi.copy(hxl.rows(Y), hxl.rows(out))
+
+    assert "T.hvx.vmem_QRIV(T.hvx.Q_vcmp_gt_VsfVsf(" in k.func.script()
+    x = np.random.default_rng(0).standard_normal(64).astype(F32)
+    y = np.full(64, -7.0, F32)
+    want = y.copy()
+    want[32:] = np.where(x[32:] > 0, x[32:], -7.0)
+    report = k.check({"X": x, "Y": y}, {"Y": want}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    # One mask a store, and the vector it names is an aligned one.
+    with pytest.raises(ValueError, match="count= or mask=, not both"):
+        trace_vtcm(lambda buf: buf.vstore(0, 0, hi.zero(), count=3, mask=hi.one_lane(3)))
+    with pytest.raises(ValueError, match="an aligned vmem needs a multiple of 32"):
+        trace_vtcm(lambda buf: buf.vstore(0, 5, hi.zero(), mask=hi.one_lane(3)))
+
+
+def test_a_masked_vstore_at_an_unaligned_run_time_element_is_reported():
+    # The trace cannot see where a run-time index points: the harness does.  The hardware
+    # drops the low bits of the address, so lane 3 of the vector below is written.
+    @hxl.kernel()
+    def k(X: hxl.Tensor((64,), F32), Y: hxl.Tensor((64,), F32), at: I32):
+        hxl.device_entry(workers=1)
+        v, out = hxl.vtcm((64,), F32), hxl.vtcm((64,), F32)
+        hi.copy(hxl.rows(v), hxl.rows(X))
+        hi.copy(hxl.rows(out), hxl.rows(Y))
+        out.vstore(at, v.vload(0), mask=hi.one_lane(3))
+        hi.copy(hxl.rows(Y), hxl.rows(out))
+
+    x = np.arange(64).astype(F32)
+    for at, element in ((0, 3), (32, 35)):
+        want = np.full(64, -7.0, F32)
+        want[element] = 3.0
+        data = {"X": x, "Y": np.full(64, -7.0, F32), "at": np.int32(at)}
+        report = k.check(data, {"Y": want}, rtol=0, atol=0)
+        assert report.verdict == "clean", report.format()
+    for at, element in ((5, 3), (37, 35)):
+        result = k.run({"X": x, "Y": np.full(64, -7.0, F32), "at": np.int32(at)})
+        assert kinds(result.report) == {"hvx_unaligned"}, result.report.format()
+        assert result.outputs["Y"][element] == 3.0
+
+
+def make_one_lane_kernel(dtype, static=None):
+    """``Y`` = lane ``lane`` of the one vector ``X``, zeros in the others."""
+    n = hi.F32_LANES if dtype == F32 else hi.F16_LANES
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n,), dtype), Y: hxl.Tensor((n,), dtype), lane: I32):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((n,), dtype), hxl.vtcm((n,), dtype)
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+        only = hi.one_lane(lane if static is None else static, dtype)
+        yv.vstore(0, H.V_vmux_QVV(only, xv.vload(0), H.V_vzero()))
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    return k
+
+
+@pytest.mark.parametrize("dtype, lanes", [(F32, 32), (F16, 64)])
+def test_one_lane_is_the_predicate_of_a_single_lane(dtype, lanes):
+    x = np.arange(1, lanes + 1).astype(dtype)
+    kernel = make_one_lane_kernel(dtype)
+    # A lane the vector does not have selects nothing.
+    for lane in (-1, 0, 1, lanes // 2, lanes - 1, lanes, 1000):
+        want = np.where(np.arange(lanes) == lane, x, 0).astype(dtype)
+        data = {"X": x, "Y": np.zeros(lanes, dtype), "lane": np.int32(lane)}
+        report = kernel.check(data, {"Y": want}, rtol=0, atol=0)
+        assert report.verdict == "clean", (lane, report.format())
+    # One compare with the lane numbers.
+    script = make_one_lane_kernel(dtype, static=3).func.script()
+    compare, splat = (
+        ("Q_vcmp_eq_VwVw", "V_vsplat_R") if dtype == F32 else ("Q_vcmp_eq_VhVh", "Vh_vsplat_R")
+    )
+    assert f"T.hvx.{compare}(T.hvx.{splat}(3)," in script
+    with pytest.raises(ValueError, match="one_lane takes a 2-byte or 4-byte element type"):
+        hi.one_lane(3, "int8")
+
+
+def make_store_lane_kernel(n, dtype, static=None):
+    """Element ``i`` of the row ``Y`` becomes 7; with ``static="all"``, element ``r``
+    becomes ``r`` for every ``r``, one masked store each."""
+
+    @hxl.kernel()
+    def k(Y: hxl.Tensor((n,), dtype), i: I32):
+        hxl.device_entry(workers=1)
+        row = hxl.vtcm((n,), dtype, name="row")
+        hi.copy(hxl.rows(row), hxl.rows(Y))
+        if static == "all":
+            with hxl.serial(n) as r:
+                hi.store_lane(row, r, H.V_vsplat_R(r) if dtype == "int32" else H.Vh_vsplat_R(r))
+        else:
+            seven = hi.splat_f32(7.0) if dtype == F32 else hi.splat_f16(7.0)
+            hi.store_lane(row, i if static is None else static, seven)
+        hi.copy(hxl.rows(Y), hxl.rows(row))
+
+    return k
+
+
+# A row of one vector, of several, with a partial last one; 32 and 64 lanes a vector.
+@pytest.mark.parametrize("n, dtype", [(20, F32), (100, F32), (64, F16), (150, F16)])
+def test_store_lane_writes_one_element_of_a_row(n, dtype):
+    kernel = make_store_lane_kernel(n, dtype)
+    y = np.arange(n).astype(dtype) + 100
+    lanes = 32 if dtype == F32 else 64
+    for i in sorted({0, 1, lanes - 1, lanes, n // 2, n - 1} & set(range(n))):
+        want = y.copy()
+        want[i] = 7.0
+        report = kernel.check({"Y": y, "i": np.int32(i)}, {"Y": want}, rtol=0, atol=0)
+        assert report.verdict == "clean", (i, report.format())
+
+
+def test_store_lane_is_one_masked_store_of_the_elements_vector():
+    # An element known at trace time: its vector and its lane are constants.
+    script = make_store_lane_kernel(100, F32, static=77).func.script()
+    assert "T.hvx.Q_vcmp_eq_VwVw(T.hvx.V_vsplat_R(13)," in script
+    assert re.search(r"T\.hvx\.vmem_QRIV\(v(?:_\d+)?, T\.address_of\(row\[64\]\), ", script)
+    # At run time: the vector's first element, a multiple of the lanes, and the rest.
+    script = make_store_lane_kernel(100, F32).func.script()
+    assert "= i // 32 * 32" in script and "T.hvx.V_vsplat_R(i - " in script
+    # A row of one vector: the element is the lane.
+    script = make_store_lane_kernel(20, F32).func.script()
+    assert "//" not in script and "T.hvx.V_vsplat_R(i)," in script
+    assert "T.address_of(row[0])" in script
+    with pytest.raises(ValueError, match=r"store_lane writes an element of a row, got .*\(2, 100"):
+        trace_vtcm(lambda buf: hi.store_lane(buf, 3, hi.zero()))
+    for element in (100, -1):
+        with pytest.raises(ValueError, match=f"element {element} is not in a row of 100"):
+            trace_vtcm(lambda buf, i=element: hi.store_lane(buf[0], i, hi.zero()))
+
+
+@pytest.mark.parametrize("n, dtype", [(100, "int32"), (150, "int16")])
+def test_store_lane_in_a_loop_fills_a_row_element_by_element(n, dtype):
+    # What a kernel with one result per row does: the numbers of a block lie side by side.
+    kernel = make_store_lane_kernel(n, dtype, static="all")
+    data = {"Y": np.full(n, -1, dtype), "i": np.int32(0)}
+    report = kernel.check(data, {"Y": np.arange(n).astype(dtype)}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def _argmax_lanes(v):
+    return hi.reduce_argmax_f32(v, hi.const_vec(range(32), "int32"))[1]
+
+
+def test_reduce_argmax_f32_is_the_first_of_the_largest_lanes():
+    rng = np.random.default_rng(3)
+
+    def check(x):
+        got = run_vector_idiom(_argmax_lanes, x, "int32").reshape(-1, 32)
+        want = x.reshape(-1, 32).argmax(axis=1)
+        assert (got == want[:, None]).all(), (got[:, 0], want)  # in every lane
+
+    check(rng.standard_normal(64).astype(F32))
+    for _ in range(6):  # many equal maxima: the smallest index
+        check(rng.integers(0, 4, 64).astype(F32))
+    # 0.0 and -0.0 are equal.
+    x = np.zeros(64, F32)
+    x[::2] = -0.0
+    x[32:] = -1.0
+    x[[40, 50]] = -0.0, 0.0
+    check(x)
+    x = np.full(64, -np.inf, F32)
+    x[[13, 63]] = np.inf
+    check(x)
+
+    # The value comes with the index: nine instructions a round.
+    @hxl.kernel()
+    def both(X: hxl.Tensor((32,), F32), Y: hxl.Tensor((32,), F32)):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((32,), F32), hxl.vtcm((32,), F32)
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+        yv.vstore(0, hi.reduce_argmax_f32(xv.vload(0), hi.const_vec(range(32), "int32"))[0])
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    x = rng.standard_normal(32).astype(F32)
+    report = both.check({"X": x, "Y": np.zeros(32, F32)}, {"Y": np.full(32, x.max())}, rtol=0)
+    assert report.verdict == "clean", report.format()
+    script = both.func.script()
+    assert script.count("T.hvx.V_vror_VR") == 10 and script.count("T.hvx.V_vmux_QVV") == 10
+    assert script.count("T.hvx.Q_vcmp_gt_VsfVsf") == 10 and script.count("Q_vcmp_gt_VwVw") == 5
+    assert script.count("T.hvx.Q_and_QQn") == 5 and script.count("T.hvx.Q_or_QQ") == 5
+
+
+@pytest.mark.parametrize("lane", [0, 5, 31, -1])
+def test_splat_lane_f32_is_one_lane_in_every_lane(lane):
+    x = np.random.default_rng(lane + 1).standard_normal(64).astype(F32)
+    got = run_vector_idiom(lambda v: hi.splat_lane_f32(v, lane), x).reshape(2, 32)
+    assert (got == x.reshape(2, 32)[:, [lane]]).all()
+
+
+def test_splat_lane_f32_is_a_rotation_and_a_permute_network():
+    def script(lane):
+        @hxl.kernel()
+        def k(X: hxl.Tensor((32,), F32)):
+            hxl.device_entry(workers=1)
+            xv = hxl.vtcm((32,), F32)
+            xv.vstore(0, hi.splat_lane_f32(xv.vload(0), lane))
+
+        return k.func.script()
+
+    assert "V_vror_VR" not in script(0) and script(0).count("T.hvx.V_vdelta_VV") == 1
+    assert re.search(r"T\.hvx\.V_vdelta_VV\(T\.hvx\.V_vror_VR\(v\w*, 20\), ", script(5))
+    assert re.search(r"T\.hvx\.V_vror_VR\(v\w*, 124\)", script(-1))  # hvx_splat_last_f32
+
+
+def test_prefix_sum_f32_is_the_running_sum_of_a_vector():
+    rng = np.random.default_rng(6)
+    x = rng.integers(-9, 10, 64).astype(F32)  # exact in any order of the additions
+    got = run_vector_idiom(hi.prefix_sum_f32, x)
+    assert np.array_equal(got.reshape(2, 32), np.cumsum(x.reshape(2, 32), axis=1))
+    x = rng.standard_normal(64).astype(F32)
+    got = run_vector_idiom(hi.prefix_sum_f32, x)
+    np.testing.assert_allclose(got.reshape(2, 32), np.cumsum(x.reshape(2, 32), axis=1), atol=1e-5)
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((32,), F32)):
+        hxl.device_entry(workers=1)
+        xv = hxl.vtcm((32,), F32)
+        xv.vstore(0, hi.prefix_sum_f32(xv.vload(0)))
+
+    script = k.func.script()
+    assert script.count("T.hvx.V_vlalign_VVR") == 5 and script.count("T.hvx.Vsf_vadd_VsfVsf") == 5
+    assert [int(s) for s in re.findall(r"V_vlalign_VVR\(v\w*, v\w*, (\d+)\)", script)] == [
+        4,
+        8,
+        16,
+        32,
+        64,
+    ]
+
+
+def make_running_sum_kernel(dtype, out_dtype, n=100, ordered=True):
+    """``Y = cumsum(X)`` of one row: a scan, i.e. a ``row_reduce`` that also stores."""
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n,), dtype), Y: hxl.Tensor((n,), out_dtype)):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((n,), dtype, name="x"), hxl.vtcm((n,), out_dtype, name="y")
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+
+        def scan(carry, v):
+            total = hi.let(H.Vsf_vadd_VsfVsf(hi.prefix_sum_f32(v), carry))
+            return hi.splat_lane_f32(total, -1), total
+
+        hi.row_reduce(scan, hi.zero(), [xv], [yv], compute=F32, ordered=ordered)
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    return k
+
+
+def running_sum_data(dtype, out_dtype, n=100):
+    x = np.random.default_rng(5).integers(-3, 4, n).astype(dtype)  # the sums are exact
+    return {"X": x, "Y": np.zeros(n, out_dtype)}, {"Y": np.cumsum(x).astype(out_dtype)}
+
+
+@pytest.mark.parametrize("dtype, out_dtype", [(F32, F32), (F16, F16), (F16, F32), (F32, F16)])
+def test_a_scan_is_a_row_reduce_in_element_order(dtype, out_dtype):
+    data, want = running_sum_data(dtype, out_dtype)
+    report = make_running_sum_kernel(dtype, out_dtype).check(data, want, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def test_a_scan_of_f16_rows_needs_the_ordered_loop():
+    # Lane-wise loops widen f16 rows as even and odd elements; a scan asks for the
+    # elements as they lie in the row, which costs a shuffle on the way in and out.
+    ordered = make_running_sum_kernel(F16, F16).func.script()
+    assert "Vh_vshuff_Vh" in ordered and "Vh_vdeal_Vh" in ordered
+    # 100 = 64 + 36: a full half and 4 elements of the second one.
+    assert "T.hvx.Q_vsetq_R(16)" in ordered and "T.hvx.Q_vsetq_R(72)" in ordered
+    plain = make_running_sum_kernel(F16, F16, ordered=False)
+    assert "vshuff" not in plain.func.script()
+    data, want = running_sum_data(F16, F16)
+    report = plain.check(data, want, rtol=0, atol=0)
+    assert "mismatch" in kinds(report), report.format()
+    # Rows that are f32, or that share the loop with f32 rows, are in order anyway.
+    for dtypes in ((F32, F32), (F16, F32), (F32, F16)):
+        data, want = running_sum_data(*dtypes)
+        report = make_running_sum_kernel(*dtypes, ordered=False).check(data, want, rtol=0, atol=0)
+        assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_per_row_names_a_blocks_results_as_one_row(workers):
+    # 70 rows in blocks of 40 with one number each: block t is elements 40 t onwards of a
+    # 1-D tensor, min(40, 70 - 40 t) of them, and moves as a single DMA row.
+    n, block = 70, 40
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n,), F32), Y: hxl.Tensor((n,), F32)):
+        hxl.device_entry(workers=workers)
+        blocks = hi.row_blocks(n, block)
+        buf = hxl.vtcm((block,), F32)
+        with hxl.serial(blocks.count) as t:
+            src, dst = blocks.per_row(X)(t), blocks.per_row(Y)(t)
+            hi.copy(hxl.rows(buf, 0, 1, cols=(0, src.width)), src)
+            hi.copy(dst, hxl.rows(buf, 0, 1, cols=(0, dst.width)))
+
+    x = np.arange(n, dtype=F32)
+    report = k.check({"X": x, "Y": np.zeros(n, F32)}, {"Y": x}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    pushes = re.findall(r"T\.hexagon\.dma_push\((.*)\)", k.func.script())
+    assert len(pushes) == 2 and all(push.endswith(" * 4, 1") for push in pushes), pushes
