@@ -1,0 +1,307 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Addresses: VTCM buffers, vector views and DMA row descriptors.
+
+Nothing in the ISA names these, so they are hexagon-lite's second primitive
+family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
+``ptr_to`` / ``mma_desc``:
+
+``hxl.vtcm(shape, dtype, stages=k)``
+    A VTCM tensor (``scope="global.vtcm"``), optionally with ``k`` pipeline
+    stages in front.  ``buf[s]`` is the stage-``s`` view.  Allocated before
+    ``hxl.device_entry`` it is shared by the team; after it, each worker has
+    its own copy (llama.cpp gives each thread its own VTCM slice).
+
+``buf.vload(*idx)`` / ``buf.vstore(*idx, v)``
+    One aligned ``vmem``: the 128-byte HVX vector starting at element ``idx``.
+
+``hxl.rows(t, r0, n, cols=(c0, w))``
+    ``n`` rows of a 2-D view of a DDR or VTCM tensor.  ``hxl.dma(dst, src)``
+    turns two row views into one ``T.hexagon.dma_push`` whose strides, row size
+    and row count all come from the shapes, so they cannot disagree.
+
+Only ``load``/``store``/``vload``/``vstore`` and ``dma`` emit anything.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import tvm_ffi
+
+import tvm_tirx
+from tvm_tirx.script import tirx as T
+from tvm_tirx.tirx.script import ir_builder as I
+
+from . import entry
+
+VECTOR_BYTES = 128
+VTCM = "global.vtcm"
+
+
+def _const(value):
+    """The Python int of a constant expression, else None."""
+    if isinstance(value, int):
+        return value
+    if isinstance(value, tvm_tirx.ir.IntImm):
+        return int(value.value)
+    return None
+
+
+def _shape_of(tensor):
+    return [(_const(d) if _const(d) is not None else d) for d in tensor.ty.shape]
+
+
+def _dtype_of(tensor) -> str:
+    return str(tensor.ty.dtype)
+
+
+def _itemsize(dtype: str) -> int:
+    return tvm_ffi.dtype(dtype).bits // 8
+
+
+def _vector_dtype(dtype: str) -> str:
+    return f"{dtype}x{VECTOR_BYTES // _itemsize(dtype)}"
+
+
+class VBuf:
+    """A VTCM tensor or a view of it with some leading indices fixed."""
+
+    def __init__(self, tensor, prefix=(), name=None):
+        self.tensor = tensor
+        self.prefix = tuple(prefix)
+        self.name = name
+
+    # -- shape ------------------------------------------------------------
+    @property
+    def dtype(self) -> str:
+        return _dtype_of(self.tensor)
+
+    @property
+    def shape(self):
+        return tuple(_shape_of(self.tensor)[len(self.prefix) :])
+
+    @property
+    def lanes(self) -> int:
+        """Elements per HVX vector (32 for float32, 64 for float16)."""
+        return VECTOR_BYTES // _itemsize(self.dtype)
+
+    @property
+    def vector_dtype(self) -> str:
+        return _vector_dtype(self.dtype)
+
+    def __getitem__(self, index):
+        """Fix the next leading index: ``buf[stage]`` or ``buf[stage][row]``."""
+        if len(self.shape) < 2:
+            raise IndexError("a 1-D VTCM view has no sub-view; use vload/vstore/ptr")
+        return VBuf(self.tensor, (*self.prefix, index), self.name)
+
+    # -- operands -----------------------------------------------------------
+    def _full(self, idx):
+        idx = self.prefix + tuple(idx)
+        if len(idx) != len(_shape_of(self.tensor)):
+            raise IndexError(
+                f"{self.name or 'VTCM tensor'} has rank {len(_shape_of(self.tensor))}, "
+                f"got {len(idx)} indices"
+            )
+        return idx
+
+    def ptr(self, *idx):
+        """The address of element ``idx``, for a DMA descriptor or a pointer operand."""
+        return T.address_of(self.tensor[self._full(idx)])
+
+    def _vector_index(self, idx):
+        idx = self._full(idx)
+        last = _const(idx[-1])
+        if last is not None and last % self.lanes:
+            raise ValueError(
+                f"vector access at element {last} of {self.name}: an aligned vmem needs a "
+                f"multiple of {self.lanes} ({self.dtype}); use an unaligned idiom instead"
+            )
+        row = _shape_of(self.tensor)[-1]
+        if isinstance(row, int) and (row * _itemsize(self.dtype)) % VECTOR_BYTES and len(idx) > 1:
+            raise ValueError(
+                f"{self.name}: a row of {row} x {self.dtype} is not a multiple of "
+                f"{VECTOR_BYTES} bytes, so its rows are not vector aligned; pad the row"
+            )
+        return [*list(idx[:-1]), T.Ramp(idx[-1], 1, self.lanes)]
+
+    def load(self, *idx):
+        """One scalar load of element ``idx``."""
+        return I.bind_(self.tensor[self._full(idx)])
+
+    def store(self, *args):
+        """``store(*idx, value)``: one scalar store of element ``idx``."""
+        *idx, value = args
+        I.tensor_store(self.tensor, list(self._full(idx)), value)
+
+    def vload(self, *idx):
+        """One aligned ``vmem`` load: the vector at elements ``idx[-1] ... + lanes - 1``."""
+        return I.bind_(self.tensor[self._vector_index(idx)])
+
+    def vstore(self, *args):
+        """``vstore(*idx, value)``: one aligned ``vmem`` store of an HVX vector.
+
+        The value is reinterpreted to this buffer's element type, so qf32 or
+        integer results can be stored without a cast (a cast would convert).
+        """
+        *idx, value = args
+        index = self._vector_index(idx)
+        if str(value.ty.dtype) != self.vector_dtype:
+            value = T.reinterpret(value, ty=self.vector_dtype)
+        I.tensor_store(self.tensor, index, value)
+
+    def __repr__(self):
+        return f"<hxl.VBuf {self.name} {self.shape} {self.dtype}>"
+
+
+def vtcm(shape, dtype: str = "float32", *, stages: int | None = None, name: str | None = None):
+    """Allocate a VTCM tensor of ``shape`` (with ``stages`` copies in front).
+
+    Shared by the team if allocated before ``hxl.device_entry``, private to
+    each worker after it.  The arena places it 128-byte aligned.
+    """
+    shape = tuple(shape)
+    if stages is not None:
+        if not isinstance(stages, int) or stages < 1:
+            raise ValueError(f"stages must be a positive int, got {stages!r}")
+        shape = (stages, *shape)
+    nbytes = _itemsize(dtype)
+    for d in shape:
+        if not isinstance(d, int):
+            raise TypeError(f"VTCM shapes are static; got {shape}")
+        nbytes *= d
+    nbytes = (nbytes + VECTOR_BYTES - 1) // VECTOR_BYTES * VECTOR_BYTES
+    session = entry.current(required=False)
+    context = getattr(entry._TLS, "trace", None)  # pylint: disable=protected-access
+    if context is None:
+        raise RuntimeError("hxl.vtcm is only valid inside an @hxl.kernel body")
+    shared = session is None or session.workers == 1
+    if session is None:
+        context.vtcm_shared += nbytes
+    elif session.workers > 1:
+        session.vtcm_private += nbytes
+    else:
+        session.vtcm_shared += nbytes
+    tensor = I.bind_(I.alloc_tensor(ty_args=[I.Tensor(shape, dtype, scope=VTCM)]), name=name)
+    if shared:
+        context.shared_tensors.append(tensor)
+    return VBuf(tensor, name=name or "vtcm")
+
+
+def is_shared(tensor) -> bool:
+    """Whether a VTCM tensor of the kernel being traced is shared by the team."""
+    context = getattr(entry._TLS, "trace", None)  # pylint: disable=protected-access
+    return context is not None and any(t.same_as(tensor) for t in context.shared_tensors)
+
+
+def local(shape, dtype: str = "float32", *, name: str | None = None):
+    """A register tensor (scope ``local``): loop-carried vectors and scalars."""
+    tensor = I.bind_(
+        I.alloc_tensor(ty_args=[I.Tensor(tuple(shape), dtype, scope="local")]), name=name
+    )
+    return VBuf(tensor, name=name or "local")
+
+
+# ---------------------------------------------------------------------------
+# DMA row descriptors
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Rows:
+    """``n`` rows of a 2-D view of a tensor: the operand of one DMA descriptor."""
+
+    tensor: object
+    lead: tuple  # fixed leading indices of the tensor
+    r0: object
+    n: object
+    c0: object
+    width: int  # elements per row moved
+    pitch: int  # elements between two rows of the tensor
+
+    @property
+    def dtype(self) -> str:
+        return _dtype_of(self.tensor)
+
+    @property
+    def row_bytes(self) -> int:
+        return self.width * _itemsize(self.dtype)
+
+    @property
+    def pitch_bytes(self) -> int:
+        return self.pitch * _itemsize(self.dtype)
+
+    @property
+    def scope(self) -> str:
+        return str(self.tensor.ty.scope)
+
+    def ptr(self):
+        rank = len(_shape_of(self.tensor))
+        if rank == 1:
+            return T.address_of(self.tensor[self.r0 * self.pitch + self.c0])
+        return T.address_of(self.tensor[(*self.lead, self.r0, self.c0)])
+
+
+def rows(t, r0=0, n=1, *, cols=None):
+    """``n`` rows starting at row ``r0`` of tensor or VTCM view ``t``.
+
+    ``t`` is seen as a matrix over its last two axes.  A 1-D tensor, or a view
+    with only one axis left (``buf[stage][row]``), is a single row.
+    ``cols=(c0, width)`` takes a column range of each row instead of all of it.
+    """
+    if isinstance(t, VBuf):
+        tensor, lead, left = t.tensor, tuple(t.prefix), len(t.shape)
+    else:
+        tensor, lead, left = t, (), len(_shape_of(t))
+    shape = _shape_of(tensor)
+    pitch = shape[-1]
+    if not isinstance(pitch, int):
+        raise TypeError("rows() needs a static row length")
+    if left == 1:
+        if lead:  # the row index is the last fixed index
+            lead, r0 = lead[:-1], lead[-1]
+        elif _const(r0) != 0:
+            raise ValueError("a 1-D tensor is one row; r0 must be 0")
+    elif left != 2:
+        raise ValueError(f"rows() needs a 2-D view; this one has {left} axes left")
+    c0, width = (0, pitch) if cols is None else cols
+    if not isinstance(width, int):
+        raise TypeError("the column width of a DMA row view must be static")
+    return Rows(tensor, lead, r0, n, c0, width, pitch)
+
+
+#: The UDMA descriptor's row count field is 16 bits (llama.cpp dma_queue).
+MAX_DMA_ROWS = 65535
+
+
+def dma(dst: Rows, src: Rows, *, nrows=None):
+    """Push one 2-D DMA job copying ``src`` rows to ``dst`` rows.
+
+    Emits exactly one ``T.hexagon.dma_push(dst, src, dst_pitch, src_pitch,
+    row_bytes, nrows)``.  ``nrows`` defaults to ``src.n``; pass ``0`` for a
+    dummy push that only occupies a queue slot.
+    """
+    if dst.row_bytes != src.row_bytes:
+        raise ValueError(
+            f"DMA row size mismatch: dst rows are {dst.row_bytes} B, src rows {src.row_bytes} B"
+        )
+    n = src.n if nrows is None else nrows
+    cap = _const(dst.n)
+    if cap is not None and _const(n) is not None and _const(n) > cap:
+        raise ValueError(f"DMA moves {_const(n)} rows into a {cap}-row destination")
+    T.hexagon.dma_push(dst.ptr(), src.ptr(), dst.pitch_bytes, src.pitch_bytes, src.row_bytes, n)
