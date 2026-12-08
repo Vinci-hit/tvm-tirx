@@ -851,12 +851,19 @@ class Interpreter:
             c = self.eval(expr.condition)
             return np.where(c, self.eval(expr.true_value), self.eval(expr.false_value))[()]
         if isinstance(expr, prim.Ramp):
+            # An index vector, or a vector value of the ramp's own element type (the
+            # offsets of a vgather).
             base, stride = self.eval_int(expr.base), self.eval_int(expr.stride)
             lanes = int(expr.lanes)
-            return np.arange(lanes, dtype=np.int64) * stride + base
+            return self._typed(np.arange(lanes, dtype=np.int64) * stride + base, expr)
         if isinstance(expr, prim.Broadcast):
             value = self.eval(expr.value)
             return np.full(int(expr.lanes), value, dtype=np.asarray(value).dtype)
+        if isinstance(expr, prim.Shuffle):
+            # Lanes picked from the concatenated operands; of scalars, a vector literal.
+            parts = [np.atleast_1d(np.asarray(self.eval(v))) for v in expr.vectors]
+            picks = [self.eval_int(i) for i in expr.indices]
+            return self._typed(np.concatenate(parts)[picks], expr)
         if isinstance(expr, prim.Let):
             self.env[_key(expr.var)] = self.eval(expr.value)
             return self.eval(expr.body)
@@ -1049,7 +1056,8 @@ class Interpreter:
         actor = self.hb.fork(self.thread, "gather", f"vgather of {self.thread.name}")
         for earlier in self.ctx.vtcm_pending:  # the unit runs earlier operations first
             self._apply_scatter(earlier)
-            self.hb.join(actor, earlier["actor"])
+        if self.ctx.vtcm_pending:  # each one waited for the one before it: a chain
+            self.hb.join(actor, self.ctx.vtcm_pending[-1]["actor"])
         reads, writes, data = [], [], {}
         for i, off in enumerate(offsets.tolist()):
             for b in range(elem):

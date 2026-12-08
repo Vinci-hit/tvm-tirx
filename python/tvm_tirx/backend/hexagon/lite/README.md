@@ -61,7 +61,7 @@ for the chip (default `qcom/sm8750`).
 | --- | --- | --- |
 | Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
 | Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()`, `leader()`, `parallel(n)` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
-| Primitive: memory | `vtcm(shape, dtype, stages=, align=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
+| Primitive: memory | `vtcm(shape, dtype, stages=, align=, pitch=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)`, `buf.vgather(idx, region, offsets)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
 | Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=, shared=)`, `stage(work, before=, after=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
 | Library | `hxl.idioms` | `txl.idioms` |
 
@@ -82,6 +82,8 @@ Checked when the kernel is traced (`hxl.contract`); a violation raises
 - Vector accesses are aligned `vmem`: the element index is a multiple of the lanes
   (32 for f32, 64 for f16). `hxl.vtcm` pads every row to whole vectors, so any row
   width works; a masked `vmem` store (`vmem_QRIV`) may only target VTCM.
+- `vgather` and `vscatter` work within VTCM: the destination vector of a gather and
+  the region of either.
 
 ## Primitives
 
@@ -108,9 +110,22 @@ the buffer's element type, so qf32 or integer results store without a cast);
 (`vmem_QRIV(Q_vsetq_R(k * size), ...)`, llama.cpp's `hvx_vec_store_a`).
 `hxl.rows(t, r0, n, cols=(c0, w))` names `n` rows of a tensor or view;
 `hxl.dma(dst, src)` emits one `dma_push` whose strides, row size and row count come
-from the two views, so they cannot disagree. `hxl.hmx_tiles(count, stages=)` is a
-`(count, 1024)` fp16 buffer of HMX tiles, 2048-byte aligned in the VTCM arena;
-`buf.ptr(i, 0)` is tile `i` as `hmx_push` takes it.
+from the two views, so they cannot disagree. `n` and `w` may be run-time values (the
+short last block of a tensor); a run-time width must be the same expression on both
+sides. `hxl.hmx_tiles(count, stages=)` is a `(count, 1024)` fp16 buffer of HMX
+tiles, 2048-byte aligned in the VTCM arena; `buf.ptr(i, 0)` is tile `i` as
+`hmx_push` takes it.
+
+`buf.vgather(r, c, region, offsets)` is one `vgather` into the vector at `(r, c)`:
+lane `i` gets the element `offsets[i]` bytes into `region`, an `hxl.rows` view of
+VTCM. It is to the gather what `hxl.dma` is to the DMA descriptor: the base address,
+the limit `Mu` (the view's last byte; a lane whose offset lies past it keeps what it
+held) and the form (`vgather_ARMVw` with 32 word offsets for 4-byte elements,
+`_ARMVh` with 64 halfword offsets for 2-byte ones, `_AQRM..` with `mask=`) come from
+the two views. `hxl.vtcm(..., pitch=p)` sets the distance between rows instead of
+padding them to vectors, for a buffer that only DMA and gathers address: the lanes of
+a gather down a column are one pitch apart, and llama.cpp keeps that off a multiple
+of the vector size ("pad row pitch by 1 element to avoid VTCM bank conflicts").
 
 **pipeline.** `hxl.stream(n, loads=[(slots, src)], stores=[(slots, dst)],
 compute=fn, depth=2)` is llama.cpp's `dma_pipe_*_run`: tasks `0..n-1` move
@@ -227,9 +242,13 @@ between race on it. The harness reports each of these mistakes:
 
 - f32 through qf32: `add_f32 sub_f32 mul_f32 max_f32 neg_f32 mac_qf32 to_qf32 from_qf32`
 - f16, 64 lanes of IEEE half arithmetic (v79): `add_f16 sub_f16 mul_f16 splat_f16`
-- constants and lanes: `splat_f32 zero lane0`; f16 <-> f32: `f16_to_f32 f32_to_f16`
-  (element order) and `f16_to_f32_shuff f32_to_f16_shuff` (even and odd elements, no
-  shuffle instruction: right whenever the computation in between is lane-wise)
+- constants and lanes: `splat_f32 zero lane0`, and `const_vec(values, dtype)`, a
+  vector literal: one value per lane, known when the kernel is traced (the offsets of
+  a gather, rope's frequencies, a lookup table). No instruction: the compiler puts the
+  128 bytes into the object's constant data, like llama.cpp's `static const` tables
+- f16 <-> f32: `f16_to_f32 f32_to_f16` (element order) and
+  `f16_to_f32_shuff f32_to_f16_shuff` (even and odd elements, no shuffle instruction:
+  right whenever the computation in between is lane-wise)
 - reductions over the 32 lanes: `reduce_sum_f32 reduce_max_f32`
 - math (ports of llama.cpp `htp/hvx-*.h`): `exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32
   silu_f32 sincos_f32 floor_f32 truncate_f32`
@@ -274,6 +293,43 @@ kernel again with them `0xFF` (NaN in every float format) and reports
 `uninitialized_dependency` for each output that changes. A sum over the unmasked
 padding is right in the first run (zeros), so the numbers alone would not show it.
 
+## Gathers
+
+`vgather` is an indexed load of a whole vector, VTCM to VTCM: 32 or 64 elements from
+anywhere in a region, one instruction. With offsets a row apart it reads a column,
+which is how a tile is transposed (`cpy` of a permuted tensor, below):
+
+```python
+staged = hxl.vtcm((tile_rows, tile_cols), dtype, stages=2, pitch=tile_cols + 1)
+turned = hxl.vtcm((tile_cols, tile_rows), dtype, stages=2)
+down = hi.const_vec([i * staged.pitch * size for i in range(lanes)], "int32")
+
+def transpose(t, ins, outs):                    # nr x nc: this tile, maybe a short one
+    with hxl.serial((nr + lanes - 1) // lanes) as g:        # a vector of source rows
+        with hxl.serial(nc) as j:                           # a column: a row of the result
+            column = hxl.rows(ins[0], g * lanes, hxl.min(lanes, nr - g * lanes), cols=(j, 1))
+            outs[0].vgather(j, g * lanes, column, down)
+    hxl.hexagon.scatter_release(outs[0].ptr(0, 0))          # llama.cpp's hvx_gather_sync
+
+hxl.stream(count, loads=[(staged, src)], stores=[(turned, dst)], compute=transpose)
+```
+
+Gathers (and scatters) run in the background, like DMA and HMX jobs. An HVX load of
+a gather's destination waits for it; scalar code, DMA, HMX and other workers do not,
+so `scatter_release` goes between the gathers and whatever reads their result or
+overwrites their source. The harness models each gather as an asynchronous actor:
+
+| Mistake | Finding |
+| --- | --- |
+| no `scatter_release` before the stream stores the tile and refills its source | `scatter_unreleased`, `write_read` on the result, `read_write` on the source |
+| offsets in elements instead of bytes | `mismatch` |
+| a region that ends early, so lanes are left out | `uninitialized_dependency`, `mismatch` |
+| a region or destination in DDR | rejected when traced (`buf.vgather`), or `gather_not_vtcm` from the contract for a bare `hxl.hvx.vgather_*` |
+
+Offsets of 2-byte elements are 16 bits: `buf.vgather` rejects a region that may span
+more than 32768 bytes (llama.cpp's bound), so give a run-time row count a static
+bound (`hxl.min(64, ...)`).
+
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
@@ -292,15 +348,29 @@ the f32 accumulation). `tvm_tirx.backend.hexagon.quant` is the host side of the
 quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
 byte-identical to `htp-repack.cpp`. `get_rows` (`Y = W[Idx]`: same type as
 DDR -> DDR copies, f16 -> f32 through HVX) and `rope` (normal and neox, f32: a
-per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it)
-take their row or position from data.
+per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it;
+the frequencies are vector literals) take their row or position from data.
+
+The operators that only move data need no compute at all, or one gather. `cpy` of
+one type and `concat` (two copies into two windows of the result,
+`hxl.rows(Y, r0, n, cols=(c0, w))`) are DDR -> DDR descriptors from one thread
+(`hxl.copies`): no VTCM, no HVX, no team, and the symbolic check proves every
+descriptor in range and in bounds, also for tensors too large to run. `cpy` to
+another float type is the identity of the unary kernel. `cpy.make_transposed`
+(`ggml_cont` of a permuted view) streams tiles of llama.cpp's layout (about 64 KiB:
+up to 256 source rows, f16 at most 256 columns) and turns each with gathers, as
+above.
 
 ## Not covered yet
 
-The other quantized formats (K-quants, IQ, MXFP4), `vgather` / `vscatter` kernels
-(`cpy` of permuted tensors, `im2col`, `upscale`), rope's YaRN scaling, partial
-rotation and M-RoPE, f16 rope and flash attention rows that are not whole tiles
-(matmul and attention still need `k`, `n` and head sizes that are multiples of 32),
-the f16 sum-of-squares fast path (`Wsf_vmpyacc_WsfVhfVhf`; the row loops widen
-first), and constant tables: llama.cpp keeps lookup tables and lane-index vectors as
-static data, while here the host passes them in (rope's `Freq`).
+The other quantized formats (K-quants, IQ, MXFP4), the other gather users (`im2col`,
+`upscale`, top-k, llama.cpp's `gather_rows` packing of narrow strided rows and the
+`packed` transposition of short rows) and every `vscatter` kernel (the harness
+models scatters; the library has no primitive for them yet), the other operators
+that move data (`repeat`, `pad`, `roll`, `fill`, `set_rows`: llama.cpp streams their
+rows through VTCM with a vector copy or splat in between), `concat` and transposing
+`cpy` with a type change, rope's YaRN scaling, partial rotation and M-RoPE, f16 rope
+and flash attention rows that are not whole tiles (matmul and attention still need
+`k`, `n` and head sizes that are multiples of 32), the f16 sum-of-squares fast path
+(`Wsf_vmpyacc_WsfVhfVhf`; the row loops widen first), and constant tables larger
+than a few vectors (llama.cpp's lookup tables: `const_vec` is one vector).

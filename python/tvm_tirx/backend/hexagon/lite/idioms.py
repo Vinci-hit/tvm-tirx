@@ -31,7 +31,8 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
 * arithmetic, splat, convert: ``add_f32 mul_f32 sub_f32 mac_qf32 splat_f32
   f16_to_f32 f32_to_f16`` (about two thirds of all ``hvx_vec_*`` calls), the
   shuffle-free ``f16_to_f32_shuff`` / ``f32_to_f16_shuff`` and IEEE half
-  ``add_f16 sub_f16 mul_f16 splat_f16``;
+  ``add_f16 sub_f16 mul_f16 splat_f16``; ``const_vec`` for a vector literal
+  (gather offsets, lane indices, tables);
 * reductions: ``reduce_sum_f32 reduce_max_f32 lane0``;
 * math: ``exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32 silu_f32 sincos_f32``
   (+ ``floor_f32 truncate_f32`` that ``exp`` and ``sincos`` need);
@@ -54,6 +55,10 @@ import math
 import struct
 from collections.abc import Callable, Sequence
 
+import tvm_ffi
+
+from tvm_tirx.ir import FloatImm, IntImm
+from tvm_tirx.ir.prim import Shuffle
 from tvm_tirx.script import tirx as T
 from tvm_tirx.script.ir_builder.base import IRBuilder
 from tvm_tirx.tirx.script import ir_builder as I
@@ -102,6 +107,44 @@ def splat_f32(x):
 def zero():
     """``V_vzero``."""
     return let(H.V_vzero())
+
+
+_LITERALS = ("int8", "uint8", "int16", "uint16", "float16", "int32", "uint32", "float32")
+
+
+def _int_range(dtype: str, bits: int) -> tuple[int, int]:
+    if dtype.startswith("uint"):
+        return 0, (1 << bits) - 1
+    return -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+
+
+def const_vec(values: Sequence, dtype: str = "int32", name: str | None = None):
+    """A vector literal: one HVX vector whose lanes are the Python numbers ``values``.
+
+    One value per lane: 32 of a 4-byte type, 64 of a 2-byte type, 128 bytes.
+    For what is known when the kernel is traced: the offsets of a gather, a
+    lane index (``range(32)``), a lookup table.  No instruction: the compiler
+    places the 128 bytes in the object's constant data and loads them, like
+    llama.cpp's ``static const ... __attribute__((aligned(128)))`` tables.
+    """
+    if dtype not in _LITERALS:
+        raise ValueError(
+            f"const_vec takes a scalar element type ({', '.join(_LITERALS)}), got {dtype}"
+        )
+    bits = tvm_ffi.dtype(dtype).bits
+    count = VECTOR_BYTES * 8 // bits
+    values = list(values)
+    if len(values) != count:
+        raise ValueError(f"a vector of {dtype} has {count} lanes, got {len(values)} values")
+    if dtype.startswith("float"):
+        lanes_ = [FloatImm(dtype, float(v)) for v in values]
+    else:
+        low, high = _int_range(dtype, bits)
+        for v in values:
+            if int(v) != v or not low <= v <= high:
+                raise ValueError(f"{v!r} is not representable as {dtype}")
+        lanes_ = [IntImm(dtype, int(v)) for v in values]
+    return let(Shuffle(lanes_, [IntImm("int32", i) for i in range(count)]), name=name)
 
 
 def to_qf32(a):
@@ -1002,6 +1045,7 @@ __all__ = [
     "F32_LANES",
     "add_f16",
     "add_f32",
+    "const_vec",
     "copy",
     "copy_shared",
     "deinterleave_f32",

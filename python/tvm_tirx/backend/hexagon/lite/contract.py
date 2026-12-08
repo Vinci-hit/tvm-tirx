@@ -22,10 +22,11 @@ level TIRx whose memory traffic the harness can model exactly.
 * No tile ops (any op with an ``FTileOpDispatch`` attribute): one call is one
   instruction, or an idiom that documents its instructions.
 * DDR (``global`` scope) is reached only through DMA: no tensor load or store
-  of a ``global`` tensor in the kernel body, and no masked ``vmem`` store
-  (``T.hvx.vmem_QRIV`` and its kin) to one.  Taking its address for a
-  ``dma_push`` is fine.  HVX and scalar code read and write VTCM
-  (``global.vtcm``) or registers (``local``).
+  of a ``global`` tensor in the kernel body, no masked ``vmem`` store
+  (``T.hvx.vmem_QRIV`` and its kin) to one, and no ``vgather`` / ``vscatter``
+  whose destination or region is one (the hardware gathers and scatters
+  within VTCM only).  Taking its address for a ``dma_push`` is fine.  HVX and
+  scalar code read and write VTCM (``global.vtcm``) or registers (``local``).
 * No ``call_extern`` / ``call_packed``: everything the kernel does is visible to
   the harness.
 """
@@ -42,6 +43,8 @@ _ALLOWED_SCOPES = ("global.vtcm", "local")
 _ADDRESS_OF = "tirx.address_of"
 _EXTERN_CALLS = ("tirx.call_extern", "tirx.call_packed", "tirx.call_pure_extern")
 _HVX_STORES = tuple(f"tirx.hvx.vmem_{form}" for form in ("QRIV", "QnRIV", "QRIV_nt", "QnRIV_nt"))
+_GATHER_SCATTER = ("tirx.hvx.vgather_", "tirx.hvx.vscatter")
+_REINTERPRET = "tirx.reinterpret"
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,23 @@ def _span(node) -> str | None:
     source = getattr(getattr(span, "source_name", None), "name", None)
     line = getattr(span, "start_line", None)
     return f"{source}:{line}" if source is not None and line is not None else str(span)
+
+
+def _pointee(expr):
+    """The tensor an address operand points into, or None if it is not an address.
+
+    ``T.address_of(t[...])``, as it is or reinterpreted to an integer (the
+    region operand of ``vgather`` / ``vscatter`` is an ``int32``).
+    """
+    while isinstance(expr, tvm_tirx.ir.Call) and getattr(expr.op, "name", None) == _REINTERPRET:
+        expr = expr.args[0]
+    if (
+        isinstance(expr, tvm_tirx.ir.Call)
+        and getattr(expr.op, "name", None) == _ADDRESS_OF
+        and isinstance(expr.args[0], tvm_tirx.ir.TensorLoad)
+    ):
+        return expr.args[0].source
+    return None
 
 
 class ContractError(ValueError):
@@ -113,14 +133,8 @@ def inspect_contract(func) -> list[Finding]:
                     Finding("extern_call", f"{name} hides work from the harness", _span(op))
                 )
             if name in _HVX_STORES:
-                ptr = op.args[1]
-                if (
-                    isinstance(ptr, tvm_tirx.ir.Call)
-                    and getattr(ptr.op, "name", None) == _ADDRESS_OF
-                    and isinstance(ptr.args[0], tvm_tirx.ir.TensorLoad)
-                    and not scope_ok(str(ptr.args[0].source.scope()))
-                ):
-                    target = ptr.args[0].source
+                target = _pointee(op.args[1])
+                if target is not None and not scope_ok(str(target.scope())):
                     findings.append(
                         Finding(
                             "ddr_store",
@@ -129,6 +143,18 @@ def inspect_contract(func) -> list[Finding]:
                             _span(op),
                         )
                     )
+            if name is not None and name.startswith(_GATHER_SCATTER):
+                for arg in op.args:  # the destination vector of a gather, and the region
+                    target = _pointee(arg)
+                    if target is not None and str(target.scope()) != "global.vtcm":
+                        findings.append(
+                            Finding(
+                                "gather_not_vtcm" if "vgather" in name else "scatter_not_vtcm",
+                                f"{name} addresses {target.name} ({target.scope()}); gathers "
+                                "and scatters work within VTCM: move the data with hxl.dma",
+                                _span(op),
+                            )
+                        )
         if (
             name == _ADDRESS_OF
             and len(op.args) == 1

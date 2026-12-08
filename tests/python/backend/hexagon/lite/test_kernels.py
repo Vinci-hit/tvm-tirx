@@ -25,8 +25,12 @@ import pytest
 import tvm_ffi
 
 import tvm_tirx
+import tvm_tirx.backend.hexagon.lite as hxl
 import tvm_tirx.testing
+from tvm_tirx.backend.hexagon import harness
 from tvm_tirx.backend.hexagon.kernels import (
+    concat,
+    cpy,
     elementwise,
     flash_attn,
     get_rows,
@@ -291,6 +295,145 @@ def test_get_rows_index_out_of_range_is_caught():
     assert [f.kind for f in report.findings] == ["out_of_bounds"], report.format()
 
 
+# -- cpy and concat: DMA alone, a converting stream, gather tiles -----------------------
+
+
+# One descriptor, several of `block` rows, one per row.  DMA moves bytes: any type.
+@pytest.mark.parametrize("dtype", [F32, F16, "int8"])
+@pytest.mark.parametrize("rows, cols, block", [(10, 7, None), (10, 7, 4), (3, 300, 1)])
+def test_cpy(dtype, rows, cols, block):
+    kernel = cpy.make_kernel(rows, cols, dtype=dtype, block=block)
+    script = kernel.func.script()
+    # DDR to DDR: no team, no VTCM, no HVX, and nothing to pop.
+    assert kernel.workers == 1 and kernel.session.vtcm_bytes() == 0
+    assert "T.hvx." not in script and "dma_pop" not in script and "dma_push" in script
+    assert_clean(kernel.check(cpy.inputs(rows, cols, dtype=dtype), cpy.reference, rtol=0, atol=0))
+
+
+@pytest.mark.parametrize("dtype, out_dtype", [(F16, F32), (F32, F16)])
+@pytest.mark.parametrize("rows, cols", [(9, 70), (200, 33)])
+def test_cpy_converts_through_vtcm(dtype, out_dtype, rows, cols):
+    kernel = cpy.make_kernel(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    data = cpy.inputs(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    assert_clean(kernel.check(data, cpy.reference, rtol=0, atol=0))
+
+
+def test_cpy_converting_blocks_fill_a_32k_slot():
+    # 33 elements pad to 64: 256-byte f32 rows, 128 of them per 32 KiB slot.
+    script = cpy.make_kernel(200, 33, dtype=F16, out_dtype=F32).func.script()
+    assert 'T.Tensor((2, 128, 64), T.float16, scope="global.vtcm")' in script
+    assert 'T.Tensor((2, 128, 64), T.float32, scope="global.vtcm")' in script
+    # Few rows: one block holds them all.
+    script = cpy.make_kernel(9, 70, dtype=F16, out_dtype=F32).func.script()
+    assert 'T.Tensor((2, 9, 128), T.float16, scope="global.vtcm")' in script
+
+
+# llama.cpp's tile layout, and small tiles so that a tensor has several of them, short
+# last tiles in both directions, fewer tiles than workers, and several vectors of rows.
+TRANSPOSED = [
+    (70, 100, F32, None, 6),
+    (70, 100, F32, (32, 16), 6),
+    (130, 90, F16, (64, 32), 6),
+    (64, 64, F16, None, 1),
+    (5, 3, "int32", None, 6),
+    (300, 2, F16, None, 2),
+    (40, 33, "int16", (64, 8), 3),
+    (100, 40, F32, (96, 24), 2),
+]
+
+
+@pytest.mark.parametrize("rows, cols, dtype, tile, workers", TRANSPOSED)
+def test_cpy_transposed(rows, cols, dtype, tile, workers):
+    kernel = cpy.make_transposed(rows, cols, dtype=dtype, tile=tile, workers=workers)
+    data = cpy.inputs(rows, cols, dtype=dtype, transposed=True)
+    assert_clean(kernel.check(data, cpy.transposed_reference, rtol=0, atol=0))
+
+
+def test_cpy_transposed_tiles_follow_llama_cpp():
+    # htp_copy_transpose_layout_build: 64 KiB, at most 256 rows, whole vectors.
+    assert cpy.tile_shape(4096, 4096) == (256, 64)
+    assert cpy.tile_shape(4096, 4096, F16) == (256, 128)
+    assert cpy.tile_shape(40, 5000) == (64, 256)
+    assert cpy.tile_shape(50, 2000, F16) == (64, 256)  # 16-bit offsets: 256 columns at most
+    assert cpy.tile_shape(10000, 8) == (2048, 8)  # few columns: all of them, many rows
+    assert cpy.tile_shape(5, 3) == (32, 3)
+    # The staged tile's rows are one element more than its width apart; the offsets of
+    # a gather are that pitch in bytes, and its limit the last row a short tile has.
+    script = cpy.make_transposed(70, 100).func.script()
+    vtcm = 'T.alloc_tensor(ty_args=[T.Tensor(({}), T.float32, scope="global.vtcm")])'
+    assert "staged = " + vtcm.format("2, 96, 129") in script
+    assert "turned = " + vtcm.format("2, 128, 96") in script
+    assert "T.Shuffle([T.int32(0), T.int32(516), T.int32(1032)," in script
+    assert "- 1) * 129 + 1) * 4 - 1, down)" in script
+    with pytest.raises(ValueError, match="whole vectors of source rows"):
+        cpy.make_transposed(64, 64, tile=(48, 16))
+    with pytest.raises(ValueError, match="at most 256 columns"):
+        cpy.make_transposed(64, 600, dtype=F16, tile=(64, 300))
+    with pytest.raises(ValueError, match="a transposing copy moves"):
+        cpy.make_transposed(8, 8, dtype="int8")
+
+
+def test_cpy_transposed_without_the_release_is_a_race(monkeypatch):
+    # Gathers run in the background.  Without hvx_gather_sync (scatter_release) the DMA
+    # job that takes the tile out may read it half written, and the one that refills
+    # the staged tile may overwrite what the gathers have yet to read.
+    monkeypatch.setattr(hxl.hexagon, "scatter_release", lambda ptr: None)
+    kernel = cpy.make_transposed(70, 100, tile=(32, 16))
+    monkeypatch.undo()
+    data = cpy.inputs(70, 100, transposed=True)
+    report = kernel.check(data, cpy.transposed_reference, rtol=0, atol=0)
+    races = {(f.kind, f.message.split()[0]) for f in report.findings}
+    assert races == {
+        ("scatter_unreleased", "64"),
+        ("write_read", "turned"),
+        ("read_write", "staged"),
+    }, report.format()
+
+
+CONCAT = [
+    ((4, 6), (3, 6), 0, F32, None),
+    ((4, 6), (4, 9), 1, F16, None),
+    ((7, 5), (7, 1), 1, "int32", 3),
+    ((1, 5), (9, 5), 0, F32, 2),
+]
+
+
+@pytest.mark.parametrize("a_shape, b_shape, axis, dtype, block", CONCAT)
+def test_concat(a_shape, b_shape, axis, dtype, block):
+    options = {} if block is None else {"block": block}
+    kernel = concat.make_kernel(a_shape, b_shape, axis, dtype=dtype, **options)
+    assert kernel.workers == 1 and kernel.session.vtcm_bytes() == 0
+    data = concat.inputs(a_shape, b_shape, axis, dtype=dtype)
+    assert_clean(kernel.check(data, concat.reference, rtol=0, atol=0))
+
+
+def test_concat_is_one_descriptor_per_side():
+    script = concat.make_kernel((4, 6), (4, 9), 1).func.script()
+    pushes = re.findall(r"T\.hexagon\.dma_push\((.*)\)\n", script)
+    assert len(pushes) == 2, script
+    # B goes to columns 6.. of every row of Y: rows of 9 elements, 15 elements apart.
+    assert re.fullmatch(
+        r"T\.address_of\(Y\[.*, 6\]\), T\.address_of\(B\[.*, 0\]\), 60, 36, 36, .*", pushes[1]
+    ), pushes[1]
+    assert "T.hvx." not in script and "dma_pop" not in script
+    with pytest.raises(ValueError, match="agree in the other one"):
+        concat.make_kernel((4, 6), (3, 7), 0)
+    with pytest.raises(ValueError, match="the axis is 0 or 1"):
+        concat.make_kernel((4, 6), (4, 6), 2)
+
+
+def test_dma_only_copies_are_proven_for_tensors_too_large_to_run():
+    # 100000 rows are two descriptors, of at most 65535 rows each.  The symbolic check
+    # proves every descriptor in range and in bounds without running the kernel ...
+    for kernel in (cpy.make_kernel(100000, 4), concat.make_kernel((70000, 5), (70000, 3), 1)):
+        result = harness.symcheck(kernel.func)
+        assert result.report.verdict == "clean", result.report.format()
+        assert set(result.proven) == {"bounds", "vtcm", "dma"}
+    # ... and finds the one of a block that is too large.
+    report = harness.symcheck(cpy.make_kernel(100000, 4, block=70000).func).report
+    assert [f.kind for f in report.findings] == ["dma_descriptor"], report.format()
+
+
 @pytest.mark.parametrize("mode", rope.MODES)
 @pytest.mark.parametrize("n_tokens, n_heads, d", [(5, 2, 64), (13, 3, 128)])
 def test_rope(mode, n_tokens, n_heads, d):
@@ -298,6 +441,19 @@ def test_rope(mode, n_tokens, n_heads, d):
     ref = functools.partial(rope.reference, mode=mode)
     # Positions up to 512: sincos loses ~|theta| * 2^-24 in its range reduction.
     assert_clean(kernel.check(rope.inputs(n_tokens, n_heads, d), ref, rtol=1e-4, atol=1e-4))
+
+
+def test_rope_frequencies_are_constants_of_the_kernel():
+    # A model's own frequencies: vector literals in the kernel, not a tensor from the host.
+    freq = rope.frequencies(128, base=500.0) * np.linspace(0.5, 1.5, 64, dtype=np.float32)
+    kernel = rope.make_kernel(5, 2, 128, freq=freq)
+    script = kernel.func.script()
+    assert [p.name for p in kernel.func.params] == ["X", "Pos", "Y"]
+    assert script.count("T.let[T.float32x32] = T.Shuffle(") == 2  # 64 frequencies
+    ref = functools.partial(rope.reference, mode="normal", freq=freq)
+    assert_clean(kernel.check(rope.inputs(5, 2, 128), ref, rtol=1e-4, atol=1e-4))
+    with pytest.raises(ValueError, match="takes 64 frequencies"):
+        rope.make_kernel(5, 2, 128, freq=freq[:32])
 
 
 def test_rope_with_a_shared_cache_is_a_race():
@@ -344,6 +500,8 @@ KERNELS = {
     "add_f16_tail": lambda: elementwise.make_binary("add", 13, 100, dtype=F16),
     "rms_norm_f16_f32_tail": lambda: norm.make_kernel(13, 100, dtype=F16, w_dtype=F32),
     "softmax_mask_f16_tail": lambda: softmax.make_kernel(13, 100, mask=True, mask_dtype=F16),
+    "cpy_f32_f16": lambda: cpy.make_kernel(13, 100, out_dtype=F16),
+    "cpy_transposed": lambda: cpy.make_transposed(70, 100),
 }
 
 
@@ -376,6 +534,34 @@ def test_get_rows_copies_compile():
     ll = get_rows.make_kernel(40, 600, 64).llvm_ir()
     assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_wait" in ll
     assert "tirx_hexagon_dma_flush" in ll and "TVMBackendParallelLaunch" in ll
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_dma_only_copies_compile_without_hvx_or_a_team():
+    for kernel in (cpy.make_kernel(100, 64), concat.make_kernel((5, 64), (5, 32), 1)):
+        ll = kernel.llvm_ir()
+        assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_flush" in ll
+        assert "llvm.hexagon.V6." not in ll and "TVMBackendParallelLaunch" not in ll
+    assert len(re.findall(r"call [^@]*@tirx_hexagon_dma_push\(", ll)) == 2  # one per side
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+@pytest.mark.parametrize(
+    "dtype, insn, offsets",
+    [
+        # A staged row is 129 elements: the lanes are 516 bytes of f32 apart ...
+        (F32, "vgathermw", "<i32 0, i32 516, i32 1032, "),
+        # ... and 258 of f16, whose 64 halfword lanes print as 32 words, two lanes each.
+        (F16, "vgathermh", f"<i32 {258 << 16}, i32 {516 + (774 << 16)}, "),
+    ],
+)
+def test_cpy_transposed_compiles_to_gathers(dtype, insn, offsets):
+    ll = cpy.make_transposed(70, 100, dtype=dtype).llvm_ir()
+    assert f"@llvm.hexagon.V6.{insn}.128B(" in ll
+    assert "@tirx_hexagon_scatter_release(" in ll
+    assert f"<32 x i32> {offsets}" in ll  # constant data in the call, not instructions
 
 
 @needs_llvm
