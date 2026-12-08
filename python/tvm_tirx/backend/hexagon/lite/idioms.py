@@ -31,8 +31,10 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
 * arithmetic, splat, convert: ``add_f32 mul_f32 sub_f32 mac_qf32 splat_f32
   f16_to_f32 f32_to_f16`` (about two thirds of all ``hvx_vec_*`` calls);
 * reductions: ``reduce_sum_f32 reduce_max_f32 lane0``;
-* math: ``exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32 silu_f32`` (+ ``floor_f32
-  truncate_f32`` that ``exp`` needs);
+* math: ``exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32 silu_f32 sincos_f32``
+  (+ ``floor_f32 truncate_f32`` that ``exp`` and ``sincos`` need);
+* lanes: ``deinterleave_f32`` / ``interleave_f32`` (even/odd elements) and
+  ``rotate_f32`` (rope's rotation);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row;
 * work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``;
 * HMX: ``tiles_from_rows`` / ``rows_from_tiles`` (f32 or f16 rows <-> fp16
@@ -506,6 +508,91 @@ def exp_f32(x):
     return let(T.reinterpret(H.V_vmux_QVV(underflow, zero_v, y), ty="float32x32"))
 
 
+_COS_COEFFS = (
+    2.3557242013849433e-05,
+    -0.0013871428263450528,
+    0.041665895266688284,
+    -0.4999999360426369,
+    0.9999999999071725,
+)
+_SIN_COEFFS = (
+    2.642186986152672e-06,
+    -0.00019825318964070864,
+    0.00833326283319605,
+    -0.16666666082087775,
+    0.999999999915155,
+)
+
+
+def _horner(z, coeffs):
+    acc = splat_f32(coeffs[0])
+    for c in coeffs[1:]:
+        acc = add_f32(splat_f32(c), mul_f32(z, acc))
+    return acc
+
+
+def sincos_f32(x):
+    """``(cos x, sin x)`` for f32 lanes (llama.cpp ``hvx_vec_sincos_f32``).
+
+    Range reduction ``n = floor(x / pi + 1/2)``, ``y = x - n pi`` in
+    ``[-pi/2, pi/2]`` (:func:`floor_f32`, :func:`truncate_f32`), then Horner
+    polynomials in ``z = y^2`` (degree 8 for cos, ``y`` times degree 8 for sin),
+    both times ``(-1)^n`` (``Q_vcmp_eq_VwVw`` on the low bit of ``n``,
+    ``V_vmux_QVV``).  About 70 instructions for the pair.  The reduction
+    loses about ``|x| * 2^-24`` radians, so large angles lose digits (as in the
+    original).
+    """
+    x_over_pi = add_f32(mul_f32(x, splat_f32(0.3183098861837907)), splat_f32(0.5))
+    n_float = floor_f32(x_over_pi)
+    n_int = truncate_f32(n_float)
+    y = sub_f32(x, mul_f32(n_float, splat_f32(3.141592653589793)))
+    one_i = H.V_vsplat_R(1)
+    odd = let(H.Q_vcmp_eq_VwVw(H.V_vand_VV(n_int, one_i), one_i))
+    sign = let(T.reinterpret(H.V_vmux_QVV(odd, splat_f32(-1.0), splat_f32(1.0)), ty="float32x32"))
+    z = mul_f32(y, y)
+    cos_y = _horner(z, _COS_COEFFS)
+    sin_y = mul_f32(y, _horner(z, _SIN_COEFFS))
+    return mul_f32(cos_y, sign), mul_f32(sin_y, sign)
+
+
+def rotate_f32(x0, x1, c, s):
+    """``(x0 c - x1 s, x0 s + x1 c)``: the rotation of rope, lane by lane.
+
+    Four ``Vqf32_vmpy_VsfVsf``, ``Vqf32_vsub_Vqf32Vqf32`` /
+    ``Vqf32_vadd_Vqf32Vqf32`` and two ``Vsf_equals_Vqf32`` (llama.cpp
+    ``hvx_rope_neox_mul``).
+    """
+    x0c, x0s = let(H.Vqf32_vmpy_VsfVsf(x0, c)), let(H.Vqf32_vmpy_VsfVsf(x0, s))
+    x1c, x1s = let(H.Vqf32_vmpy_VsfVsf(x1, c)), let(H.Vqf32_vmpy_VsfVsf(x1, s))
+    return (
+        let(H.Vsf_equals_Vqf32(H.Vqf32_vsub_Vqf32Vqf32(x0c, x1s))),
+        let(H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vqf32(x0s, x1c))),
+    )
+
+
+def deinterleave_f32(v0, v1):
+    """64 f32 in ``v0``, ``v1`` -> ``(even elements, odd elements)``.
+
+    ``W_vdeal_VVR(v1, v0, -4)``, then ``V_lo_W`` / ``V_hi_W``; the inverse is
+    :func:`interleave_f32`.  Adjacent pairs ``(x[2i], x[2i+1])`` become lane ``i``
+    of two vectors (rope's normal mode, complex numbers).
+    """
+    pair = let(H.W_vdeal_VVR(v1, v0, -4))
+    return (
+        let(T.reinterpret(H.V_lo_W(pair), ty="float32x32")),
+        let(T.reinterpret(H.V_hi_W(pair), ty="float32x32")),
+    )
+
+
+def interleave_f32(even, odd):
+    """Inverse of :func:`deinterleave_f32`: ``W_vshuff_VVR(odd, even, -4)``, lo then hi."""
+    pair = let(H.W_vshuff_VVR(odd, even, -4))
+    return (
+        let(T.reinterpret(H.V_lo_W(pair), ty="float32x32")),
+        let(T.reinterpret(H.V_hi_W(pair), ty="float32x32")),
+    )
+
+
 def inverse_f32(v):
     """``1/v`` (``hvx_vec_inverse_f32``): magic-constant guess + 3 Newton steps in qf32."""
     two = _w(f32_bits(2.0))
@@ -715,6 +802,7 @@ __all__ = [
     "add_f32",
     "copy",
     "copy_shared",
+    "deinterleave_f32",
     "dequant_tile",
     "exp_f32",
     "f16_bits",
@@ -726,6 +814,7 @@ __all__ = [
     "from_qf32",
     "hmx_matmul",
     "hmx_scales",
+    "interleave_f32",
     "inverse_f32",
     "lane0",
     "let",
@@ -735,6 +824,7 @@ __all__ = [
     "neg_f32",
     "reduce_max_f32",
     "reduce_sum_f32",
+    "rotate_f32",
     "row_blocks",
     "row_map",
     "row_reduce",
@@ -743,6 +833,7 @@ __all__ = [
     "rsqrt_f32",
     "sigmoid_f32",
     "silu_f32",
+    "sincos_f32",
     "splat_f32",
     "split",
     "sub_f32",

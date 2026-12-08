@@ -369,6 +369,40 @@ def test_math_idioms_match_numpy(fn, ref, domain, rtol):
     np.testing.assert_allclose(got, ref(x.astype(np.float64)), rtol=rtol, atol=1e-30)
 
 
+def test_sincos_matches_numpy():
+    x = np.random.default_rng(1).uniform(-100, 100, 256).astype(np.float32)
+    cos = run_vector_idiom(lambda v: hi.sincos_f32(v)[0], x)
+    sin = run_vector_idiom(lambda v: hi.sincos_f32(v)[1], x)
+    # The range reduction x - n pi loses about |x| * 2^-24 radians, like the original.
+    tol = 1e-6 + 1e-7 * np.abs(x)
+    assert np.all(np.abs(cos - np.cos(x.astype(np.float64))) <= tol)
+    assert np.all(np.abs(sin - np.sin(x.astype(np.float64))) <= tol)
+
+
+def test_deinterleave_splits_even_and_odd_elements():
+    @hxl.kernel()
+    def lanes(X: hxl.Tensor((64,), F32), E: hxl.Tensor((32,), F32), Z: hxl.Tensor((64,), F32)):
+        hxl.device_entry(workers=1)
+        xv, ev, zv = hxl.vtcm((64,), F32), hxl.vtcm((32,), F32), hxl.vtcm((64,), F32)
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+        even, odd = hi.deinterleave_f32(xv.vload(0), xv.vload(32))
+        ev.vstore(0, even)
+        lo, hi_ = hi.interleave_f32(even, odd)
+        zv.vstore(0, lo)
+        zv.vstore(32, hi_)
+        hi.copy(hxl.rows(E), hxl.rows(ev))
+        hi.copy(hxl.rows(Z), hxl.rows(zv))
+
+    x = np.arange(64, dtype=np.float32)
+    report = lanes.check(
+        {"X": x, "E": np.zeros(32, F32), "Z": np.zeros(64, F32)},
+        {"E": x[0::2], "Z": x},
+        rtol=0,
+        atol=0,
+    )
+    assert report.verdict == "clean", report.format()
+
+
 def test_f16_round_trip_and_widening_order():
     n = 64
 

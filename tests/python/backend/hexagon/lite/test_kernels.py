@@ -26,8 +26,17 @@ import tvm_ffi
 
 import tvm_tirx
 import tvm_tirx.testing
-from tvm_tirx.backend.hexagon.kernels import elementwise, flash_attn, matmul, norm, softmax
+from tvm_tirx.backend.hexagon.kernels import (
+    elementwise,
+    flash_attn,
+    get_rows,
+    matmul,
+    norm,
+    rope,
+    softmax,
+)
 
+F32 = "float32"
 # Shapes include fewer blocks than workers, ragged last blocks and several vectors per row.
 ROW_SHAPES = [(1, 32), (5, 64), (13, 64), (16, 128)]
 
@@ -166,6 +175,41 @@ def test_flash_attn_with_one_tile_buffer_is_a_race(monkeypatch, victim):
     assert all(victim in f.message for f in report.findings), report.format()
 
 
+# Data-dependent rows: same type is DDR -> DDR copies, f16 -> f32 streams through HVX;
+# 600 rows push more copies per worker than the 255-job DMA queue holds.
+@pytest.mark.parametrize("dtype, out_dtype", get_rows.CONVERSIONS)
+@pytest.mark.parametrize("n_src, n_idx, cols", [(50, 13, 64), (40, 600, 128)])
+def test_get_rows(dtype, out_dtype, n_src, n_idx, cols):
+    kernel = get_rows.make_kernel(n_src, n_idx, cols, dtype=dtype, out_dtype=out_dtype)
+    data = get_rows.inputs(n_src, n_idx, cols, dtype=dtype, out_dtype=out_dtype)
+    assert_clean(kernel.check(data, get_rows.reference, rtol=0, atol=0))
+
+
+def test_get_rows_index_out_of_range_is_caught():
+    data = get_rows.inputs(10, 4, 32)
+    data["Idx"][2] = 10
+    report = get_rows.make_kernel(10, 4, 32).run(data).report
+    assert [f.kind for f in report.findings] == ["out_of_bounds"], report.format()
+
+
+@pytest.mark.parametrize("mode", rope.MODES)
+@pytest.mark.parametrize("n_tokens, n_heads, d", [(5, 2, 64), (13, 3, 128)])
+def test_rope(mode, n_tokens, n_heads, d):
+    kernel = rope.make_kernel(n_tokens, n_heads, d, mode=mode)
+    ref = functools.partial(rope.reference, mode=mode)
+    # Positions up to 512: sincos loses ~|theta| * 2^-24 in its range reduction.
+    assert_clean(kernel.check(rope.inputs(n_tokens, n_heads, d), ref, rtol=1e-4, atol=1e-4))
+
+
+def test_rope_with_a_shared_cache_is_a_race():
+    kernel = rope.make_kernel(13, 2, 64, shared_cache=True)
+    ref = functools.partial(rope.reference, mode="normal")
+    report = kernel.check(rope.inputs(13, 2, 64), ref, rtol=1e-4, atol=1e-4)
+    found = {f.kind for f in report.findings}
+    assert found & {"write_write", "read_write", "write_read"}, report.format()
+    assert all("cache" in f.message for f in report.findings if f.kind != "mismatch")
+
+
 # -- they compile to Hexagon code ---------------------------------------------------
 
 needs_llvm = pytest.mark.skipif(
@@ -194,6 +238,9 @@ KERNELS = {
     "add_broadcast": lambda: elementwise.make_binary("add", 13, 64, broadcast=True),
     "softmax_mask": lambda: softmax.make_kernel(13, 64, mask=True),
     "matmul": lambda: matmul.make_kernel(2, 16, 64),
+    "rope_normal": lambda: rope.make_kernel(13, 2, 128),
+    "rope_neox": lambda: rope.make_kernel(13, 2, 128, mode="neox"),
+    "get_rows_f16_f32": lambda: get_rows.make_kernel(40, 13, 64, dtype="float16", out_dtype=F32),
 }
 
 
@@ -205,6 +252,14 @@ def test_kernel_compiles_for_sm8750(name):
     assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_pop" in ll
     assert "TVMBackendParallelLaunch" in ll
     assert "llvm.hexagon.V6." in ll
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_get_rows_copies_compile():
+    ll = get_rows.make_kernel(40, 600, 64).llvm_ir()
+    assert "tirx_hexagon_dma_push" in ll and "tirx_hexagon_dma_wait" in ll
+    assert "tirx_hexagon_dma_flush" in ll and "TVMBackendParallelLaunch" in ll
 
 
 @needs_llvm
