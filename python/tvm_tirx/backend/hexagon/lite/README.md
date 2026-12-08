@@ -61,8 +61,8 @@ for the chip (default `qcom/sm8750`).
 | --- | --- | --- |
 | Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
 | Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
-| Primitive: memory | `vtcm(shape, dtype, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
-| Primitive: pipeline | `stream(n, loads=, stores=, compute=)` | `RingState`, `Pipeline`/`PipelineState` |
+| Primitive: memory | `vtcm(shape, dtype, stages=, align=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/load/store/ptr`, `rows(...)`, `dma(dst, src)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
+| Primitive: pipeline | `stream(n, loads=, stores=, compute=, finish=, retire=)` | `RingState`, `Pipeline`/`PipelineState` |
 | Library | `hxl.idioms` | `txl.idioms` |
 
 Primitives exist only for what the ISA has no word for. Everything else is either
@@ -95,7 +95,9 @@ and `buf.vstore(r, c, v)` are one aligned `vmem` each (the value is reinterprete
 the buffer's element type, so qf32 or integer results store without a cast).
 `hxl.rows(t, r0, n, cols=(c0, w))` names `n` rows of a tensor or view;
 `hxl.dma(dst, src)` emits one `dma_push` whose strides, row size and row count come
-from the two views, so they cannot disagree.
+from the two views, so they cannot disagree. `hxl.hmx_tiles(count, stages=)` is a
+`(count, 1024)` fp16 buffer of HMX tiles, 2048-byte aligned in the VTCM arena;
+`buf.ptr(i, 0)` is tile `i` as `hmx_push` takes it.
 
 **pipeline.** `hxl.stream(n, loads=[(slots, src)], stores=[(slots, dst)],
 compute=fn, depth=2)` is llama.cpp's `dma_pipe_*_run`: tasks `0..n-1` move
@@ -104,6 +106,30 @@ DDR -> VTCM -> HVX -> VTCM -> DDR through a ring of `depth` slots. `src(t)` and
 views. The protocol issues every push and pop (dummy pushes keep the pops uniform),
 so a missing pop, a reused in-flight slot or a missing flush cannot be written.
 Loads only (reductions) and stores only (generators) are the same call.
+
+With `finish=` the stream is *lagged* (llama.cpp's `hmx_f16_mm_2d_pipelined`):
+`compute(t)` only starts an asynchronous job, and `retire()` + `finish(t - 1)` run
+after it, so HVX completes task `t - 1` while the job of task `t` runs. The store
+and the refill of task `t - 1` wait for its `finish`; the pops do not change. The
+HMX matmul is this, with the job's output tiles double-buffered:
+
+```python
+out = hxl.hmx_tiles(mt * nc, stages=2)                    # job t writes out[t % 2]
+
+def compute(t, ins, outs):                                # start HMX job t
+    hxl.hexagon.hmx_push(out[t % 2].ptr(0, 0), act.ptr(0, 0), ins[0].ptr(0, 0),
+                         scales.ptr(0), mt, nc, kt)
+
+def finish(t, ins, outs):                                 # job t is popped
+    hi.rows_from_tiles(outs[0], out[t % 2], mt, nc)
+
+hxl.stream(n_chunks, loads=[(w_slots, weights)], stores=[(y_slots, results)],
+           compute=compute, finish=finish, retire=hxl.hexagon.hmx_pop)
+```
+
+One output buffer instead of two still produces the right numbers in the
+interpreter (HMX output lands at its pop), but the harness reports the HMX write
+racing the HVX read of the previous result.
 
 ## Idioms (`hxl.idioms`)
 
@@ -116,16 +142,22 @@ Loads only (reductions) and stores only (generators) are the same call.
   vectors of one VTCM row
 - work and copies: `split(n)`, `row_blocks(rows, block)`, `copy(dst, src)`,
   `copy_shared(dst, src)` (worker 0 copies, the team waits at a barrier)
+- HMX: `tiles_from_rows(tiles, src, row_tiles, col_tiles)` and `rows_from_tiles`
+  (f32 rows <-> fp16 tiles, llama.cpp's `hmx_f16_transfer_act` / `_output`; the
+  vector forms are `tile_pair_from_f32` / `f32_from_tile_pair`, no shuffles),
+  `hmx_scales(buf)`, and the synchronous `hmx_matmul` (push, then pop)
 
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
 `make_kernel`, `reference` and `inputs`: `norm` (rms_norm_mul), `elementwise`
 (unary neg/exp/sigmoid/silu, binary add/sub/mul with broadcast), `softmax` (scale,
-optional mask), `matmul` (f32 on HVX).
+optional mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x pre-tiled
+fp16 weights on HMX, pipelined).
 
 ## Not covered yet
 
-HMX matmul / flash attention (the instructions exist: `hxl.hexagon.hmx_push/pop`),
-gather/scatter kernels (rope, get_rows), f16 and quantized (Q4_0, Q8_0) data, and
-rows that are not a multiple of the vector width (masked tail stores).
+HMX flash attention and HMX driven from a thread team (the harness models HMX on
+one thread only), weights that need dequantizing into tiles (Q4_0, Q8_0),
+gather/scatter kernels (rope, get_rows), f16 rows on HVX, and rows that are not a
+multiple of the vector width (masked tail stores).

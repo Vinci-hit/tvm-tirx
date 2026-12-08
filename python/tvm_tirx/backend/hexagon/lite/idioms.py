@@ -34,7 +34,10 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
 * math: ``exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32 silu_f32`` (+ ``floor_f32
   truncate_f32`` that ``exp`` needs);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row;
-* work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``.
+* work split and copies: ``split`` / ``row_blocks`` / ``copy`` / ``copy_shared``;
+* HMX: ``tiles_from_rows`` / ``rows_from_tiles`` (f32 rows <-> fp16 tiles, on
+  the vector forms ``tile_pair_from_f32`` / ``f32_from_tile_pair``),
+  ``hmx_scales`` and the synchronous ``hmx_matmul``.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ import struct
 from collections.abc import Callable, Sequence
 
 from tvm_tirx.script import tirx as T
+from tvm_tirx.script.ir_builder.base import IRBuilder
 from tvm_tirx.tirx.script import ir_builder as I
 
 from . import entry
@@ -150,6 +154,100 @@ def f32_to_f16(lo, hi):
     q1 = H.Vqf32_vadd_VsfVsf(hi, H.V_vzero())
     shuffled = H.Vhf_equals_Wqf32(H.W_vcombine_VV(q1, q0))
     return let(T.reinterpret(H.Vh_vdeal_Vh(shuffled), ty="float16x64"))
+
+
+def f16_bits(x: float) -> int:
+    """The IEEE fp16 bit pattern of a Python float."""
+    return struct.unpack("<H", struct.pack("<e", float(x)))[0]
+
+
+# ---------------------------------------------------------------------------
+# HMX tiles: a tile holds row pairs interleaved (element (i, j) is halfword
+# (i // 2) * 64 + 2 * j + i % 2), so one vector is rows 2p and 2p + 1 of a
+# 32 x 32 tile, alternating.  That is exactly the "shuffled" fp16 order HVX's
+# qf32 -> hf conversion produces and its hf -> sf widening multiply consumes,
+# so moving between f32 rows and tiles needs no shuffle instruction at all.
+# ---------------------------------------------------------------------------
+
+HMX_TILE = 32
+
+
+def tile_pair_from_f32(a, b):
+    """Two f32 rows of 32 (tile rows ``2p``, ``2p+1``) -> one tile row-pair vector.
+
+    ``Vqf32_vadd_VsfVsf(x, 0)`` twice, ``Vhf_equals_Wqf32(W_vcombine_VV(qb, qa))``:
+    ``f32_to_f16`` without its final ``vdeal`` (llama.cpp's
+    ``hvx_vec_f32_to_f16_shuff``).
+    """
+    qa = H.Vqf32_vadd_VsfVsf(a, H.V_vzero())
+    qb = H.Vqf32_vadd_VsfVsf(b, H.V_vzero())
+    return let(T.reinterpret(H.Vhf_equals_Wqf32(H.W_vcombine_VV(qb, qa)), ty="float16x64"))
+
+
+def f32_from_tile_pair(v):
+    """One tile row-pair vector -> its two rows as f32 vectors ``(row 2p, row 2p+1)``.
+
+    ``Wsf_vmpy_VhfVhf(v, 1.0)`` then ``V_lo_W`` / ``V_hi_W``: the widening
+    multiply puts even halfwords (row ``2p``) in the low vector and odd ones in
+    the high vector (``f16_to_f32`` without its ``vshuff``).
+    """
+    pair = let(H.Wsf_vmpy_VhfVhf(v, H.Vh_vsplat_R(f16_bits(1.0))))
+    return (
+        let(T.reinterpret(H.V_lo_W(pair), ty="float32x32")),
+        let(T.reinterpret(H.V_hi_W(pair), ty="float32x32")),
+    )
+
+
+def tiles_from_rows(tiles: VBuf, src: VBuf, row_tiles: int, col_tiles: int):
+    """f32 rows -> fp16 tiles: ``tiles[r * col_tiles + c]`` = ``src[32r:32r+32, 32c:32c+32]``.
+
+    ``src`` is a 2-D f32 VTCM buffer with at least ``32 * row_tiles`` rows and
+    ``32 * col_tiles`` columns; ``tiles`` an ``hxl.hmx_tiles`` buffer (or a
+    stage view).  Per tile 16 x (two ``vmem`` loads, ``tile_pair_from_f32``, one
+    ``vmem`` store); llama.cpp's ``hmx_f16_transfer_act``.
+    """
+    with T.serial(row_tiles) as r, T.serial(col_tiles) as c, T.serial(HMX_TILE // 2) as p:
+        IRBuilder.name_many(["r", "c", "p"], [r, c, p])
+        a = src.vload(HMX_TILE * r + 2 * p, HMX_TILE * c)
+        b = src.vload(HMX_TILE * r + 2 * p + 1, HMX_TILE * c)
+        tiles.vstore(r * col_tiles + c, 64 * p, tile_pair_from_f32(a, b))
+
+
+def rows_from_tiles(dst: VBuf, tiles: VBuf, row_tiles: int, col_tiles: int):
+    """fp16 tiles -> f32 rows, the inverse of :func:`tiles_from_rows`.
+
+    Per tile 16 x (one ``vmem`` load, ``f32_from_tile_pair``, two ``vmem``
+    stores); llama.cpp's ``hmx_f16_transfer_output``.
+    """
+    with T.serial(row_tiles) as r, T.serial(col_tiles) as c, T.serial(HMX_TILE // 2) as p:
+        IRBuilder.name_many(["r", "c", "p"], [r, c, p])
+        a, b = f32_from_tile_pair(tiles.vload(r * col_tiles + c, 64 * p))
+        dst.vstore(HMX_TILE * r + 2 * p, HMX_TILE * c, a)
+        dst.vstore(HMX_TILE * r + 2 * p + 1, HMX_TILE * c, b)
+
+
+def hmx_scales(buf, scale: float = 1.0, bias: float = 0.0):
+    """Fill the 256-byte HMX column-scale area ``buf`` (128 fp16, 256-byte aligned).
+
+    Word ``n`` (``n < 32``) is ``fp16(scale) | fp16(bias) << 16``; the second
+    128 bytes are zero (llama.cpp ``hmx_init_column_scales``).  Two ``vmem``.
+    """
+    word = f16_bits(scale) | (f16_bits(bias) << 16)
+    buf.vstore(0, H.V_vsplat_R(word))
+    buf.vstore(64, H.V_vzero())
+
+
+def hmx_matmul(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles):
+    """One synchronous HMX job: ``hmx_push(...)`` then ``hmx_pop()``.
+
+    ``out[r][c] = sum_d act[r][d] @ wt[c][d]`` (scaled per column), tiles as in
+    ``hmx_tiles``; arguments are the first tile of each buffer (``buf.ptr(0, 0)``
+    or a stage view's).  llama.cpp's ``hmx_f16_mm_2d_seq`` waits the same way;
+    to overlap the job with HVX work, push it in ``hxl.stream``'s ``compute``
+    and pop it with ``retire=hxl.hexagon.hmx_pop`` (see ``kernels/matmul.py``).
+    """
+    T.hexagon.hmx_push(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles)
+    T.hexagon.hmx_pop()
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +447,7 @@ def row_map(fn: Callable, out, ins: Sequence[VBuf], n: int | None = None):
     if n % lanes:
         raise ValueError(f"row length {n} is not a multiple of {lanes} lanes")
     with T.serial(n // lanes) as i:
+        IRBuilder.name("i", i)
         col = i * lanes
         result = fn(*[x.vload(col) for x in ins])
         results = result if isinstance(result, (tuple, list)) else (result,)
@@ -378,6 +477,7 @@ def row_reduce(
     acc = local((lanes,), ins[0].dtype, name="acc")
     acc.vstore(0, init)
     with T.serial(n // lanes) as i:
+        IRBuilder.name("i", i)
         col = i * lanes
         result = fn(acc.vload(0), *[x.vload(col) for x in ins])
         if outs:
@@ -473,11 +573,15 @@ __all__ = [
     "copy",
     "copy_shared",
     "exp_f32",
+    "f16_bits",
     "f16_to_f32",
     "f32_bits",
+    "f32_from_tile_pair",
     "f32_to_f16",
     "floor_f32",
     "from_qf32",
+    "hmx_matmul",
+    "hmx_scales",
     "inverse_f32",
     "lane0",
     "let",
@@ -491,12 +595,15 @@ __all__ = [
     "row_map",
     "row_reduce",
     "rows",
+    "rows_from_tiles",
     "rsqrt_f32",
     "sigmoid_f32",
     "silu_f32",
     "splat_f32",
     "split",
     "sub_f32",
+    "tile_pair_from_f32",
+    "tiles_from_rows",
     "to_qf32",
     "truncate_f32",
     "zero",
