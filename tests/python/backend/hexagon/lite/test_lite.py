@@ -26,6 +26,7 @@ import tvm_tirx.testing
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 F32 = "float32"
+F16 = "float16"
 
 
 def kinds(report):
@@ -53,6 +54,15 @@ def test_contract_rejects_a_direct_ddr_store():
         def bad(Y: hxl.Tensor((4, 32), F32)):
             hxl.device_entry(workers=1)
             hxl.tensor_store(Y, [0, 0], hxl.float32(1))
+
+
+def test_contract_rejects_a_masked_store_to_ddr():
+    with pytest.raises(hxl.ContractError, match=r"ddr_store.*vmem_QRIV"):
+
+        @hxl.kernel()
+        def bad(Y: hxl.Tensor((4, 32), F32)):
+            hxl.device_entry(workers=1)
+            hxl.hvx.vmem_QRIV(hxl.hvx.Q_vsetq_R(8), hxl.address_of(Y[0, 0]), hi.splat_f32(1.0))
 
 
 def test_contract_allows_ddr_addresses_for_dma():
@@ -103,6 +113,53 @@ def test_vector_access_must_be_aligned():
         def bad(X: hxl.Tensor((4, 64), F32)):
             hxl.device_entry(workers=1)
             hxl.vtcm((64,), F32).vload(16)
+
+
+def test_vtcm_rows_are_padded_to_whole_vectors():
+    seen = {}
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((3, 100), F32), H: hxl.Tensor((37,), F16)):
+        hxl.device_entry(workers=1)
+        x = hxl.vtcm((3, 100), F32, stages=2)
+        h = hxl.vtcm((37,), F16)
+        seen.update(x=x, h=h, rows=hxl.rows(x[1], 0, 3), row=hxl.rows(h))
+
+    x, h = seen["x"], seen["h"]
+    assert x.shape == (2, 3, 100) and x[1].shape == (3, 100) and x[1][2].shape == (100,)
+    assert x.pitch == 128 and tuple(int(d) for d in x.tensor.ty.shape) == (2, 3, 128)
+    assert h.shape == (37,) and h.pitch == 64
+    # A DMA moves the data, not the padding; rows start a whole vector apart.
+    rows = seen["rows"]
+    assert (rows.width, rows.pitch, rows.row_bytes, rows.pitch_bytes) == (100, 128, 400, 512)
+    assert (seen["row"].width, seen["row"].row_bytes) == (37, 74)
+    script = k.func.script()
+    assert "T.hexagon.dma_push" not in script  # nothing moved: the views alone
+
+
+def test_masked_vstore_writes_the_first_elements():
+    @hxl.kernel()
+    def k(X: hxl.Tensor((32,), F32), Y: hxl.Tensor((32,), F32)):
+        hxl.device_entry(workers=1)
+        v = hxl.vtcm((32,), F32)
+        hi.copy(hxl.rows(v), hxl.rows(X))
+        out = hxl.vtcm((32,), F32)
+        hi.copy(hxl.rows(out), hxl.rows(Y))
+        out.vstore(0, hi.mul_f32(v.vload(0), hi.splat_f32(2.0)), count=5)
+        hi.copy(hxl.rows(Y), hxl.rows(out))
+
+    assert "T.hvx.vmem_QRIV(T.hvx.Q_vsetq_R(20)" in k.func.script()
+    x = np.arange(32, dtype=np.float32)
+    y = np.full(32, -1.0, np.float32)
+    want = y.copy()
+    want[:5] = 2 * x[:5]
+    assert k.check({"X": x, "Y": y}, {"Y": want}, rtol=0, atol=0).verdict == "clean"
+    with pytest.raises(ValueError, match=r"static count in 1\.\.31"):
+
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((32,), F32)):
+            hxl.device_entry(workers=1)
+            hxl.vtcm((32,), F32).vstore(0, hi.zero(), count=32 + 1)
 
 
 def test_copy_shared_needs_a_shared_buffer():
@@ -430,6 +487,127 @@ def test_f16_round_trip_and_widening_order():
         atol=0,
     )
     assert report.verdict == "clean", report.format()
+
+
+def test_f16_arithmetic_matches_numpy():
+    n = 64
+    rng = np.random.default_rng(3)
+    a = rng.standard_normal(n).astype(np.float16)
+    b = rng.standard_normal(n).astype(np.float16)
+
+    @hxl.kernel()
+    def arith(
+        A: hxl.Tensor((n,), F16),
+        B: hxl.Tensor((n,), F16),
+        S: hxl.Tensor((3, n), F16),
+    ):
+        hxl.device_entry(workers=1)
+        av, bv = hxl.vtcm((n,), F16), hxl.vtcm((n,), F16)
+        sv = hxl.vtcm((3, n), F16)
+        hi.copy(hxl.rows(av), hxl.rows(A))
+        hi.copy(hxl.rows(bv), hxl.rows(B))
+        for i, fn in enumerate((hi.add_f16, hi.sub_f16, hi.mul_f16)):
+            sv[i].vstore(0, fn(av.vload(0), bv.vload(0)))
+        hi.copy(hxl.rows(S, 0, 3), hxl.rows(sv, 0, 3))
+
+    # IEEE half arithmetic: the exact result of a op b, rounded once.
+    exact = np.stack([a.astype(np.float64) + b, a.astype(np.float64) - b, a.astype(np.float64) * b])
+    report = arith.check(
+        {"A": a, "B": b, "S": np.zeros((3, n), np.float16)},
+        {"S": exact.astype(np.float16)},
+        rtol=0,
+        atol=0,
+    )
+    assert report.verdict == "clean", report.format()
+
+
+# -- rows of any width, f16 rows -------------------------------------------------------
+
+
+def _row_loop_script(dtypes, *, n=100, reduce=False):
+    """The traced code of one row loop over views of ``dtypes``; the first is the output
+    (unused by a reduction)."""
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((n,), dtypes[1])):
+        hxl.device_entry(workers=1)
+        views = [hxl.vtcm((n,), dtype) for dtype in dtypes]
+        if reduce:
+            hi.row_reduce(hi.add_f32, hi.zero(), views[1:], compute="float32")
+        else:
+            hi.row_map(hi.add_f32, views[0], views[1:], compute="float32")
+
+    return k.func.script()
+
+
+def test_row_loops_mask_the_last_vector():
+    script = _row_loop_script([F32, F32, F32])
+    assert "for i in range(3)" in script  # three full vectors, then the tail
+    assert "T.hvx.vmem_QRIV(T.hvx.Q_vsetq_R(16)" in script  # 100 - 96 = 4 elements
+    script = _row_loop_script([F32, F32], reduce=True)
+    assert "T.hvx.V_vmux_QVV(T.hvx.Q_vsetq_R(16)" in script  # tail lanes keep the old acc
+
+
+def test_f16_row_loops_convert_without_shuffles_unless_f32_rows_share_the_loop():
+    only_f16 = _row_loop_script([F16, F16, F16])
+    assert "Wsf_vmpy_VhfVhf" in only_f16 and "Vhf_equals_Wqf32" in only_f16
+    assert "vshuff" not in only_f16 and "vdeal" not in only_f16
+    mixed = _row_loop_script([F16, F16, F32])
+    assert "Vh_vshuff_Vh" in mixed and "Vh_vdeal_Vh" in mixed
+    # 100 = 64 + 36: in the shuffled order the tail is 18 even and 18 odd elements.
+    reduced = _row_loop_script([F16, F16], reduce=True)
+    assert reduced.count("T.hvx.Q_vsetq_R(72)") == 2
+
+
+def test_row_loop_dtypes_are_checked():
+    with pytest.raises(ValueError, match="compute='float32'"):
+
+        @hxl.kernel()
+        def bad(X: hxl.Tensor((64,), F32)):
+            hxl.device_entry(workers=1)
+            hi.row_map(hi.add_f32, hxl.vtcm((64,), F32), [hxl.vtcm((64,), F16)])
+
+
+ROWS_T, COLS_T = 4, 100
+
+
+def _row_sums(unmasked):
+    @hxl.kernel()
+    def row_sum(X: hxl.Tensor((ROWS_T, COLS_T), F32), S: hxl.Tensor((ROWS_T, 1), F32)):
+        hxl.device_entry(workers=1)
+        x = hxl.vtcm((ROWS_T, COLS_T), F32, name="x")
+        s = hxl.vtcm((ROWS_T, 1), F32, name="s")
+        hi.copy(hxl.rows(x, 0, ROWS_T), hxl.rows(X, 0, ROWS_T))
+        with hxl.serial(ROWS_T) as r:
+            if unmasked:  # all 4 vectors of the padded row: lanes 100..127 are padding
+                acc = hi.zero()
+                for c in range(4):
+                    acc = hi.add_f32(acc, x[r].vload(32 * c))
+            else:
+                acc = hi.row_reduce(hi.add_f32, hi.zero(), [x[r]])
+            s[r].vstore(0, hi.reduce_sum_f32(acc), count=1)
+        hi.copy(hxl.rows(S, 0, ROWS_T), hxl.rows(s, 0, ROWS_T))
+
+    return row_sum
+
+
+def test_an_unmasked_tail_in_a_reduction_is_caught():
+    rng = np.random.default_rng(0)
+    data = {
+        "X": rng.standard_normal((ROWS_T, COLS_T)).astype(np.float32),
+        "S": np.zeros((ROWS_T, 1), np.float32),
+    }
+
+    def ref(X, **_):
+        return {"S": X.astype(np.float64).sum(axis=1, keepdims=True).astype(np.float32)}
+
+    assert _row_sums(False).check(data, ref).verdict == "clean"
+    report = _row_sums(True).check(data, ref)
+    # Never-written VTCM is zero in the first run, so the sums are even right: only
+    # the run with 0xFF padding (NaN) shows that the padding reaches S.
+    assert kinds(report) == {"uninitialized_dependency"}, report.format()
+    (finding,) = report.findings
+    assert finding.details["tensor"] == "S" and "vector load of x" in finding.message
 
 
 # -- the staged stream ---------------------------------------------------------------

@@ -55,8 +55,6 @@ def make_kernel(
     out_dtype = out_dtype or dtype
     if (dtype, out_dtype) not in CONVERSIONS:
         raise ValueError(f"get_rows {dtype} -> {out_dtype}: supported are {CONVERSIONS}")
-    if dtype != out_dtype and cols % 64:
-        raise ValueError(f"cols={cols} must be a multiple of 64 to convert f16 rows on HVX")
 
     @hxl.kernel()
     def get_rows(
@@ -81,11 +79,8 @@ def make_kernel(
         w_slots = hxl.vtcm((1, cols), dtype, stages=2, name="w")
         y_slots = hxl.vtcm((1, cols), out_dtype, stages=2, name="y")
 
-        def widen(t, ins, outs):
-            for c in range(cols // 64):
-                lo, hi_ = hi.f16_to_f32(ins[0].vload(0, 64 * c))
-                outs[0].vstore(0, 64 * c, lo)
-                outs[0].vstore(0, 64 * c + 32, hi_)
+        def widen(t, ins, outs):  # the cpy row loop: f16 in, f32 out, any width
+            hi.row_map(lambda v: v, outs[0][0], [ins[0][0]], compute="float32")
 
         hxl.stream(
             count,

@@ -25,6 +25,14 @@ checks two things at once:
   happens-before model (:mod:`.hb`), which reports races, DMA queue protocol
   errors, out-of-bounds accesses and VTCM over-allocation.
 
+Memory nobody has written (VTCM, registers) starts as ``0x00``.  If a run
+reads such bytes -- the last vector of a row whose lanes past the row are
+padding is the usual case -- :func:`run` interprets the kernel again with
+them ``0xFF`` (NaN in every float format) and reports
+``uninitialized_dependency`` for each output that changes.  So padding may be
+computed on but never reach a result, which a numeric check alone misses
+when zeros happen to be harmless (a sum over unmasked padding).
+
 Usage::
 
     from tvm_tirx.backend.hexagon import harness

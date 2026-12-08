@@ -174,9 +174,15 @@ class Interpreter:
         queue_capacity: int = dma.DEFAULT_QUEUE_CAPACITY,
         max_steps: int = 50_000_000,
         num_threads: int = DEFAULT_NUM_THREADS,
+        fill: int = 0,
     ):
         self.func = func
         self.num_threads = num_threads
+        #: The byte every allocation without an initial value starts with.
+        self.fill = fill
+        #: Where the run read bytes nothing had written (at most a few sites).
+        self.uninit_reads: list[str] = []
+        self._uninit_seen: set = set()
         self.report = report
         self.vtcm_capacity = vtcm_capacity
         self.queue_capacity = queue_capacity
@@ -259,7 +265,7 @@ class Interpreter:
     # -- memory ------------------------------------------------------------
 
     def allocate(self, name: str, scope: str, nbytes: int, init: np.ndarray | None = None):
-        data = np.zeros(nbytes, dtype=np.uint8)
+        data = np.full(nbytes, self.fill, dtype=np.uint8)
         initialized = np.zeros(nbytes, dtype=bool)
         if init is not None:
             data[:] = np.frombuffer(np.ascontiguousarray(init).tobytes(), dtype=np.uint8)
@@ -351,15 +357,31 @@ class Interpreter:
         intervals = self._check_bounds(alloc, intervals, node, f"{actor.name} {op}")
         if not is_write:
             for s, e in intervals:
-                if not alloc.initialized[s:e].all():
-                    self._once(
-                        "uninitialized_read",
-                        f"{op} of {alloc.name} reads bytes nothing has written, "
-                        f"at `{_where(node)}`",
-                    )
+                written = alloc.initialized[s:e]
+                if not written.all():
+                    self._uninitialized(op, alloc, node, partial=bool(written.any()))
                     break
         self.hb.access(actor, alloc, intervals, is_write, Event(actor, op, node))
         return intervals
+
+    def _uninitialized(self, op, alloc, node, partial):
+        """Note a read of never-written bytes; ``api.run`` then checks that it does not matter.
+
+        A vector load that also reads written bytes is the last vector of a row:
+        its lanes past the row are padding by design (llama.cpp computes them and
+        masks the store or the reduction).  Every other such read is also flagged
+        for review.  Either way the outputs must not depend on those bytes; the
+        second run with another fill byte checks exactly that.
+        """
+        key = (op, alloc.name, id(node), partial)
+        if key in self._uninit_seen:
+            return
+        self._uninit_seen.add(key)
+        site = f"{op} of {alloc.name} at `{_where(node)}`"
+        if len(self.uninit_reads) < 4 and site not in self.uninit_reads:
+            self.uninit_reads.append(site)
+        if not (op == "vector load" and partial):
+            self._once("uninitialized_read", f"{site} reads bytes nothing has written")
 
     # -- running -------------------------------------------------------------
 
@@ -584,7 +606,8 @@ class Interpreter:
         size = lanes * tensor.dtype.itemsize
         if lanes > 1 and self.ctx.vtcm_pending:
             self.vector_load_waits_for_gathers(tensor.alloc, offset, offset + size)
-        self._access(self.thread, tensor.alloc, [(offset, offset + size)], False, "load", node)
+        op = "vector load" if lanes > 1 else "load"
+        self._access(self.thread, tensor.alloc, [(offset, offset + size)], False, op, node)
         values = tensor.alloc.data[offset : offset + size].view(tensor.dtype)
         return values[0] if lanes == 1 else values.copy()
 

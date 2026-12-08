@@ -124,14 +124,18 @@ def test_permute_is_clean():
 @pytest.mark.parametrize(
     "bug, expected",
     [
-        # The load runs before the scatter's data lands: a race and stale numbers.
-        ("no_release", {"write_read", "uninitialized_read", "mismatch"}),
+        # The load runs before the scatter's data lands: a race and stale numbers,
+        # which come from memory nothing wrote and so change with its contents.
+        (
+            "no_release",
+            {"write_read", "uninitialized_read", "uninitialized_dependency", "mismatch"},
+        ),
         # The reference also keeps one of the two values, so only the conflict check
-        # and the never-written element show it.
-        ("dup_offsets", {"scatter_conflict", "uninitialized_read"}),
+        # and the never-written element (it changes with the fill byte) show it.
+        ("dup_offsets", {"scatter_conflict", "uninitialized_dependency"}),
         ("ddr_table", {"gather_scatter_not_vtcm"}),
         # Offsets past the region are dropped: Y misses elements, Z keeps stale lanes.
-        ("small_region", {"uninitialized_read", "mismatch"}),
+        ("small_region", {"uninitialized_dependency", "mismatch"}),
         # The values happen to be right; only the ordering check catches it.
         ("scalar_after_gather", {"write_read"}),
     ],

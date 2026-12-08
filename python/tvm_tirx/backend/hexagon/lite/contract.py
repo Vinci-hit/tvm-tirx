@@ -22,7 +22,8 @@ level TIRx whose memory traffic the harness can model exactly.
 * No tile ops (any op with an ``FTileOpDispatch`` attribute): one call is one
   instruction, or an idiom that documents its instructions.
 * DDR (``global`` scope) is reached only through DMA: no tensor load or store
-  of a ``global`` tensor in the kernel body.  Taking its address for a
+  of a ``global`` tensor in the kernel body, and no masked ``vmem`` store
+  (``T.hvx.vmem_QRIV`` and its kin) to one.  Taking its address for a
   ``dma_push`` is fine.  HVX and scalar code read and write VTCM
   (``global.vtcm``) or registers (``local``).
 * No ``call_extern`` / ``call_packed``: everything the kernel does is visible to
@@ -40,6 +41,7 @@ import tvm_tirx
 _ALLOWED_SCOPES = ("global.vtcm", "local")
 _ADDRESS_OF = "tirx.address_of"
 _EXTERN_CALLS = ("tirx.call_extern", "tirx.call_packed", "tirx.call_pure_extern")
+_HVX_STORES = tuple(f"tirx.hvx.vmem_{form}" for form in ("QRIV", "QnRIV", "QRIV_nt", "QnRIV_nt"))
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,23 @@ def inspect_contract(func) -> list[Finding]:
                 findings.append(
                     Finding("extern_call", f"{name} hides work from the harness", _span(op))
                 )
+            if name in _HVX_STORES:
+                ptr = op.args[1]
+                if (
+                    isinstance(ptr, tvm_tirx.ir.Call)
+                    and getattr(ptr.op, "name", None) == _ADDRESS_OF
+                    and isinstance(ptr.args[0], tvm_tirx.ir.TensorLoad)
+                    and not scope_ok(str(ptr.args[0].source.scope()))
+                ):
+                    target = ptr.args[0].source
+                    findings.append(
+                        Finding(
+                            "ddr_store",
+                            f"{name} stores to {target.name} ({target.scope()}); write VTCM "
+                            "and DMA it out",
+                            _span(op),
+                        )
+                    )
         if (
             name == _ADDRESS_OF
             and len(op.args) == 1

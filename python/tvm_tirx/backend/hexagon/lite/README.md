@@ -80,7 +80,8 @@ Checked when the kernel is traced (`hxl.contract`); a violation raises
   to the harness.
 - VTCM sizes are static and must fit the chip (shared + workers x private).
 - Vector accesses are aligned `vmem`: the element index is a multiple of the lanes
-  (32 for f32, 64 for f16) and rows are a multiple of 128 bytes.
+  (32 for f32, 64 for f16). `hxl.vtcm` pads every row to whole vectors, so any row
+  width works; a masked `vmem` store (`vmem_QRIV`) may only target VTCM.
 
 ## Primitives
 
@@ -90,9 +91,14 @@ every worker (SPMD, like a CUDA block whose threads are the HVX hardware threads
 allocated *before* the entry is shared by the team; *after* it, private per worker.
 
 **memory.** `hxl.vtcm((block, cols), "float32", stages=2)` gives a buffer with a
-leading stage axis; `buf[s]` is one stage, `buf[s][r]` one row. `buf.vload(r, c)`
+leading stage axis; `buf[s]` is one stage, `buf[s][r]` one row. Each row is padded
+to whole 128-byte vectors (llama.cpp's `hex_round_up(row_size, 128)`): `buf.shape`
+stays `(stages, block, cols)` and `buf.pitch` is the padded row, so a row of 100
+floats takes 128 and its last vector never reaches the next row. `buf.vload(r, c)`
 and `buf.vstore(r, c, v)` are one aligned `vmem` each (the value is reinterpreted to
-the buffer's element type, so qf32 or integer results store without a cast).
+the buffer's element type, so qf32 or integer results store without a cast);
+`buf.vstore(r, c, v, count=k)` writes only the first `k` elements
+(`vmem_QRIV(Q_vsetq_R(k * size), ...)`, llama.cpp's `hvx_vec_store_a`).
 `hxl.rows(t, r0, n, cols=(c0, w))` names `n` rows of a tensor or view;
 `hxl.dma(dst, src)` emits one `dma_push` whose strides, row size and row count come
 from the two views, so they cannot disagree. `hxl.hmx_tiles(count, stages=)` is a
@@ -147,14 +153,22 @@ HMX jobs per task (QK in stage 0, PV in stage 1, the f32 accumulation in stage 2
 ## Idioms (`hxl.idioms`)
 
 - f32 through qf32: `add_f32 sub_f32 mul_f32 max_f32 neg_f32 mac_qf32 to_qf32 from_qf32`
-- constants and lanes: `splat_f32 zero lane0`, `f16_to_f32 f32_to_f16`
+- f16, 64 lanes of IEEE half arithmetic (v79): `add_f16 sub_f16 mul_f16 splat_f16`
+- constants and lanes: `splat_f32 zero lane0`; f16 <-> f32: `f16_to_f32 f32_to_f16`
+  (element order) and `f16_to_f32_shuff f32_to_f16_shuff` (even and odd elements, no
+  shuffle instruction: right whenever the computation in between is lane-wise)
 - reductions over the 32 lanes: `reduce_sum_f32 reduce_max_f32`
 - math (ports of llama.cpp `htp/hvx-*.h`): `exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32
   silu_f32 sincos_f32 floor_f32 truncate_f32`
 - lanes: `deinterleave_f32` / `interleave_f32` (even and odd elements of 64, one
   `vdeal` / `vshuff` of words) and `rotate_f32(x0, x1, c, s)` (rope's rotation)
 - rows: `row_map(fn, out, ins)` and `row_reduce(fn, init, ins, outs=())` loop over the
-  vectors of one VTCM row
+  vectors of one VTCM row of any width. The last, partial vector is computed whole
+  (its lanes past the row hold padding) and stored masked; in a reduction those lanes
+  keep the old accumulator (`V_vmux_QVV` with `Q_vsetq_R`), so any lane-wise `fn` is
+  exact, whatever its neutral element. `compute="float32"` lets `fn` see f32 vectors
+  for f16 rows: with only f16 rows the halves are the even and odd elements (no
+  shuffle), next to f32 rows they are elements 0-31 and 32-63.
 - work and copies: `split(n)`, `row_blocks(rows, block)`, `copy(dst, src)`,
   `copy_shared(dst, src)` (worker 0 copies, the team waits at a barrier)
 - HMX: `tiles_from_rows(tiles, src, row_tiles, col_tiles, transpose=, index=)` and
@@ -175,12 +189,25 @@ HMX jobs per task (QK in stage 0, PV in stage 1, the f32 accumulation in stage 2
   is one synchronous job (push, then pop); a pipelined kernel pushes in one stage of
   a staged stream and pops in a later one.
 
+## Rows that end mid-vector
+
+A row of 100 floats is three vectors and 4 elements. The kernel loads the fourth
+vector whole (it lies in the row's padding), computes on all 32 lanes, and must keep
+the 28 garbage lanes out of every result: a masked store, and no reduction or
+cross-lane move over them. The row loops do both. The harness checks the rest: VTCM
+that nothing has written starts as `0x00`; when a run reads such bytes, it runs the
+kernel again with them `0xFF` (NaN in every float format) and reports
+`uninitialized_dependency` for each output that changes. A sum over the unmasked
+padding is right in the first run (zeros), so the numbers alone would not show it.
+
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
-`make_kernel`, `reference` and `inputs`: `norm` (rms_norm_mul), `elementwise`
-(unary neg/exp/sigmoid/silu, binary add/sub/mul with broadcast), `softmax` (scale,
-optional mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
+`make_kernel`, `reference` and `inputs`, for rows of any width: `norm`
+(rms_norm_mul; `X`/`Y` and `W` each f32 or f16), `elementwise` (unary
+cpy/neg/exp/sigmoid/silu computed in f32 for f32 or f16 rows, `cpy` converting
+between them; binary add/sub/mul with broadcast, on f16 rows in IEEE half), `softmax`
+(scale, optional f32 or f16 mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
 pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
 that HVX dequantizes chunk by chunk under the previous HMX job), `flash_attn` (one
 head on HMX: f32 Q and O, f16 K, V and mask, online softmax on HVX, a three-stage
@@ -196,7 +223,9 @@ take their row or position from data.
 HMX driven from a thread team (the harness models HMX on one thread only, so the
 dequantization runs on the HMX thread too), the other quantized formats (K-quants,
 IQ, MXFP4), `vgather` / `vscatter` kernels (`cpy` of permuted tensors, `im2col`,
-`upscale`), rope's YaRN scaling, partial rotation and M-RoPE, f16 rows on HVX, rows
-that are not a multiple of the vector width (masked tail stores), and constant
-tables: llama.cpp keeps lookup tables and lane-index vectors as static data, while
-here the host passes them in (rope's `Freq`).
+`upscale`), rope's YaRN scaling, partial rotation and M-RoPE, f16 rope and flash
+attention rows that are not whole tiles (matmul and attention still need `k`, `n`
+and head sizes that are multiples of 32), the f16 sum-of-squares fast path
+(`Wsf_vmpyacc_WsfVhfVhf`; the row loops widen first), and constant tables: llama.cpp
+keeps lookup tables and lane-index vectors as static data, while here the host
+passes them in (rope's `Freq`).
