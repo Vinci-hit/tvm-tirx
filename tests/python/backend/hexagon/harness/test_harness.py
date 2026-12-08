@@ -273,6 +273,39 @@ def test_dma_out_of_bounds_and_bad_descriptor():
     assert "dma_descriptor" in _kinds(report)
 
 
+def test_dma_row_that_leaves_a_tensor_midway_is_reported_and_the_run_goes_on():
+    # fmt: off
+    @T.function
+    def f(A: T.Tensor((4, 64), "float32"), B: T.Tensor((4, 32), "float32"),
+          c0: T.int32, d0: T.int32):
+        V = T.alloc_tensor(ty_args=[T.Tensor((4, 32), "float32", scope="global.vtcm")])
+        T.hexagon.dma_push(T.address_of(V[0, d0]), T.address_of(A[0, c0]), 128, 256, 128, 4)
+        T.hexagon.dma_flush()
+        T.hexagon.dma_push(T.address_of(B[0, 0]), T.address_of(V[0, 0]), 128, 128, 128, 4)
+        T.hexagon.dma_flush()
+    # fmt: on
+
+    a = np.arange(256, dtype="float32").reshape(4, 64)
+    b = np.zeros((4, 32), "float32")
+    result = harness.run(f, {"A": a, "B": b, "c0": 32, "d0": 0})
+    assert result.report.verdict == "clean"
+    np.testing.assert_array_equal(result.outputs["B"], a[:, 32:])
+    # Columns 40..71 of 64: the window of the last row ends 32 bytes past A.  The job
+    # moves the 24 elements that exist, and what reads the others is reported too.
+    result = harness.run(f, {"A": a, "B": b, "c0": 40, "d0": 0})
+    found = result.report.by_kind("out_of_bounds")
+    assert len(found) == 1 and "dma read touches bytes [928, 1056) of A" in found[0].message
+    assert {"uninitialized_read", "uninitialized_dependency"} <= set(_kinds(result.report))
+    np.testing.assert_array_equal(result.outputs["B"][3, :24], a[3, 40:])
+    whole = np.stack([a.ravel()[r * 64 + 40 : r * 64 + 72] for r in range(3)])
+    np.testing.assert_array_equal(result.outputs["B"][:3], whole)  # these run into the next row
+    # The same on the destination side: the last row is 8 elements short of room in V.
+    result = harness.run(f, {"A": a, "B": b, "c0": 0, "d0": 8})
+    found = result.report.by_kind("out_of_bounds")
+    assert len(found) == 1 and "dma write touches bytes [416, 544) of V" in found[0].message
+    np.testing.assert_array_equal(result.outputs["B"][3, 8:], a[3, :24])
+
+
 def test_element_out_of_bounds_stops_the_run():
     # fmt: off
     @T.function

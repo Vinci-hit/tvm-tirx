@@ -34,8 +34,17 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   ``add_f16 sub_f16 mul_f16 splat_f16``; ``const_vec`` for a vector literal
   (gather offsets, lane indices, tables);
 * reductions: ``reduce_sum_f32 reduce_max_f32 lane0``;
-* math: ``exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32 silu_f32 sincos_f32``
-  (+ ``floor_f32 truncate_f32`` that ``exp`` and ``sincos`` need);
+* math: ``exp_f32 inverse_f32 rsqrt_f32 sqrt_f32 log_f32 erf_f32 sincos_f32``
+  (+ ``floor_f32 truncate_f32 ceil_f32``) and ``div_f32``, a multiply by the
+  guarded inverse;
+* activations: ``sigmoid_f32`` (llama.cpp's fast sigmoid, a rational form
+  with one inverse and no ``exp``, plus its range guard) and what is built on
+  it, ``silu_f32 tanh_f32 gelu_f32 gelu_quick_f32``; ``gelu_erf_f32
+  softplus_f32``; the bit and compare forms ``abs_f32 neg_f32 relu_f32
+  step_f32 sgn_f32 clamp_f32 leaky_relu_f32 min_f32 max_f32``;
+  ``scale_offset_f32`` and ``clamp_f16_f32`` (saturate before narrowing to
+  f16); on f16 lanes, 64 per instruction, ``abs_f16 neg_f16 relu_f16 step_f16
+  clamp_f16``;
 * lanes: ``deinterleave_f32`` / ``interleave_f32`` (even/odd elements) and
   ``rotate_f32`` (rope's rotation);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row of
@@ -194,6 +203,11 @@ def mul_f32(a, b):
 def max_f32(a, b):
     """``Vsf_vmax_VsfVsf``."""
     return let(H.Vsf_vmax_VsfVsf(a, b))
+
+
+def min_f32(a, b):
+    """``Vsf_vmin_VsfVsf``."""
+    return let(H.Vsf_vmin_VsfVsf(a, b))
 
 
 def mac_qf32(acc, a, b):
@@ -567,9 +581,23 @@ _MANTLEN = 23
 _EXPBIAS = 127
 
 
+_SIGN = 0x80000000
+_MAGNITUDE = 0x7FFFFFFF
+
+
 def _w(x):
     """A vector of the int32 bit pattern ``x`` (``V_vsplat_R``)."""
     return H.V_vsplat_R(x)
+
+
+def _f(x):
+    """A vector of the float ``x``: a Python float or a float32 scalar (``V_vsplat_R``)."""
+    return H.V_vsplat_R(_word(x))
+
+
+def _mux_f32(pred, a, b):
+    """``V_vmux_QVV`` of two f32 vectors, bound."""
+    return let(T.reinterpret(H.V_vmux_QVV(pred, a, b), ty="float32x32"))
 
 
 def truncate_f32(v):
@@ -779,14 +807,300 @@ def neg_f32(x):
     return let(T.reinterpret(H.V_vxor_VV(x, _w(0x80000000)), ty="float32x32"))
 
 
+_LOG2E = 0x3FB8AA3B  # 1.442695022
+_FAST_SIGMOID_C1 = 0x3D009076  # 0.03138777
+_FAST_SIGMOID_C2 = 0x3E8D74BD  # 0.276281267
+_SIGMOID_RANGE = 87.0
+
+
+def fast_sigmoid_f32(x):
+    """``1 / (1 + e**-x)`` for ``|x| < 87`` (``hvx_vec_fast_sigmoid_f32``), within 4e-6.
+
+    ``e**x = 4**v`` with ``v = x log2(e) / 2 = n + f``, ``n = trunc(v)``.  ``4**f``
+    is the rational ``(q + p) / (q - p)``, ``p = f + C1 f^3``,
+    ``q = log2(e) + C2 f^2`` (a tuned (3, 3) Pade form, 3.6e-6 off at worst),
+    and ``4**n`` is ``2n`` added to the exponent bits of ``q + p``
+    (``Vw_vaslacc_VwVwR``).  With ``a = (q + p) 4**n`` the result is
+    ``a / (a - (p - q))``: one :func:`truncate_f32`, one :func:`inverse_f32`
+    and 23 instructions around them, 52 for a vector (``1 / (1 + exp_f32(-x))``
+    is 91).
+    """
+    v = let(H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vqf32(H.Vqf32_vmpy_VsfVsf(x, _w(_LOG2E))), _f(0.5)))
+    n = truncate_f32(let(H.Vsf_equals_Vqf32(v)))
+    f = let(H.Vqf32_vsub_Vqf32Vsf(v, H.Vsf_equals_Vw(n)))
+    ff = let(H.Vqf32_vmpy_Vqf32Vqf32(f, f))
+    q = let(
+        H.Vqf32_vadd_Vqf32Vsf(
+            H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vqf32(ff), _w(_FAST_SIGMOID_C2)), _w(_LOG2E)
+        )
+    )
+    p = H.Vqf32_vmpy_Vqf32Vqf32(
+        H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vqf32(f), _w(_FAST_SIGMOID_C1)), ff
+    )
+    p = let(H.Vqf32_vadd_Vqf32Vqf32(p, f))
+    a = let(H.Vw_vaslacc_VwVwR(H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vqf32(p, q)), n, _MANTLEN + 1))
+    b = H.Vsf_equals_Vqf32(H.Vqf32_vsub_Vqf32Vqf32(p, q))
+    d = let(H.Vsf_equals_Vqf32(H.Vqf32_vsub_VsfVsf(a, b)))
+    return mul_f32(a, inverse_f32(d))
+
+
 def sigmoid_f32(x):
-    """``1 / (1 + e**-x)``: ``neg_f32``, ``exp_f32``, one ``add_f32``, ``inverse_f32``."""
-    return inverse_f32(add_f32(exp_f32(neg_f32(x)), splat_f32(1.0)))
+    """``1 / (1 + e**-x)`` (``hvx_vec_sigmoid_f32``): the fast sigmoid, guarded.
+
+    :func:`fast_sigmoid_f32`, with ``1`` where ``x >= 87`` and ``0`` where
+    ``x <= -87`` (two ``Q_vcmp_gt_VsfVsf`` + ``V_vmux_QVV``): past that range
+    ``4**n`` leaves the exponent field.
+    """
+    in_range = let(H.Q_vcmp_gt_VsfVsf(_f(_SIGMOID_RANGE), x))
+    positive = let(H.Q_vcmp_gt_VsfVsf(x, _f(-_SIGMOID_RANGE)))
+    out = H.V_vmux_QVV(in_range, fast_sigmoid_f32(x), _f(1.0))
+    return _mux_f32(positive, out, H.V_vzero())
 
 
 def silu_f32(x):
     """``x * sigmoid(x)`` (``hvx_vec_silu_f32``)."""
     return mul_f32(x, sigmoid_f32(x))
+
+
+# ---------------------------------------------------------------------------
+# math: the other activations and what they need (hvx-base.h, hvx-log.h,
+# hvx-erf.h, hvx-sigmoid.h, hvx-div.h, unary-ops.c).  A scalar argument (a
+# bound, a slope, a scale) is a Python float or a float32 scalar of the kernel.
+# ---------------------------------------------------------------------------
+
+
+def abs_f32(x):
+    """``|x|``: clear the sign bits, ``V_vand_VV(x, splat(0x7fffffff))`` (``hvx_vec_abs_f32``)."""
+    return let(T.reinterpret(H.V_vand_VV(x, _w(_MAGNITUDE)), ty="float32x32"))
+
+
+def relu_f32(x):
+    """``max(x, 0)``: ``Vsf_vmax_VsfVsf(x, V_vzero)``."""
+    return let(H.Vsf_vmax_VsfVsf(x, H.V_vzero()))
+
+
+def step_f32(x):
+    """``1`` where ``x > 0``, else ``0`` (``hvx_vec_step_f32``): a compare and a ``V_vmux_QVV``."""
+    return _mux_f32(H.Q_vcmp_gt_VsfVsf(x, H.V_vzero()), _f(1.0), H.V_vzero())
+
+
+def sgn_f32(x):
+    """``-1``, ``0`` or ``1`` by sign (``hvx_vec_sgn_f32``); both zeros and NaN give ``0``.
+
+    ``1.0`` with the sign bit of ``x`` (``V_vand_VV``, ``V_vor_VV``), kept where
+    ``|x| > 0`` (``Q_vcmp_gt_VsfVsf`` + ``V_vmux_QVV``).
+    """
+    signed_one = H.V_vor_VV(_f(1.0), H.V_vand_VV(x, _w(_SIGN)))
+    return _mux_f32(H.Q_vcmp_gt_VsfVsf(abs_f32(x), H.V_vzero()), signed_one, H.V_vzero())
+
+
+def ceil_f32(x):
+    """Ceiling (``hvx_vec_ceil_f32``): ``-floor(-x)``, with ``+-0`` returned as it is.
+
+    Two :func:`neg_f32` around :func:`floor_f32`; the zeros are picked out with
+    ``Q_vcmp_eq_VwVw`` on the magnitude bits because ``floor_f32(-0.0)`` is ``-1``.
+    """
+    up = neg_f32(floor_f32(neg_f32(x)))
+    is_zero = H.Q_vcmp_eq_VwVw(H.V_vand_VV(x, _w(_MAGNITUDE)), H.V_vzero())
+    return _mux_f32(is_zero, x, up)
+
+
+def sqrt_f32(x):
+    """``sqrt(x)`` for ``x > 0`` as ``x * rsqrt(x)`` (llama.cpp's ``hvx_sqrt_f32``)."""
+    return mul_f32(rsqrt_f32(x), x)
+
+
+_LOG_COEFFS = (
+    -0.0064535442,
+    0.0360884937,
+    -0.0953293897,
+    0.1676540711,
+    -0.2407338084,
+    0.3317990258,
+    -0.4998741238,
+    0.9999964239,
+)
+
+
+def log_f32(x):
+    """``ln x`` for positive, normal ``x`` (``hvx_vec_log_f32``).
+
+    ``x = m 2**e`` with ``m`` in [1, 2): ``e`` is the exponent field minus 127
+    (``Vuw_vlsr_VuwR``, ``Vw_vsub_VwVw``, ``Vsf_equals_Vw``), ``m`` the mantissa
+    bits under the exponent of ``1.0`` (``V_vand_VV``, ``V_vor_VV``).  Then
+    ``e ln 2 + P(m - 1)``, ``P`` the degree-8 polynomial for ``ln(1 + y)`` of
+    Abramowitz & Stegun 4.1.44 (3e-8 off at worst), by Horner: 9 ``mul_f32``
+    and 9 ``add_f32`` / ``sub_f32``.
+    """
+    e = let(H.Vsf_equals_Vw(H.Vw_vsub_VwVw(H.Vuw_vlsr_VuwR(x, _MANTLEN), _w(_EXPBIAS))))
+    m = H.V_vor_VV(H.V_vand_VV(x, _w(0x007FFFFF)), _f(1.0))
+    y = sub_f32(m, _f(1.0))
+    acc = mul_f32(y, _f(_LOG_COEFFS[0]))
+    for c in _LOG_COEFFS[1:]:
+        acc = mul_f32(y, add_f32(acc, _f(c)))
+    return add_f32(mul_f32(e, _f(0.69314718056)), acc)
+
+
+_ERF_COEFFS = (1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592)
+
+
+def erf_f32(x):
+    """``erf(x)`` (``hvx_vec_erf_f32``): Abramowitz & Stegun 7.1.26, 1.5e-7 off at worst.
+
+    ``t = 1 / (1 + 0.3275911 |x|)`` (:func:`inverse_f32`), a degree-5 polynomial
+    in ``t`` by Horner, ``1 - poly e**(-x^2)`` (:func:`exp_f32`), and the sign of
+    ``x`` put back (``Q_vcmp_gt_VsfVsf`` + ``V_vmux_QVV``).
+    """
+    ax = abs_f32(x)
+    t = inverse_f32(add_f32(_f(1.0), mul_f32(_f(0.3275911), ax)))
+    poly = _f(_ERF_COEFFS[0])
+    for c in _ERF_COEFFS[1:]:
+        poly = add_f32(_f(c), mul_f32(poly, t))
+    tail = mul_f32(mul_f32(poly, t), exp_f32(neg_f32(mul_f32(ax, ax))))
+    result = sub_f32(_f(1.0), tail)
+    return _mux_f32(H.Q_vcmp_gt_VsfVsf(H.V_vzero(), x), neg_f32(result), result)
+
+
+def tanh_f32(x):
+    """``2 sigmoid(2x) - 1`` (``hvx_vec_tanh_f32``): :func:`sigmoid_f32` and 5 instructions."""
+    two = _f(2.0)
+    s = sigmoid_f32(let(H.Vsf_equals_Vqf32(H.Vqf32_vmpy_VsfVsf(x, two))))
+    return let(H.Vsf_equals_Vqf32(H.Vqf32_vsub_Vqf32Vsf(H.Vqf32_vmpy_VsfVsf(s, two), _f(1.0))))
+
+
+_SQRT_2_OVER_PI = 0.7978845608028654
+_GELU_COEF_A = 0.044715
+
+
+def gelu_f32(x):
+    """GELU, tanh approximation: ``x sigmoid(2u)``, ``u = sqrt(2/pi) x (1 + 0.044715 x^2)``.
+
+    ``2u = x (c0 x^2 + c1)`` is three ``mul_f32`` and one ``add_f32``
+    (llama.cpp's ``hvx_glu_geglu_arg_f32``), then :func:`sigmoid_f32` and one
+    ``mul_f32``.  The same value as ``0.5 x (1 + tanh(u))``, which is how
+    llama.cpp's unary GELU spells it (``hvx_vec_gelu_f32``): that form turns
+    the sigmoid into a tanh and back, 11 instructions more.
+    """
+    poly = add_f32(
+        mul_f32(mul_f32(x, x), _f(2.0 * _SQRT_2_OVER_PI * _GELU_COEF_A)), _f(2.0 * _SQRT_2_OVER_PI)
+    )
+    return mul_f32(x, sigmoid_f32(mul_f32(x, poly)))
+
+
+def gelu_quick_f32(x):
+    """``x sigmoid(1.702 x)`` (``hvx_vec_gelu_quick_f32``)."""
+    return mul_f32(x, sigmoid_f32(mul_f32(x, _f(1.702))))
+
+
+def gelu_erf_f32(x):
+    """Exact GELU, ``0.5 x (1 + erf(x / sqrt 2))`` (``hvx_vec_gelu_erf_f32``).
+
+    :func:`erf_f32` of ``x`` clamped to [-10, 10]; past that range the result
+    is ``0`` (below) or ``x`` (above), with ``Q_vcmp_gt_VsfVsf`` + ``V_vmux_QVV``.
+    """
+    low, high = _f(-10.0), _f(10.0)
+    below = let(H.Q_vcmp_gt_VsfVsf(low, x))
+    above = let(H.Q_vcmp_gt_VsfVsf(x, high))
+    xc = _mux_f32(above, high, H.V_vmux_QVV(below, low, x))
+    erf = erf_f32(mul_f32(xc, _f(0.7071067811865475)))
+    result = mul_f32(mul_f32(_f(0.5), xc), add_f32(_f(1.0), erf))
+    return _mux_f32(above, x, H.V_vmux_QVV(below, H.V_vzero(), result))
+
+
+def softplus_f32(x):
+    """``ln(1 + e**x)``, and ``x`` itself where ``x > 20`` (``hvx_vec_softplus_f32``).
+
+    :func:`exp_f32`, one ``add_f32``, :func:`log_f32`, a compare and a ``V_vmux_QVV``.
+    """
+    large = let(H.Q_vcmp_gt_VsfVsf(x, _f(20.0)))
+    return _mux_f32(large, x, log_f32(add_f32(_f(1.0), exp_f32(x))))
+
+
+def clamp_f32(x, low, high):
+    """``min(max(x, low), high)`` (llama.cpp's ``HVX_OP_CLAMP_SCALAR``); NaN stays NaN.
+
+    Two ``Q_vcmp_gt_VsfVsf`` and two ``V_vmux_QVV``, not ``vmin`` / ``vmax``: a
+    compare is false for NaN, so NaN passes through as in ggml's CPU clamp.
+    """
+    low, high = _f(low), _f(high)
+    capped = H.V_vmux_QVV(H.Q_vcmp_gt_VsfVsf(x, high), high, x)
+    return _mux_f32(H.Q_vcmp_gt_VsfVsf(low, x), low, capped)
+
+
+def clamp_f16_f32(x):
+    """f32 lanes clamped to the finite f16 range, +-65504 (``hvx_vec_clamp_f16_f32``).
+
+    ``Vsf_vmax_VsfVsf`` then ``Vsf_vmin_VsfVsf``: what llama.cpp does before it
+    narrows a result that can leave the range (``exp``, a scaled value), so
+    that it stores the largest f16 and not an infinity.
+    """
+    return let(H.Vsf_vmin_VsfVsf(H.Vsf_vmax_VsfVsf(x, _f(-65504.0)), _f(65504.0)))
+
+
+def leaky_relu_f32(x, slope):
+    """``x`` where ``x > 0``, else ``slope x`` (``hvx_vec_leaky_relu_f32``)."""
+    return _mux_f32(H.Q_vcmp_gt_VsfVsf(x, H.V_vzero()), x, mul_f32(x, _f(slope)))
+
+
+def scale_offset_f32(x, scale, offset=0.0):
+    """``x scale + offset`` (``hvx_scale_offset_f32``): one qf32 multiply, add and conversion."""
+    product = H.Vqf32_vmpy_VsfVsf(x, _f(scale))
+    return let(H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vsf(product, _f(offset))))
+
+
+def inverse_f32_guard(v):
+    """:func:`inverse_f32`, with ``0`` where it is infinite or NaN (``hvx_vec_inverse_f32_guard``).
+
+    ``V_vand_VV`` with the exponent mask, ``Q_vcmp_eq_VwVw``, ``V_vmux_QVV``:
+    the inverse of ``0`` is ``0``, not an infinity.
+    """
+    out = inverse_f32(v)
+    mask = _w(0x7F800000)
+    return _mux_f32(H.Q_vcmp_eq_VwVw(mask, H.V_vand_VV(out, mask)), H.V_vzero(), out)
+
+
+def div_f32(a, b):
+    """``a / b`` as ``a * (1 / b)`` (``hvx_div_f32``); a division by ``0`` gives ``0``.
+
+    :func:`inverse_f32_guard` and one ``mul_f32``.
+    """
+    return mul_f32(a, inverse_f32_guard(b))
+
+
+# -- IEEE half, 64 lanes per instruction (llama.cpp's native f16 unary paths) --
+
+
+def abs_f16(x):
+    """``|x|`` on f16 lanes: ``V_vand_VV(x, splat(0x7fff))`` (``hvx_vec_abs_f16``)."""
+    return let(T.reinterpret(H.V_vand_VV(x, H.Vh_vsplat_R(0x7FFF)), ty="float16x64"))
+
+
+def neg_f16(x):
+    """``-x`` on f16 lanes: ``V_vxor_VV(x, splat(0x8000))`` (``hvx_vec_neg_f16``)."""
+    return let(T.reinterpret(H.V_vxor_VV(x, H.Vh_vsplat_R(0x8000)), ty="float16x64"))
+
+
+def relu_f16(x):
+    """``max(x, 0)`` on f16 lanes: ``Vhf_vmax_VhfVhf(x, V_vzero)``."""
+    return let(H.Vhf_vmax_VhfVhf(x, H.V_vzero()))
+
+
+def step_f16(x):
+    """``1`` where ``x > 0``, else ``0``, on f16 lanes (``hvx_vec_step_f16``)."""
+    one = H.Vh_vsplat_R(f16_bits(1.0))
+    picked = H.V_vmux_QVV(H.Q_vcmp_gt_VhfVhf(x, H.V_vzero()), one, H.V_vzero())
+    return let(T.reinterpret(picked, ty="float16x64"))
+
+
+def clamp_f16(x, low: float, high: float):
+    """``min(max(x, low), high)`` on f16 lanes (``HVX_OP_CLAMP_SCALAR_F16``); NaN stays NaN.
+
+    The bounds are Python floats, rounded to f16.
+    """
+    low, high = H.Vh_vsplat_R(f16_bits(low)), H.Vh_vsplat_R(f16_bits(high))
+    capped = H.V_vmux_QVV(H.Q_vcmp_gt_VhfVhf(x, high), high, x)
+    picked = H.V_vmux_QVV(H.Q_vcmp_gt_VhfVhf(low, x), low, capped)
+    return let(T.reinterpret(picked, ty="float16x64"))
 
 
 # ---------------------------------------------------------------------------
@@ -1093,7 +1407,8 @@ class RowBlocks:
 
     ``count`` is the number of blocks (the ``n`` of ``hxl.stream``);
     ``row0(t)`` / ``nrows(t)`` are block ``t``'s first row and row count, and
-    ``of(X)`` is the ``src``/``dst`` callback ``t -> hxl.rows(X, row0(t), nrows(t))``.
+    ``of(X)`` is the ``src``/``dst`` callback ``t -> hxl.rows(X, row0(t), nrows(t))``
+    (``of(X, cols=(c0, w))`` for ``w`` columns from ``c0`` of each row).
     """
 
     def __init__(self, n_rows: int, block: int):
@@ -1109,8 +1424,8 @@ class RowBlocks:
             return self.block
         return T.min(self.block, self.n_rows - self.row0(t))
 
-    def of(self, tensor):
-        return lambda t: rows(tensor, self.row0(t), self.nrows(t))
+    def of(self, tensor, cols=None):
+        return lambda t: rows(tensor, self.row0(t), self.nrows(t), cols=cols)
 
 
 def row_blocks(n_rows: int, block: int) -> RowBlocks:
@@ -1308,14 +1623,22 @@ def copy_shared(dst, src):
 __all__ = [
     "F16_LANES",
     "F32_LANES",
+    "abs_f16",
+    "abs_f32",
     "add_f16",
     "add_f32",
+    "ceil_f32",
+    "clamp_f16",
+    "clamp_f16_f32",
+    "clamp_f32",
     "const_vec",
     "copy",
     "copy_shared",
     "copy_wrapped",
     "deinterleave_f32",
     "dequant_tile",
+    "div_f32",
+    "erf_f32",
     "exp_f32",
     "f16_bits",
     "f16_to_f32",
@@ -1324,22 +1647,33 @@ __all__ = [
     "f32_from_tile_pair",
     "f32_to_f16",
     "f32_to_f16_shuff",
+    "fast_sigmoid_f32",
     "fill",
     "floor_f32",
     "from_qf32",
+    "gelu_erf_f32",
+    "gelu_f32",
+    "gelu_quick_f32",
     "hmx_matmul",
     "hmx_scales",
     "interleave_f32",
     "inverse_f32",
+    "inverse_f32_guard",
     "lane0",
+    "leaky_relu_f32",
     "let",
+    "log_f32",
     "mac_qf32",
     "max_f32",
+    "min_f32",
     "mul_f16",
     "mul_f32",
+    "neg_f16",
     "neg_f32",
     "reduce_max_f32",
     "reduce_sum_f32",
+    "relu_f16",
+    "relu_f32",
     "repeat_pitch",
     "repeat_row",
     "rotate_f32",
@@ -1349,15 +1683,22 @@ __all__ = [
     "rows",
     "rows_from_tiles",
     "rsqrt_f32",
+    "scale_offset_f32",
+    "sgn_f32",
     "sigmoid_f32",
     "silu_f32",
     "sincos_f32",
+    "softplus_f32",
     "splat_f16",
     "splat_f32",
     "split",
+    "sqrt_f32",
+    "step_f16",
+    "step_f32",
     "store_all",
     "sub_f16",
     "sub_f32",
+    "tanh_f32",
     "tile_pair_from_f32",
     "tile_pairs_from_i8",
     "tile_scales",

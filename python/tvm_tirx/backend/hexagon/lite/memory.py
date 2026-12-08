@@ -519,6 +519,11 @@ def rows(t, r0=0, n=1, *, cols=None):
         width = _const(width)
         if not 0 < width <= pitch:
             raise ValueError(f"a row view takes 1..{pitch} elements of a row, got {width}")
+        first = _const(c0)
+        if first is not None and not 0 <= first <= pitch - width:
+            raise ValueError(
+                f"columns {first}..{first + width - 1} are not inside a row of {pitch}"
+            )
     return Rows(tensor, lead, r0, n, c0, width, pitch)
 
 

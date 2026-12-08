@@ -117,7 +117,8 @@ size (see "Unaligned vectors" below).
 `hxl.dma(dst, src)` emits one `dma_push` whose strides, row size and row count come
 from the two views, so they cannot disagree. `n` and `w` may be run-time values (the
 short last block of a tensor); a run-time width must be the same expression on both
-sides. `view.take(first, n, cols=(c0, w))` is a window of a window, counted from the
+sides. A column window that is known when the kernel is traced must lie inside the
+row. `view.take(first, n, cols=(c0, w))` is a window of a window, counted from the
 view's own first row and column: how a copy in blocks steps through any view.
 `hxl.hmx_tiles(count, stages=)` is a `(count, 1024)` fp16 buffer of HMX
 tiles, 2048-byte aligned in the VTCM arena; `buf.ptr(i, 0)` is tile `i` as
@@ -257,8 +258,18 @@ between race on it. The harness reports each of these mistakes:
   `f16_to_f32_shuff f32_to_f16_shuff` (even and odd elements, no shuffle instruction:
   right whenever the computation in between is lane-wise)
 - reductions over the 32 lanes: `reduce_sum_f32 reduce_max_f32`
-- math (ports of llama.cpp `htp/hvx-*.h`): `exp_f32 inverse_f32 rsqrt_f32 sigmoid_f32
-  silu_f32 sincos_f32 floor_f32 truncate_f32`
+- math (ports of llama.cpp `htp/hvx-*.h`): `exp_f32 inverse_f32 rsqrt_f32 sqrt_f32
+  log_f32 erf_f32 sincos_f32 floor_f32 truncate_f32 ceil_f32`, and `div_f32`, a
+  multiply by `inverse_f32_guard` (a division by zero gives 0)
+- activations: `sigmoid_f32` (llama.cpp's fast sigmoid with its range guard;
+  `fast_sigmoid_f32` is the part without), `silu_f32 tanh_f32 gelu_f32 gelu_quick_f32`
+  on top of it, `gelu_erf_f32 softplus_f32`, and the ones that are a few bit or compare
+  instructions: `abs_f32 neg_f32 relu_f32 step_f32 sgn_f32 clamp_f32 leaky_relu_f32
+  min_f32 max_f32`. `scale_offset_f32(x, scale, offset)` is one multiply and add, and
+  `clamp_f16_f32` saturates f32 lanes to the f16 range before they are narrowed. On
+  f16 lanes, 64 per instruction: `abs_f16 neg_f16 relu_f16 step_f16 clamp_f16`. A
+  scalar argument (a bound, a slope, a scale) is a Python float or a float32 scalar
+  parameter of the kernel
 - lanes: `deinterleave_f32` / `interleave_f32` (even and odd elements of 64, one
   `vdeal` / `vshuff` of words) and `rotate_f32(x0, x1, c, s)` (rope's rotation)
 - rows: `row_map(fn, out, ins)` and `row_reduce(fn, init, ins, outs=())` loop over the
@@ -272,7 +283,8 @@ between race on it. The harness reports each of these mistakes:
   `hvx_splat_a`: the tile of a fill), and `repeat_row(row, n, reps)` repeats a row's
   first `n` elements along it with unaligned stores (`repeat_pitch(n, reps, dtype)`
   is the row length that takes)
-- work: `split(n)`, `row_blocks(rows, block)`
+- work: `split(n)`, `row_blocks(rows, block)`; `blocks.of(tensor, cols=)` is the
+  window of block `t`, all columns or a column window (one half of a GLU's rows)
 - copies: `copy_shared(dst, src)` (worker 0 copies into shared VTCM, the team waits
   at a barrier), and three that are DMA alone, each ending in a `dma_wait(0)`:
   `copy(dst, src)` (a window from a window, in blocks of at most 65535 rows),
@@ -436,13 +448,113 @@ exact bytes:
 | runs stored in falling order: a store spills into what is in place | `mismatch` |
 | no room in the row for a vector | rejected when traced if the element is static, else `out_of_bounds` |
 
+## Element-wise ops are rows of a table
+
+The unary ops, the binary ops and the gated units (GLU) of ggml-hexagon are one
+kernel: a stream over row blocks and one `row_map` per row. Only the function on
+vectors differs. So an op is a row of a table (`UNARY` and `BINARY` in
+`kernels.elementwise`, `GLU` in `kernels.glu`): that function, next to the numpy
+reference the harness compares it with. No op adds a primitive.
+
+```python
+UNARY = {
+    "relu": Op(hi.relu_f32, lambda x: np.maximum(x, 0), f16=hi.relu_f16),
+    "gelu": Op(hi.gelu_f32, _gelu),
+    "exp": Op(_exp, np.exp, saturate=True),
+    "clamp": Op(hi.clamp_f32, np.clip, f16=hi.clamp_f16, params=("min", "max")),
+    ...
+}
+```
+
+A new op is a new row. ggml's hardswish, which ggml-hexagon does not have, is nine
+instructions for a vector:
+
+```python
+UNARY["hardswish"] = Op(
+    lambda x: hi.mul_f32(x, hi.clamp_f32(hi.scale_offset_f32(x, 1 / 6, 0.5), 0.0, 1.0)),
+    lambda x: x * np.clip(x / 6 + 0.5, 0, 1),
+)
+```
+
+The rest follows from the row:
+
+- Row types. The `f32` function runs whatever the rows hold (`compute="float32"`:
+  f16 rows are widened and narrowed around it), also when `X` and `Y` differ in
+  type. If the op has an `f16` function and every row is f16, that one runs instead,
+  on 64 elements per instruction and with no conversion: `abs neg relu step clamp sqr
+  cpy`, and `add sub mul`.
+- A fused scale and bias, `make_unary(op, ..., pre=(s, b), post=(s, b))`: `post_s *
+  op(pre_s * x + pre_b) + post_b`, llama.cpp's `HTP_UNARY_FLAG_SCALE_BIAS`. The same
+  kernel with a `scale_offset_f32` on each side of the function, for any op
+  (llama.cpp has a second pair of row functions for each of eight ops).
+- Saturation. An f16 result that can leave the f16 range (`saturate=True`: `exp`,
+  `softplus`, `gelu_erf`, `leaky_relu`; and anything fused) is clamped to +-65504
+  before it is narrowed, as llama.cpp does, so the row holds the largest f16 and not
+  an infinity.
+- Scalar parameters (`params=`: ggml's `op_params`) are checked against the row's
+  names when the kernel is made.
+- GLU, `Y = act(x) * g`: the row of the activation and one more multiply
+  (`swiglu geglu geglu_quick geglu_erf reglu sigmoid`), or its own function
+  (`swiglu_oai`, `swiglu_clamp`: `x` capped from above and the gate clamped first).
+  `x` and `g` are two tensors, or with `halves=True` the two halves of each row of
+  one, loaded as two column windows, `blocks.of(XG, cols=(0, cols))` and
+  `cols=(cols, cols)`: each DMA row moves `cols` elements, with the full row as its
+  source stride. The row is passed once whatever the op (llama.cpp's `swiglu_oai` is
+  six loops over the row).
+
+HVX instructions per vector of 32 elements, as traced (the constants are splatted
+once, outside the loop; a load and a store come on top):
+
+| Op | Instructions | Built from |
+| --- | --- | --- |
+| `abs` `neg` `relu` | 1 | a `vand`, `vxor` or `vmax` |
+| `step` `sqr` | 2 | compare and `vmux`; one qf32 multiply |
+| `scale` | 3 | qf32 multiply, add, conversion |
+| `clamp` `leaky_relu` | 4 | compares and `vmux` |
+| `sgn` | 5 | |
+| `div` | 22 | `inverse_f32` (17), its guard, a multiply |
+| `ceil` | 25 | `floor_f32` (20) |
+| `sqrt` | 28 | `rsqrt_f32` (26) and a multiply |
+| `log` | 41 | exponent and mantissa split, a degree-8 Horner |
+| `sigmoid` | 56 | `fast_sigmoid_f32` (52) and its guard |
+| `silu` `gelu_quick` `tanh` | 58, 60, 61 | `sigmoid` |
+| `gelu` | 66 | `sigmoid` of a cubic |
+| `exp` | 73 | `exp_f32` (71) and the overflow guard |
+| `softplus` | 116 | `exp_f32` and `log_f32` |
+| `gelu_erf` | 135 | `erf_f32`: `inverse_f32`, a degree-5 Horner, `exp_f32` |
+
+Two choices keep the common activations short. `sigmoid_f32` is llama.cpp's fast
+sigmoid, not `1 / (1 + exp(-x))`: `e**x = 4**(n + f)`, a rational form for `4**f`
+and `2n` added to the exponent bits, so one `truncate_f32` and one `inverse_f32` and
+no `exp` (52 instructions instead of 91). Past +-87 it has no meaning, so
+`sigmoid_f32` puts 1 and 0 there. `gelu_f32` is `x sigmoid(x (c0 x^2 + c1))`,
+the form llama.cpp uses inside GEGLU. Its unary GELU is `0.5 x (1 + tanh(u))`, the
+same value through a tanh that is itself made from the sigmoid: 77 instructions
+instead of 66.
+
+The tests hold every kernel to numpy in float64, within `rtol=1e-5, atol=2e-6` on
+f32 rows and `rtol=2e-3, atol=2e-3` on f16 rows. Measured on inputs of a few units,
+`sigmoid` is within 6e-6 relative and `tanh` and the three GELUs within 2e-6
+absolute; over twelve decades, `sqrt` is within 5e-7 and `log` within 1e-6 relative.
+
+| Mistake | Finding |
+| --- | --- |
+| the fast sigmoid without its guard, and an input past +-87 | `mismatch` at that element |
+| `log` of a negative number (the idiom reads the exponent and mantissa only) | `mismatch` |
+| an f16 result narrowed without the clamp | `mismatch`: an infinity where llama.cpp stores 65504 |
+| a GLU with `x` and `g` exchanged | `mismatch` |
+| a column window that leaves the row | rejected when traced if the column is static; else `out_of_bounds` on the last row, and the run goes on |
+| the wrong number of parameters for an op | rejected when the kernel is made |
+
 ## Kernels
 
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
 `make_kernel`, `reference` and `inputs`, for rows of any width: `norm`
-(rms_norm_mul; `X`/`Y` and `W` each f32 or f16), `elementwise` (unary
-cpy/neg/exp/sigmoid/silu computed in f32 for f32 or f16 rows, `cpy` converting
-between them; binary add/sub/mul with broadcast, on f16 rows in IEEE half), `softmax`
+(rms_norm_mul; `X`/`Y` and `W` each f32 or f16), `elementwise` (the 21 unary ops
+of the table above, from `cpy` and `neg` to the three GELUs, with their parameters
+and an optional fused scale and bias, for f32 or f16 rows and a change of type;
+binary add/sub/mul/div with broadcast), `glu` (the eight gated units, from two
+tensors or the halves of one), `softmax`
 (scale, optional f32 or f16 mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
 pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
 that HVX dequantizes chunk by chunk under the previous HMX job; worker 0 drives HMX
@@ -484,3 +596,14 @@ and flash attention rows that are not whole tiles (matmul and attention still ne
 `k`, `n` and head sizes that are multiples of 32), the f16 sum-of-squares fast path
 (`Wsf_vmpyacc_WsfVhfVhf`; the row loops widen first), and constant tables larger
 than a few vectors (llama.cpp's lookup tables: `const_vec` is one vector).
+
+Of the element-wise family: llama.cpp's sigmoid on f16 lanes
+(`hvx_vec_fast_sigmoid_f16`, 64 elements per instruction; here f16 rows of `sigmoid`,
+`silu`, `tanh`, the GELUs and the GLUs go through f32), the other row functions of
+`unary-ops.c` (`norm`, `l2_norm`, `rms_norm` without the multiply or with an add or a
+GLU fused, `hadamard`, `tri`), binary ops on rows of two types, and op parameters
+that are run-time values (the idioms take a scalar of the kernel; the kernel makers
+bake Python floats in). `sqrt_f32(0)` is NaN in the harness, whose qf32 is IEEE
+float (an intermediate of the Newton steps overflows): the idioms are stated for the
+inputs their docstrings name, and what the device returns outside them is not
+measured.

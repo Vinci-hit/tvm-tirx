@@ -18,6 +18,7 @@
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
 
+import math
 import re
 
 import numpy as np
@@ -549,13 +550,15 @@ EDGE = np.array(
 )
 
 
-def run_vector_idiom(fn, x, out_dtype=F32):
-    n = x.size
+def run_vector_idiom(fn, x, out_dtype=None):
+    """``fn`` over the vectors of ``x`` (f32 or f16); the output is ``out_dtype`` (or x's)."""
+    n, dtype = x.size, str(x.dtype)
+    out_dtype = out_dtype or dtype
 
     @hxl.kernel()
-    def idiom(X: hxl.Tensor((n,), F32), Y: hxl.Tensor((n,), out_dtype)):
+    def idiom(X: hxl.Tensor((n,), dtype), Y: hxl.Tensor((n,), out_dtype)):
         hxl.device_entry(workers=1)
-        xv = hxl.vtcm((n,), F32)
+        xv = hxl.vtcm((n,), dtype)
         yv = hxl.vtcm((n,), out_dtype)
         hi.copy(hxl.rows(xv), hxl.rows(X))
         hi.row_map(fn, yv, [xv])
@@ -584,8 +587,14 @@ def test_floor_and_truncate_match_numpy():
         (hi.exp_f32, np.exp, (-80, 80), 1e-5),  # degree-7 polynomial: a few ulp
         (hi.inverse_f32, np.reciprocal, (0.01, 1e4), 2e-6),
         (hi.rsqrt_f32, lambda x: 1 / np.sqrt(x), (1e-4, 1e4), 2e-6),
-        (hi.sigmoid_f32, lambda x: 1 / (1 + np.exp(-x)), (-30, 30), 2e-6),
         (hi.neg_f32, np.negative, (-1e6, 1e6), 0),
+        (hi.abs_f32, np.abs, (-1e6, 1e6), 0),
+        (hi.relu_f32, lambda x: np.maximum(x, 0), (-1e6, 1e6), 0),
+        (hi.step_f32, lambda x: np.where(x > 0, 1.0, 0.0), (-3, 3), 0),
+        (hi.sgn_f32, np.sign, (-3, 3), 0),
+        (hi.ceil_f32, np.ceil, (-300, 300), 0),
+        (hi.clamp_f16_f32, lambda x: np.clip(x, -65504, 65504), (-1e6, 1e6), 0),
+        (hi.inverse_f32_guard, np.reciprocal, (0.01, 1e4), 2e-6),
     ],
 )
 def test_math_idioms_match_numpy(fn, ref, domain, rtol):
@@ -593,6 +602,148 @@ def test_math_idioms_match_numpy(fn, ref, domain, rtol):
     x = rng.uniform(*domain, 256).astype(np.float32)
     got = run_vector_idiom(fn, x)
     np.testing.assert_allclose(got, ref(x.astype(np.float64)), rtol=rtol, atol=1e-30)
+
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
+
+
+def gelu_tanh(x):
+    return 0.5 * x * (1 + np.tanh(math.sqrt(2 / math.pi) * x * (1 + 0.044715 * x * x)))
+
+
+erf = np.vectorize(math.erf, otypes=[np.float64])
+
+# idiom, numpy, domain, rtol, atol.  The tolerances are about twice what the
+# approximations cost: the fast sigmoid's rational is 3.6e-6 off at worst, erf
+# (Abramowitz & Stegun 7.1.26) a few 1e-7, log (4.1.44) 3e-8 plus rounding.
+ACTIVATIONS = {
+    "fast_sigmoid": (hi.fast_sigmoid_f32, sigmoid, (-86.9, 86.9), 8e-6, 0),
+    "sigmoid": (hi.sigmoid_f32, sigmoid, (-86.9, 86.9), 8e-6, 0),
+    "silu": (hi.silu_f32, lambda x: x * sigmoid(x), (-30, 30), 8e-6, 0),
+    "tanh": (hi.tanh_f32, np.tanh, (-12, 12), 0, 2.5e-6),
+    "gelu": (hi.gelu_f32, gelu_tanh, (-12, 12), 1e-6, 2e-6),
+    "gelu_quick": (hi.gelu_quick_f32, lambda x: x * sigmoid(1.702 * x), (-12, 12), 1e-6, 2e-6),
+    "gelu_erf": (
+        hi.gelu_erf_f32,
+        lambda x: 0.5 * x * (1 + erf(x / math.sqrt(2))),
+        (-12, 12),
+        1e-6,
+        1e-6,
+    ),
+    "erf": (hi.erf_f32, erf, (-6, 6), 0, 1.5e-6),
+    "softplus": (hi.softplus_f32, lambda x: np.logaddexp(0, x), (-30, 30), 1e-6, 3e-7),
+}
+
+
+@pytest.mark.parametrize("name", sorted(ACTIVATIONS))
+def test_activations_match_numpy(name):
+    fn, ref, domain, rtol, atol = ACTIVATIONS[name]
+    x = np.random.default_rng(1).uniform(*domain, 1024).astype(np.float32)
+    got = run_vector_idiom(fn, x)
+    np.testing.assert_allclose(got, ref(x.astype(np.float64)), rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "fn, ref, rtol, atol",
+    [
+        (hi.sqrt_f32, np.sqrt, 5e-7, 0),
+        (hi.log_f32, np.log, 1e-6, 1e-7),
+    ],
+)
+def test_sqrt_and_log_match_numpy_over_twelve_decades(fn, ref, rtol, atol):
+    x = np.exp(np.random.default_rng(1).uniform(np.log(1e-6), np.log(1e6), 1024))
+    x = np.append(x, [1.0, 2.0, 0.5, 1 + 2**-23, 1 - 2**-24]).astype(np.float32)
+    got = run_vector_idiom(fn, x)
+    np.testing.assert_allclose(got, ref(x.astype(np.float64)), rtol=rtol, atol=atol)
+
+
+def test_sigmoid_is_guarded_where_the_fast_one_leaves_its_range():
+    x = np.array([-1e30, -100, -87, 87, 100, 1e30], np.float32)
+    want = np.array([0, 0, 0, 1, 1, 1], np.float32)
+    np.testing.assert_array_equal(run_vector_idiom(hi.sigmoid_f32, x), want)
+    # Unguarded, 4**n no longer fits the exponent field: nothing like a sigmoid.
+    wild = run_vector_idiom(hi.fast_sigmoid_f32, x)
+    assert not np.allclose(wild, want, atol=1e-3)
+    # The functions built on it inherit the guard.
+    np.testing.assert_array_equal(run_vector_idiom(hi.tanh_f32, x), [-1, -1, -1, 1, 1, 1])
+    np.testing.assert_array_equal(run_vector_idiom(hi.silu_f32, x)[3:], x[3:])
+
+
+def test_sign_and_rounding_idioms_at_their_edges():
+    nan = np.float32(np.nan)
+    np.testing.assert_array_equal(run_vector_idiom(hi.ceil_f32, EDGE), np.ceil(EDGE))
+    assert not np.signbit(run_vector_idiom(hi.ceil_f32, EDGE)[0])  # +0 stays +0, not 1
+    x = np.array([0.0, -0.0, nan, 1e-30, -1e-30, np.inf, -np.inf], np.float32)
+    np.testing.assert_array_equal(run_vector_idiom(hi.sgn_f32, x), [0, 0, 0, 1, -1, 1, -1])
+    np.testing.assert_array_equal(run_vector_idiom(hi.step_f32, x), [0, 0, 0, 1, 0, 1, 0])
+    # A compare is false for NaN: clamp passes it through, as ggml's CPU clamp does.
+    got = run_vector_idiom(lambda v: hi.clamp_f32(v, -1.5, 2.0), x)
+    np.testing.assert_array_equal(got, np.array([0, -0.0, nan, 1e-30, -1e-30, 2, -1.5], F32))
+    # exp(-x^2) underflows for |x| > 9.4: erf is exactly +-1 there, gelu_erf x or 0.
+    far = np.array([-50, -10.5, 10.5, 50], np.float32)
+    np.testing.assert_array_equal(run_vector_idiom(hi.erf_f32, far), [-1, -1, 1, 1])
+    np.testing.assert_array_equal(run_vector_idiom(hi.gelu_erf_f32, far), [0, 0, 10.5, 50])
+    large = np.array([20.5, 50, 1e30], np.float32)  # softplus is x itself past 20
+    np.testing.assert_array_equal(run_vector_idiom(hi.softplus_f32, large), large)
+
+
+def test_division_by_zero_is_zero():
+    # llama.cpp's guarded inverse: where 1/b is infinite or NaN the quotient is 0.
+    b = np.array([0.0, -0.0, np.inf, np.nan, 4.0, -0.25], np.float32)
+    np.testing.assert_allclose(
+        run_vector_idiom(hi.inverse_f32_guard, b), [0, 0, 0, 0, 0.25, -4], rtol=1e-6
+    )
+    got = run_vector_idiom(lambda v: hi.div_f32(hi.splat_f32(3.0), v), b)
+    np.testing.assert_allclose(got, [0, 0, 0, 0, 0.75, -12], rtol=1e-6)
+
+
+def test_clamp_to_the_f16_range_saturates_infinities():
+    x = np.array([np.inf, -np.inf, 1e38, -70000, 65504, 65503.5, -1.5], np.float32)
+    np.testing.assert_array_equal(
+        run_vector_idiom(hi.clamp_f16_f32, x), [65504, -65504, 65504, -65504, 65504, 65503.5, -1.5]
+    )
+
+
+@pytest.mark.parametrize(
+    "fn, ref",
+    [
+        (hi.abs_f16, np.abs),
+        (hi.neg_f16, np.negative),
+        (hi.relu_f16, lambda x: np.maximum(x, 0)),
+        (hi.step_f16, lambda x: np.where(x > 0, 1, 0)),
+        (lambda v: hi.clamp_f16(v, -1.5, 0.1), lambda x: np.clip(x, -1.5, np.float16(0.1))),
+    ],
+)
+def test_f16_idioms_run_on_64_lanes_and_match_numpy(fn, ref):
+    x = (np.random.default_rng(2).standard_normal(100) * 3).astype(np.float16)
+    x[:4] = [0.0, -0.0, np.inf, -np.inf]
+    np.testing.assert_array_equal(run_vector_idiom(fn, x), ref(x).astype(np.float16))
+
+
+def test_scalar_arguments_may_be_runtime_values_of_the_kernel():
+    n = 100
+
+    @hxl.kernel()
+    def kernel(X: hxl.Tensor((n,), F32), Y: hxl.Tensor((n,), F32), low: F32, high: F32, k: F32):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((n,), F32), hxl.vtcm((n,), F32)
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+
+        def fn(x):
+            return hi.scale_offset_f32(hi.leaky_relu_f32(hi.clamp_f32(x, low, high), k), k, high)
+
+        hi.row_map(fn, yv, [xv])
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    x = (np.random.default_rng(0).standard_normal(n) * 4).astype(np.float32)
+    low, high, k = np.float32(-1.5), np.float32(2.0), np.float32(0.25)
+    clamped = np.clip(x, low, high)
+    want = np.where(clamped > 0, clamped, clamped * k) * k + high
+    data = {"X": x, "Y": np.zeros(n, F32), "low": low, "high": high, "k": k}
+    report = kernel.check(data, {"Y": want}, rtol=1e-6, atol=0)
+    assert report.verdict == "clean", report.format()
+    assert "T.reinterpret(low, ty=T.int32)" in kernel.func.script()  # splat from the register
 
 
 def test_sincos_matches_numpy():
@@ -1665,6 +1816,29 @@ def test_take_is_a_window_of_a_window():
         window.take(0, 1, cols=(8, 3))
     with pytest.raises(ValueError, match="rows -1"):
         window.take(-1, 2)
+
+
+def test_a_column_window_must_stay_inside_the_row():
+    seen = {}
+
+    @hxl.kernel()
+    def k(X: hxl.Tensor((9, 40), F32), N: I32):
+        hxl.device_entry(workers=1)
+        seen["halves"] = [hxl.rows(X, 0, 9, cols=(c0, 20)) for c0 in (0, 20)]
+        seen["blocks"] = hi.row_blocks(9, 2).of(X, cols=(20, 20))(1)
+        seen["run_time"] = hxl.rows(X, 0, 9, cols=(N, 20))  # checked by the harness instead
+        for cols, message in (
+            ((21, 20), r"columns 21\.\.40 are not inside a row of 40"),
+            ((-1, 8), r"columns -1\.\.6 are not inside a row of 40"),
+            ((0, 41), r"takes 1\.\.40 elements of a row, got 41"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                hxl.rows(X, 0, 9, cols=cols)
+
+    first, second = seen["halves"]
+    assert (first.c0, first.width, second.c0, second.width) == (0, 20, 20, 20)
+    assert first.pitch == second.pitch == 40 and first.row_bytes == 80
+    assert (seen["blocks"].c0, seen["blocks"].width) == (20, 20)  # a block's rows, half of each
 
 
 def make_window_copy(n_rows, block, **options):

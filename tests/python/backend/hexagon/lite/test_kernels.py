@@ -35,6 +35,7 @@ from tvm_tirx.backend.hexagon.kernels import (
     fill,
     flash_attn,
     get_rows,
+    glu,
     matmul,
     norm,
     pad,
@@ -44,6 +45,7 @@ from tvm_tirx.backend.hexagon.kernels import (
     set_rows,
     softmax,
 )
+from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 F32 = "float32"
 F16 = "float16"
@@ -66,12 +68,30 @@ def test_rms_norm_mul(rows, cols):
     assert_clean(kernel.check(norm.inputs(rows, cols), norm.reference, rtol=1e-4, atol=1e-5))
 
 
+# What the ops with scalar parameters (ggml's op_params) are run with.
+UNARY_PARAMS = {"clamp": (-1.5, 2.0), "leaky_relu": (0.1,), "scale": (0.5, -1.25)}
+
+
+def unary_case(op, rows, cols, dtype=F32, out_dtype=None, **fused):
+    """A unary kernel with its inputs and reference; ``fused`` is ``pre=`` / ``post=``."""
+    params = UNARY_PARAMS.get(op, ())
+    kernel = elementwise.make_unary(
+        op, rows, cols, params=params, dtype=dtype, out_dtype=out_dtype, **fused
+    )
+    data = elementwise.unary_inputs(rows, cols, op=op, dtype=dtype, out_dtype=out_dtype)
+    return kernel, data, elementwise.unary_reference(op, params, **fused)
+
+
+def tolerance(out_dtype):
+    """rtol and atol of a result: the approximations' for f32, a few f16 ulps for f16."""
+    return {"rtol": 1e-5, "atol": 2e-6} if out_dtype == F32 else {"rtol": 2e-3, "atol": 2e-3}
+
+
 @pytest.mark.parametrize("op", sorted(elementwise.UNARY))
 @pytest.mark.parametrize("rows, cols", ROW_SHAPES[1:3])
 def test_unary(op, rows, cols):
-    kernel = elementwise.make_unary(op, rows, cols)
-    data = elementwise.unary_inputs(rows, cols)
-    assert_clean(kernel.check(data, elementwise.unary_reference(op), rtol=1e-5, atol=1e-6))
+    kernel, data, ref = unary_case(op, rows, cols)
+    assert_clean(kernel.check(data, ref, **tolerance(F32)))
 
 
 @pytest.mark.parametrize("op", sorted(elementwise.BINARY))
@@ -81,6 +101,20 @@ def test_binary(op, broadcast):
     kernel = elementwise.make_binary(op, rows, cols, broadcast=broadcast)
     data = elementwise.binary_inputs(rows, cols, broadcast=broadcast)
     assert_clean(kernel.check(data, elementwise.binary_reference(op), rtol=1e-6, atol=1e-6))
+
+
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_division_by_zero_gives_zero(dtype, broadcast):
+    # llama.cpp divides by multiplying with a guarded inverse: 1/0 is 0, so is x/0.
+    rows, cols = 5, 100
+    kernel = elementwise.make_binary("div", rows, cols, dtype=dtype, broadcast=broadcast)
+    data = elementwise.binary_inputs(rows, cols, dtype=dtype, broadcast=broadcast)
+    data["B"][..., [3, 40, 99]] = [0.0, -0.0, 0.0]
+    result = kernel.run(data)
+    assert_clean(result.report)
+    assert not result.outputs["C"][:, [3, 40, 99]].any()
+    assert_clean(kernel.check(data, elementwise.binary_reference("div"), **tolerance(dtype)))
 
 
 @pytest.mark.parametrize("mask", [False, True])
@@ -300,6 +334,242 @@ def test_get_rows_index_out_of_range_is_caught():
     data["Idx"][2] = 10
     report = get_rows.make_kernel(10, 4, 32).run(data).report
     assert [f.kind for f in report.findings] == ["out_of_bounds"], report.format()
+
+
+# -- the unary table and GLU: f16 rows, native f16 forms, fused scale and bias ----------
+
+
+@pytest.mark.parametrize("op", sorted(elementwise.UNARY))
+@pytest.mark.parametrize("dtype, out_dtype", [(F16, F16), (F32, F16), (F16, F32)])
+def test_unary_ops_on_f16_rows(op, dtype, out_dtype):
+    kernel, data, ref = unary_case(op, 5, 100, dtype, out_dtype)
+    assert_clean(kernel.check(data, ref, **tolerance(out_dtype)))
+
+
+def test_f16_rows_run_native_where_the_op_has_an_f16_form():
+    widen = "T.hvx.Wsf_vmpy_VhfVhf"  # f16 -> f32
+    native = {op for op, spec in elementwise.UNARY.items() if spec.f16 is not None}
+    assert native == {"abs", "clamp", "cpy", "neg", "relu", "sqr", "step"}
+    for op in sorted(elementwise.UNARY):
+        script = unary_case(op, 4, 128, F16)[0].func.script()
+        assert (widen not in script) == (op in native), op
+    # 64 lanes per instruction: one vand for the 128 elements of a row, four through f32.
+    script = unary_case("abs", 4, 128, F16)[0].func.script()
+    assert script.count("T.hvx.V_vand_VV") == 1 and "for i in range(2)" in script
+    assert unary_case("abs", 4, 128, F32)[0].func.script().count("T.hvx.V_vand_VV") == 1
+    # A change of type, or a fused scale, goes through f32 whatever the op.
+    assert widen in unary_case("abs", 4, 128, F16, F32)[0].func.script()
+    assert widen in unary_case("abs", 4, 128, F16, post=(2.0, 0.0))[0].func.script()
+
+
+# The ops llama.cpp has scale-bias row functions for, and two it has none for.
+@pytest.mark.parametrize(
+    "op", ["exp", "sigmoid", "silu", "gelu", "gelu_quick", "gelu_erf", "softplus", "tanh", "abs"]
+)
+@pytest.mark.parametrize("dtype", [F32, F16])
+def test_unary_fused_with_scale_and_bias(op, dtype):
+    tol = tolerance(dtype) if dtype == F16 else {"rtol": 1e-5, "atol": 6e-6}  # 3 x the op's
+    kernel, data, ref = unary_case(op, 5, 100, dtype, pre=(0.5, 0.25), post=(3.0, -1.0))
+    assert_clean(kernel.check(data, ref, **tol))
+    # One side alone, and the fused kernel is the plain one with a longer vector function.
+    for fused in ({"pre": (0.5, 0.25)}, {"post": (3.0, -1.0)}):
+        kernel, data, ref = unary_case(op, 3, 37, dtype, **fused)
+        assert_clean(kernel.check(data, ref, **tol))
+    plain = unary_case(op, 5, 100, dtype)[0].func.script()
+    both = unary_case(op, 5, 100, dtype, pre=(0.5, 0.25), post=(3.0, -1.0))[0].func.script()
+    assert both.count("dma_push") == plain.count("dma_push")
+    assert both.count("T.hvx.Vqf32_vadd_Vqf32Vsf") > plain.count("T.hvx.Vqf32_vadd_Vqf32Vsf")
+
+
+def test_f16_results_that_can_leave_the_range_are_saturated():
+    # exp(12) is 162755, past the largest f16 (65504): llama.cpp clamps before narrowing.
+    kernel, data, ref = unary_case("exp", 2, 64, F16)
+    data["X"][0, :5] = [11, 12, 20, 100, -100]
+    out = kernel.run(data).outputs["Y"]
+    np.testing.assert_array_equal(out[0, :5], np.array([59870, 65504, 65504, 65504, 0], F16))
+    assert_clean(kernel.check(data, ref, **tolerance(F16)))
+    clamp = "T.hvx.Vsf_vmin_VsfVsf"
+    assert clamp in kernel.func.script()
+    # A fused scale saturates whatever the op ...
+    kernel, data, ref = unary_case("abs", 2, 64, F16, post=(1e4, 0.0))
+    data["X"][0, :3] = [6.5, -7.0, 0.25]
+    out = kernel.run(data).outputs["Y"]
+    np.testing.assert_array_equal(out[0, :3], np.array([65000, 65504, 2500], F16))
+    assert_clean(kernel.check(data, ref, **tolerance(F16)))
+    # ... and an op that stays in range is narrowed as it is.
+    for op in ("log", "sqrt", "sgn", "ceil", "sigmoid", "tanh"):
+        assert clamp not in unary_case(op, 2, 64, F16)[0].func.script(), op
+    assert clamp not in unary_case("exp", 2, 64, F16, F32)[0].func.script()  # nothing to narrow
+
+
+def test_an_f16_result_narrowed_without_the_clamp_is_caught():
+    kernel, data, ref = unary_case("exp", 2, 64, F16)
+    data["X"][1, 9] = 12.0
+    assert_clean(kernel.check(data, ref, **tolerance(F16)))
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(hi, "clamp_f16_f32", lambda x: x)
+        kernel = elementwise.make_unary("exp", 2, 64, dtype=F16)
+    report = kernel.check(data, ref, **tolerance(F16))
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+    assert report.findings[0].details["first_index"] == [1, 9], report.format()
+    assert np.isposinf(kernel.run(data).outputs["Y"][1, 9])  # where llama.cpp stores 65504
+
+
+def test_exp_overflows_to_infinity():
+    # llama.cpp's exp op: +inf past 88.7228, where the polynomial's exponent leaves f32.
+    kernel, data, _ = unary_case("exp", 2, 64)
+    data["X"][0, :6] = [88.7, 88.73, 100, 1e30, -100, -1e30]
+    out = kernel.run(data).outputs["Y"]
+    np.testing.assert_allclose(out[0, 0], np.exp(88.7), rtol=1e-5)
+    assert np.all(np.isposinf(out[0, 1:4])) and np.all(np.abs(out[0, 4:6]) < 1e-37)
+
+
+def test_a_new_op_is_one_row_of_the_table(monkeypatch):
+    # ggml's hardswish, x * clamp(x / 6 + 0.5, 0, 1), which ggml-hexagon does not have:
+    # the vector function and its reference, and every row type, fusion and tail follows.
+    hardswish = elementwise.Op(
+        lambda x: hi.mul_f32(x, hi.clamp_f32(hi.scale_offset_f32(x, 1 / 6, 0.5), 0.0, 1.0)),
+        lambda x: x * np.clip(x / 6 + 0.5, 0, 1),
+    )
+    monkeypatch.setitem(elementwise.UNARY, "hardswish", hardswish)
+    for dtype, out_dtype in [(F32, F32), (F16, F16), (F32, F16), (F16, F32)]:
+        kernel, data, ref = unary_case("hardswish", 5, 100, dtype, out_dtype)
+        assert_clean(kernel.check(data, ref, **tolerance(out_dtype)))
+    kernel, data, ref = unary_case("hardswish", 5, 100, pre=(0.5, 0.25), post=(3.0, -1.0))
+    assert_clean(kernel.check(data, ref, rtol=1e-5, atol=6e-6))
+    # Nine instructions for a vector of 32, besides the constants.
+    calls = re.findall(r"T\.hvx\.(\w+)\(", unary_case("hardswish", 4, 128)[0].func.script())
+    assert len([c for c in calls if c not in ("V_vsplat_R", "V_vzero")]) == 9
+
+
+def test_unary_parameters_are_checked():
+    with pytest.raises(ValueError, match=r"clamp takes \(min, max\), got 1 value"):
+        elementwise.make_unary("clamp", 4, 32, params=(1.0,))
+    with pytest.raises(ValueError, match=r"relu takes \(no parameters\), got 2 value"):
+        elementwise.make_unary("relu", 4, 32, params=(1.0, 2.0))
+    with pytest.raises(ValueError, match=r"scale takes \(scale, bias\), got 0 value"):
+        elementwise.make_unary("scale", 4, 32)
+    with pytest.raises(ValueError, match="float32 or float16"):
+        elementwise.make_unary("relu", 4, 32, dtype="int32")
+
+
+def test_the_fast_sigmoid_without_its_guard_is_caught():
+    # Past +-87 the unguarded sigmoid has no meaning; the numbers show it.
+    kernel, data, ref = unary_case("silu", 2, 64)
+    data["X"][1, 5:8] = [95, -95, 200]
+    assert_clean(kernel.check(data, ref, **tolerance(F32)))
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(hi, "sigmoid_f32", hi.fast_sigmoid_f32)
+        kernel = elementwise.make_unary("silu", 2, 64)
+    report = kernel.check(data, ref, **tolerance(F32))
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+    assert report.findings[0].details["first_index"] == [1, 5], report.format()
+
+
+def test_log_of_a_non_positive_number_is_caught():
+    # log_f32 reads the exponent and mantissa fields: it is ln|x| off by the sign bit.
+    kernel, data, ref = unary_case("log", 2, 64)
+    assert_clean(kernel.check(data, ref, **tolerance(F32)))
+    data["X"][1, 7] = -2.0
+    with np.errstate(invalid="ignore"):
+        report = kernel.check(data, ref, **tolerance(F32))
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+
+
+# alpha and limit of the clamped SwiGLUs (gpt-oss runs swiglu_oai with 1.702 and 7).
+GLU_PARAMS = {"swiglu_oai": (1.702, 7.0), "swiglu_clamp": (7.0,)}
+
+
+def glu_case(op, rows, cols, dtype=F32, *, halves=False, swapped=False):
+    params = GLU_PARAMS.get(op, ())
+    kernel = glu.make_kernel(
+        op, rows, cols, params=params, dtype=dtype, halves=halves, swapped=swapped
+    )
+    data = glu.inputs(rows, cols, dtype=dtype, halves=halves)
+    return kernel, data, glu.reference(op, params, swapped=swapped)
+
+
+@pytest.mark.parametrize("op", sorted(glu.GLU))
+@pytest.mark.parametrize("dtype", [F32, F16])
+@pytest.mark.parametrize("halves, swapped", [(False, False), (True, False), (True, True)])
+def test_glu(op, dtype, halves, swapped):
+    kernel, data, ref = glu_case(op, 5, 100, dtype, halves=halves, swapped=swapped)
+    assert_clean(kernel.check(data, ref, **tolerance(dtype)))
+
+
+@pytest.mark.parametrize("rows, cols", [(1, 32), (13, 64), (7, 37)])
+def test_swiglu_shapes(rows, cols):
+    kernel, data, ref = glu_case("swiglu", rows, cols, halves=True)
+    assert_clean(kernel.check(data, ref, **tolerance(F32)))
+
+
+def test_clamped_swiglus_cap_x_and_the_gate():
+    alpha, limit = GLU_PARAMS["swiglu_oai"]
+    x = np.array([8.0, 6.0, 6.0, -9.0, 2.0], F32)
+    g = np.array([1.0, 9.0, -9.0, 0.5, -0.5], F32)
+    xc, gc = np.minimum(x, limit), np.clip(g, -limit, limit)  # x is capped from above only
+    for op, want in (
+        ("swiglu_oai", xc / (1 + np.exp(-alpha * xc)) * (gc + 1)),
+        ("swiglu_clamp", xc / (1 + np.exp(-xc)) * gc),
+    ):
+        kernel, data, ref = glu_case(op, 1, 32)
+        data["X"][0, :5], data["G"][0, :5] = x, g
+        result = kernel.run(data)
+        assert_clean(result.report)
+        np.testing.assert_allclose(result.outputs["Y"][0, :5], want, rtol=1e-5)
+        assert_clean(kernel.check(data, ref, **tolerance(F32)))
+
+
+def test_glu_halves_are_two_column_windows_of_one_tensor():
+    def loads(script, slots):
+        """(first column, dst stride, src stride, row bytes) of every load into ``slots``."""
+        return re.findall(
+            rf"address_of\({slots}\[[^\]]*\]\), T\.address_of\(XG\[[^\]]*, (\d+)\]\), "
+            r"(\d+), (\d+), (\d+),",
+            script,
+        )
+
+    kernel = glu_case("swiglu", 13, 100, halves=True)[0]
+    script = kernel.func.script()
+    # 100 f32 per row out of a pitch of 200: 400 bytes moved, a source stride of 800.
+    x, g = loads(script, "x"), loads(script, "g")
+    assert set(x) == {("0", "512", "800", "400")} and set(g) == {("100", "512", "800", "400")}
+    assert len(x) == len(g) == 3  # two tasks ahead, then one per iteration
+    swapped = glu_case("swiglu", 13, 100, halves=True, swapped=True)[0].func.script()
+    assert {c for c, *_ in loads(swapped, "x")} == {"100"}
+    assert {c for c, *_ in loads(swapped, "g")} == {"0"}
+    # Two tensors: the same kernel, other sources.
+    two = glu_case("swiglu", 13, 100)[0]
+    assert two.func.script().count("dma_push") == script.count("dma_push")
+    assert two.session.vtcm_bytes() == kernel.session.vtcm_bytes()
+
+
+def test_glu_with_the_halves_exchanged_is_caught():
+    kernel, data, _ = glu_case("swiglu", 5, 100, halves=True, swapped=True)
+    report = kernel.check(data, glu.reference("swiglu"), **tolerance(F32))
+    assert [f.kind for f in report.findings] == ["mismatch"], report.format()
+    # reglu and sigmoid are not symmetric either, and x * g alone would be.
+    kernel, data, ref = glu_case("reglu", 5, 100, halves=True, swapped=True)
+    assert_clean(kernel.check(data, ref, rtol=0, atol=0))
+
+
+def test_glu_options_are_checked():
+    with pytest.raises(ValueError, match="swapped exchanges the halves of a row"):
+        glu.make_kernel("swiglu", 4, 32, swapped=True)
+    with pytest.raises(ValueError, match=r"swiglu_oai takes \(alpha, limit\), got 1 value"):
+        glu.make_kernel("swiglu_oai", 4, 32, params=(7.0,))
+    with pytest.raises(ValueError, match="float32 or float16"):
+        glu.make_kernel("swiglu", 4, 32, dtype="int8")
+    with pytest.raises(KeyError):
+        glu.make_kernel("selu", 4, 32)
+
+
+def test_a_glu_is_one_pass_over_the_row():
+    # act(x) * g in one row_map: one loop over the row's vectors, however long the
+    # activation (llama.cpp's swiglu_oai row function loops over the row six times).
+    for op in ("swiglu", "swiglu_oai", "geglu_erf"):
+        script = glu_case(op, 4, 256)[0].func.script()
+        assert re.findall(r"for i(?:_\d+)? in range\((\d+)\)", script) == ["8"], op
 
 
 # -- cpy and concat: DMA alone, a converting stream, gather tiles -----------------------
@@ -731,6 +1001,16 @@ KERNELS = {
     "cpy_transposed": lambda: cpy.make_transposed(70, 100),
     "repeat": lambda: repeat.make_kernel(13, 33, (2, 4)),
     "set_rows_f32_f16": lambda: set_rows.make_kernel(40, 13, 100, out_dtype=F16),
+    "gelu_erf_f16_tail": lambda: elementwise.make_unary("gelu_erf", 13, 100, dtype=F16),
+    "softplus": lambda: elementwise.make_unary("softplus", 13, 64),
+    "tanh_scale_bias_f16": lambda: elementwise.make_unary(
+        "tanh", 13, 100, dtype=F16, pre=(0.5, 0.25), post=(3.0, -1.0)
+    ),
+    "div_f16_broadcast": lambda: elementwise.make_binary("div", 13, 100, dtype=F16, broadcast=True),
+    "swiglu_halves": lambda: glu.make_kernel("swiglu", 13, 64, halves=True),
+    "swiglu_oai_f16": lambda: glu.make_kernel(
+        "swiglu_oai", 13, 100, params=(1.702, 7.0), dtype=F16
+    ),
 }
 
 
@@ -755,6 +1035,31 @@ def test_tails_and_f16_rows_compile_to_masked_stores_and_half_arithmetic():
     # f16 next to f32 rows: widen (vshuff + vmpy by 1.0) and narrow (qf32 -> hf + vdeal).
     for insn in ("vshuffh", "vmpy.sf.hf", "vconv.hf.qf32", "vdealh", "vmux"):
         assert f"llvm.hexagon.V6.{insn}.128B" in ll, insn
+
+
+@needs_llvm
+@pytest.mark.usefixtures("fake_hexagon_linker")
+def test_activations_compile_to_the_instructions_their_idioms_name():
+    def insns(kernel):
+        return set(re.findall(r"@llvm\.hexagon\.V6\.([\w.]+?)\.128B", kernel.llvm_ir()))
+
+    widen, narrow = "vmpy.sf.hf", "vconv.hf.qf32"
+    # Native f16: a compare and a mux, a max, an and; no conversion at all.
+    assert {"vgthf", "vmux"} <= insns(unary_case("clamp", 13, 100, F16)[0])
+    assert "vmax.hf" in insns(unary_case("relu", 13, 100, F16)[0])
+    for op in ("clamp", "relu", "abs", "step", "neg", "sqr"):
+        assert not {widen, narrow, "vgtsf"} & insns(unary_case(op, 13, 100, F16)[0]), op
+    # Through f32: widened, computed, clamped to the f16 range, narrowed.
+    assert {widen, narrow, "vmin.sf", "vmax.sf", "vgtsf"} <= insns(
+        unary_case("exp", 13, 100, F16)[0]
+    )
+    assert {widen, narrow} <= insns(unary_case("sgn", 13, 100, F16)[0])
+    assert "vmin.sf" not in insns(unary_case("sgn", 13, 100, F16)[0])
+    # The fast sigmoid: an int -> float conversion and the exponent add, no floor.
+    silu = insns(unary_case("silu", 13, 64)[0])
+    assert {"vconv.sf.w", "vaslw.acc", "vgtsf", "vmux"} <= silu and "vnot" not in silu
+    # A division is a multiplication with the guarded inverse.
+    assert {"veqw", "vmux", "vsubw"} <= insns(elementwise.make_binary("div", 13, 64))
 
 
 @needs_llvm
