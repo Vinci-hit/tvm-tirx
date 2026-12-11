@@ -61,7 +61,7 @@ for the chip (default `qcom/sm8750`).
 | --- | --- | --- |
 | Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
 | Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()`, `leader()`, `parallel(n)` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
-| Primitive: memory | `vtcm(shape, dtype, stages=, align=, pitch=)`, `hmx_tiles(count, stages=)`, `buf[stage]`, `vload/vstore/vloadu/vstoreu/load/store/ptr`, `rows(...)`, `view.take(...)`, `dma(dst, src)`, `buf.vgather(idx, region, offsets)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
+| Primitive: memory | `vtcm(shape, dtype, stages=, align=, pitch=)`, `hmx_tiles(count, stages=)`, `vtcm_budget()`, `vtcm_bytes(...)`, `buf[stage]`, `vload/vstore/vloadu/vstoreu/load/store/ptr`, `rows(...)`, `view.take(...)`, `dma(dst, src)`, `buf.vgather(idx, region, offsets)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
 | Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=, shared=)`, `stage(work, before=, after=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
 | Library | `hxl.idioms` | `txl.idioms` |
 
@@ -128,6 +128,25 @@ view's own first row and column: how a copy in blocks steps through any view.
 `hxl.hmx_tiles(count, stages=)` is a `(count, 1024)` fp16 buffer of HMX
 tiles, 2048-byte aligned in the VTCM arena; `buf.ptr(i, 0)` is tile `i` as
 `hmx_push` takes it.
+
+**The VTCM budget.** SM8750 has 8 MiB of VTCM for the whole kernel: every
+`hxl.vtcm` buffer, a per-worker one times the workers. `@hxl.kernel` adds them up
+when it traces and raises `hxl.VTCMOverflowError` (a `ValueError` that names the
+three largest buffers and carries the `session`, whose `vtcm_report()` lists all of
+them) for a kernel that asks for more than the target has. That check costs nothing
+and needs no device, but it only sees the shape the kernel was built at: a buffer
+that holds all of an operand passes at a test's shape and fails at a model's. So a
+buffer must not grow with a tensor dimension. A kernel whose operand outgrows VTCM
+cuts it into blocks and sizes the blocks to the budget before it allocates anything,
+as llama.cpp solves its chunk sizes on the host (`htp-kparams.cpp`):
+`hxl.vtcm_budget()` is the bytes to plan with (the target's capacity less
+llama.cpp's 128-byte guard), `hxl.vtcm_bytes(shape, dtype, stages=, align=)` and
+`hxl.hmx_tiles_bytes(count, stages=)` are what the same `hxl.vtcm` / `hxl.hmx_tiles`
+call will take. `kernels/matmul.py` (`layout`, `hmx_layout`) is the example: a block
+of activation rows resident at a time, all of the weights streamed under each block.
+`tests/python/backend/hexagon/lite/test_perf_shapes.py` builds every kernel at the
+shapes of llama.cpp's `test-backend-ops perf` and checks the budget: a kernel is
+done when its cases there fit, not when its harness cases pass.
 
 `buf.vgather(r, c, region, offsets)` is one `vgather` into the vector at `(r, c)`:
 lane `i` gets the element `offsets[i]` bytes into `region`, an `hxl.rows` view of
@@ -237,7 +256,7 @@ over each time: one between the team's writes and the push, one between the pop 
 the team's reads. In a shared stream that is the stage hooks (push in `after`, pop
 in `before`) and the protocol's one barrier per stage: two per chunk for the matmul,
 three per KV block for flash attention. Outside a stream it is `with hxl.leader():`
-and `hxl.barrier()` by hand, as for the activation tiles ahead of the chunk loop.
+and `hxl.barrier()` by hand, as for the query tiles ahead of attention's KV loop.
 Any worker may push or pop, and a pop retires the oldest job whoever pushed it, but
 the runtime does not lock the queue: two workers that use it with no barrier in
 between race on it. The harness reports each of these mistakes:
@@ -816,7 +835,9 @@ gated units, from two tensors or the halves of one), `softmax`
 (scale, optional f32 or f16 mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
 pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
 that HVX dequantizes chunk by chunk under the previous HMX job; worker 0 drives HMX
-and the DMA, the six HVX threads share every conversion), `flash_attn` (one
+and the DMA, the six HVX threads share every conversion; both cut the activations
+into blocks of rows that fit VTCM and stream all of the weights under each block,
+so 512 tokens of `k = 14336` take the same 8 MiB as one), `flash_attn` (one
 head on HMX: f32 Q and O, f16 K, V and mask, a three-stage shared stream over the KV
 blocks; worker 0 drives the two HMX jobs of a block, the six HVX threads share the K
 and V tile conversions, the online softmax (a query row pair per loop iteration) and

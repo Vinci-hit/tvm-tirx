@@ -334,6 +334,50 @@ class VBuf:
         return f"<hxl.VBuf {self.name} {self.shape} {self.dtype}>"
 
 
+def _vtcm_layout(shape, dtype, stages, align, pitch):
+    """``(tensor shape, arena bytes, logical row width)`` of an ``hxl.vtcm`` buffer."""
+    shape = tuple(shape)
+    if align is not None and (align < VECTOR_BYTES or align & (align - 1)):
+        raise ValueError(f"align must be a power of two >= {VECTOR_BYTES}, got {align}")
+    pad = align or VECTOR_BYTES
+    if not shape or not all(isinstance(d, int) for d in shape):
+        raise TypeError(f"VTCM shapes are static; got {shape}")
+    width = shape[-1]
+    if pitch is None:
+        pitch = padded(width, dtype)
+    elif len(shape) < 2:
+        raise ValueError("pitch is the distance between the rows of a buffer: it needs two axes")
+    elif not isinstance(pitch, int) or pitch < width:
+        raise ValueError(f"pitch must be an int >= the row width {width}, got {pitch!r}")
+    shape = (*shape[:-1], pitch)
+    if stages is not None:
+        if not isinstance(stages, int) or stages < 1:
+            raise ValueError(f"stages must be a positive int, got {stages!r}")
+        shape = (stages, *shape)
+    nbytes = _itemsize(dtype)
+    for d in shape:
+        nbytes *= d
+    nbytes = (nbytes + pad - 1) // pad * pad + (pad - VECTOR_BYTES)  # worst-case padding
+    return shape, nbytes, width
+
+
+def vtcm_bytes(
+    shape,
+    dtype: str = "float32",
+    *,
+    stages: int | None = None,
+    align: int | None = None,
+    pitch: int | None = None,
+) -> int:
+    """The VTCM bytes ``hxl.vtcm`` with the same arguments takes from the arena.
+
+    Trace-time arithmetic, valid anywhere: for a kernel that sizes its blocks
+    to the VTCM budget before it allocates them (llama.cpp solves its chunk
+    sizes the same way on the host, ``htp-kparams.cpp``).
+    """
+    return _vtcm_layout(shape, dtype, stages, align, pitch)[1]
+
+
 def vtcm(
     shape,
     dtype: str = "float32",
@@ -360,30 +404,7 @@ def vtcm(
     the lanes of one gather are a pitch apart).  A larger pitch of whole
     vectors gives a row room behind its data, for ``vstoreu``.
     """
-    shape = tuple(shape)
-    if align is not None and (align < VECTOR_BYTES or align & (align - 1)):
-        raise ValueError(f"align must be a power of two >= {VECTOR_BYTES}, got {align}")
-    pad = align or VECTOR_BYTES
-    if not shape or not all(isinstance(d, int) for d in shape):
-        raise TypeError(f"VTCM shapes are static; got {shape}")
-    width = shape[-1]
-    if pitch is None:
-        pitch = padded(width, dtype)
-    elif len(shape) < 2:
-        raise ValueError("pitch is the distance between the rows of a buffer: it needs two axes")
-    elif not isinstance(pitch, int) or pitch < width:
-        raise ValueError(f"pitch must be an int >= the row width {width}, got {pitch!r}")
-    shape = (*shape[:-1], pitch)
-    if stages is not None:
-        if not isinstance(stages, int) or stages < 1:
-            raise ValueError(f"stages must be a positive int, got {stages!r}")
-        shape = (stages, *shape)
-    nbytes = _itemsize(dtype)
-    for d in shape:
-        if not isinstance(d, int):
-            raise TypeError(f"VTCM shapes are static; got {shape}")
-        nbytes *= d
-    nbytes = (nbytes + pad - 1) // pad * pad + (pad - VECTOR_BYTES)  # worst-case padding
+    shape, nbytes, width = _vtcm_layout(shape, dtype, stages, align, pitch)
     session = entry.current(required=False)
     context = getattr(entry._TLS, "trace", None)  # pylint: disable=protected-access
     if context is None:
@@ -418,6 +439,11 @@ def hmx_tiles(count: int, *, stages: int | None = None, name: str | None = None)
     row pair ``p`` is the vector at ``buf.vload(i, 64 * p)``.
     """
     return vtcm((count, HMX_TILE_ELEMS), "float16", stages=stages, name=name, align=HMX_TILE_BYTES)
+
+
+def hmx_tiles_bytes(count: int, *, stages: int | None = None) -> int:
+    """The VTCM bytes of ``hxl.hmx_tiles(count, stages=stages)``."""
+    return vtcm_bytes((count, HMX_TILE_ELEMS), "float16", stages=stages, align=HMX_TILE_BYTES)
 
 
 def is_shared(tensor) -> bool:

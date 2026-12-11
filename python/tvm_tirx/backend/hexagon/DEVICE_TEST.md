@@ -55,6 +55,8 @@
 
 FARF 日志在当前设备通路上读不到，不能拿“日志里没有”当“没派发”。
 
+**上机之前先过真实形状（2026-12-11 加）。** 内核在 harness 的小形状上全绿，不代表模型的形状起得来：VTCM 只有 8 MiB，随张量某一维增长的缓冲区在小形状上看不出来。`tests/python/backend/hexagon/lite/test_perf_shapes.py` 把每个内核按 `test-backend-ops perf` 的真实形状（llama.cpp `make_test_cases_perf()`）建一遍，查 VTCM 预算，不需要设备；直接运行这个文件会打印整张表。一个算子要上机，它在这张表里对应的用例必须是 fits；标着 xfail 的是已知放不下的，标着 skip 的是内核还表达不了的形状，都不要拿去测。
+
 ## 构建和部署清单
 
 每次改了内核、分支或 shim，按这个顺序做，缺一步就是在测旧产物：
@@ -239,7 +241,7 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 | 8 | GET_ROWS、SET_ROWS、CONCAT、PAD、REPEAT、ROLL、FILL、TRI | 同名模块的 `make_kernel` | 纯数据搬运、非对齐访问 | 撤回，0 个验收：选的固定形状测试里没有，OK 全是原版算的。正在返工，见下面“第 8 组” |
 | 9 | ROPE | `rope.make_kernel` | sin/cos、奇偶交错 | 未测 |
 | 10 | MUL_MAT（f32） | `matmul.make_kernel` | HVX 乘加 | 未测 |
-| 11 | MUL_MAT（f16、Q4_0、Q8_0） | `matmul.make_hmx_kernel` | HMX 队列；权重 tile 布局要和 llama.cpp 重排后的一致 | 未测 |
+| 11 | MUL_MAT（f16、Q4_0、Q8_0） | `matmul.make_hmx_kernel` | HMX 队列；权重 tile 布局要和 llama.cpp 重排后的一致 | 2026-12-11：Q4_0 prefill（4096 x 14336，512 token）起不来，内核要 49,960,960 字节 VTCM。权重 tile 布局和 `-mhmx` 构建已核对无误。内核之后改成激活按块分块（见下面“矩阵乘的分块”），待重测 |
 | 12 | FLASH_ATTN_EXT | `flash_attn.make_kernel` | HMX 和线程组配合 | 未测 |
 
 双证合计 13 个算子：ADD、SUB、ABS、NEG、SQR、SQRT、SWIGLU、RMS_NORM、SOFT_MAX、SUM_ROWS、SUM、ARGMAX、CUMSUM。
@@ -280,7 +282,7 @@ SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那�
 | HVX 指令语义没在真机核对过 | 某个算子 FAIL，harness 里却是对的 | 按第 2 步查 |
 | 没定义 `TIRX_HEXAGON_HMX_ASM` | HMX 内核一调用就 abort | 编 shim 时加上这个宏 |
 | 内核形状在编译时定死 | 形状不同时内核检查参数后返回非 0 | 分支里先比形状，不对就走原版 |
-| VTCM 不够内核用 | shim 报错并 abort | 换小一点的形状或块大小 |
+| VTCM 不够内核用 | 建内核时就报 `VTCMOverflowError`，列出最大的三个缓冲区；设备上是 shim 报错并 abort | 先看 `test_perf_shapes.py` 里这个形状是不是 fits；不是就不要上机 |
 | 分块和线程分工照 llama.cpp 主机侧参数写的，没调过 | 可能比原版慢 | 这次只记数字，不调 |
 
 ## 测完需要带回来的结果
@@ -295,6 +297,19 @@ SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那�
 - [ ] 崩溃或挂住时的 FARF 日志（`tirx:` 开头的行）和当时在跑的内核。
 - [ ] 编译、链接报错的原文，尤其是 `tirx_hexagon_llamacpp.c` 和 HMX shim 的。
 - [ ] 可选：`perf` 模式下 TIRx 和原版的耗时。
+
+## 矩阵乘的分块（2026-12-11）
+
+第 2 组上机时，Q4_0 prefill 的真实 perf 用例（4096 个输出、k=14336、512 token）建不出内核：当时的内核把全部激活常驻 VTCM，f32 行 28 MiB 加 fp16 tile 14 MiB。原版同一个用例只用 7,270,400 字节，因为它在主机上解出 m、n 两个方向的块大小（`htp_mm_hmx_solve_2d_params_core`）。
+
+现在两个内核都按同样的思路分块，只在云端的 harness 上验证过，没上设备：
+
+- 激活按行分块，VTCM 里同一时刻只有一块；每一块下面把全部权重流一遍。块大小由 `matmul.layout` / `matmul.hmx_layout` 按预算解出来（`hxl.vtcm_budget()`，8 MiB 减 llama.cpp 的 128 字节 guard），优先让块数最少，因为每多一块权重就要多过一遍 DDR。
+- 512 token、k=14336 的布局：HMX 是 4 块、每块 4 个行 tile（128 行）、每个 HMX job 1 个列 tile，f16 / Q4_0 / Q8_0 分别约 6.4 / 6.4 / 7.0 MiB；f32 是 4 块、每块 128 行、每个任务 1 行权重，约 7.8 MiB。token 再多只是块数变多，VTCM 不变。
+- HMX 内核不再常驻 f32 行：一块的激活按列切片经两个小槽（各约 128 KiB）进来，线程组边搬边转成 fp16 tile。
+- decode（1 到 8 token）的布局没变（1 块，每个 job 2 个列 tile），Q8_0 的 decode 之前也超预算（9.1 MiB），现在 7.6 MiB。
+
+接进 llama.cpp 时内核的参数表没变（`Wt`、`X`、`Y`），形状仍然在生成时定死。重测时除了正确性，要记下原版同用例的 `vtcm` 和 `usec`，块数是我们这边和原版最可能不同的地方。
 
 ## 2026-12-11 仓库里改了什么
 

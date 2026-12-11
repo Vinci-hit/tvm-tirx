@@ -103,13 +103,7 @@ def _rows(ne):
 
 # ---------------------------------------------------------------------------- the cases
 
-_MM_X = "activations: all m x k rows (x_rows f32 + act fp16 tiles) stay in VTCM"
-_MM_F32_X = "activations: all m x k rows (x) stay in VTCM"
 _FA_Q = "per-head state: all nq query rows (q_rows, q_tiles, o_acc, mask slots) stay in VTCM"
-_MM_W = (
-    "weights: each chunk of 64 output columns spans all of k (3 q8_0 slots + 2 fp16 "
-    "dequant buffers of 64 x k)"
-)
 _ROW = "a whole row per slot (x and y, per worker): no column chunks for long rows"
 
 
@@ -119,6 +113,9 @@ def _cases():
 
     # MUL_MAT 4096 x 14336 at bs 1..512 (test_mul_mat(type_a, F32, 4096, bs, 14336)).
     # ggml m = 4096 outputs, n = bs tokens; the kernels take (tokens, outputs, k).
+    # These were over budget while all of the activations stayed in VTCM (q4_0 at
+    # bs=512 asked for 49,960,960 bytes on the device, 2026-12-11); the kernels now
+    # hold one block of activation rows at a time (matmul.layout / hmx_layout).
     for bs in (1, 2, 3, 4, 5, 8, 512):
         add(
             Case(
@@ -127,7 +124,6 @@ def _cases():
                 "f32 x f32",
                 None,
                 lambda bs=bs: matmul.make_kernel(bs, 4096, 14336),
-                _MM_F32_X,
             )
         )
         for w in ("f16", "q4_0", "q8_0"):
@@ -138,7 +134,6 @@ def _cases():
                     f"{w} x f32 (hmx)",
                     None,
                     lambda bs=bs, w=w: matmul.make_hmx_kernel(bs, 4096, 14336, weights=w),
-                    _MM_X if bs == 512 else _MM_W,
                 )
             )
     # LoRA at prefill: test_mul_mat(F16, F32, 2048, 512, k).
@@ -161,7 +156,6 @@ def _cases():
                     "f16 x f32 (hmx)",
                     None,
                     lambda k=k: matmul.make_hmx_kernel(512, 2048, k),
-                    _MM_X,
                 )
             )
     add(
@@ -635,7 +629,8 @@ def measure(case: Case) -> Measure:
     )
 
 
-#: The cases over budget, from ``--over-ids`` on 2026-12-11 (main b32c94f): the to-do list.
+#: The cases over budget, from ``--over-ids``: the to-do list.  2026-12-11, main b32c94f:
+#: 30 cases; the 18 MUL_MAT ones left the list when the matmuls went to activation blocks.
 _OVER_IDS = {
     "FLASH_ATTN_EXT-hs=128kv=4096nb=4096mask-f16kv",
     "FLASH_ATTN_EXT-hs=128kv=65536nb=4096mask-f16kv",
@@ -645,16 +640,6 @@ _OVER_IDS = {
     "FLASH_ATTN_EXT-hs=512kv=65536nb=4096mask-f16kv",
     "FLASH_ATTN_EXT-hs=64kv=4096nb=4096mask-f16kv",
     "FLASH_ATTN_EXT-hs=64kv=65536nb=4096mask-f16kv",
-    "MUL_MAT-m=4096n=1k=14336-q8_0xf32(hmx)",
-    "MUL_MAT-m=4096n=2k=14336-q8_0xf32(hmx)",
-    "MUL_MAT-m=4096n=3k=14336-q8_0xf32(hmx)",
-    "MUL_MAT-m=4096n=4k=14336-q8_0xf32(hmx)",
-    "MUL_MAT-m=4096n=512k=14336-f16xf32(hmx)",
-    "MUL_MAT-m=4096n=512k=14336-f32xf32",
-    "MUL_MAT-m=4096n=512k=14336-q4_0xf32(hmx)",
-    "MUL_MAT-m=4096n=512k=14336-q8_0xf32(hmx)",
-    "MUL_MAT-m=4096n=5k=14336-q8_0xf32(hmx)",
-    "MUL_MAT-m=4096n=8k=14336-q8_0xf32(hmx)",
     "SOFT_MAX-[131072,16]-f32",
     "SOFT_MAX-[131072,1]-f32",
     "SOFT_MAX-[131072,4]-f32",
@@ -701,10 +686,20 @@ def test_case_ids_are_unique():
 
 
 def test_overflow_names_the_largest_buffer():
-    with pytest.raises(hxl.VTCMOverflowError, match=r"largest: x_rows \d+") as err:
-        matmul.make_hmx_kernel(512, 4096, 14336, weights="q4_0")
-    # The number the device run printed on 2026-12-11.
-    assert err.value.session.vtcm_bytes() == 49960960
+    with pytest.raises(hxl.VTCMOverflowError, match=r"largest: x \(x6\) \d+") as err:
+        softmax.make_kernel(1, 524288)
+    session = err.value.session
+    assert session.vtcm_bytes() > VTCM_BYTES
+    assert [name for name, _ in session.vtcm_report()] == ["x (x6)", "y (x6)"]
+
+
+@pytest.mark.parametrize("weights", ["f16", "q4_0", "q8_0"])
+def test_mul_mat_vtcm_does_not_grow_with_the_tokens(weights):
+    # The prefill case that did not start on the device, and eight times its tokens.
+    for tokens in (512, 4096):
+        plan = matmul.hmx_layout(tokens, 4096, 14336, weights=weights)
+        assert plan.vtcm <= VTCM_BYTES and plan.m_tiles * 32 < tokens
+    assert matmul.layout(4096, 4096, 14336).vtcm <= VTCM_BYTES
 
 
 def _mib(n):
