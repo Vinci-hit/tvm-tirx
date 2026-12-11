@@ -630,7 +630,7 @@ def measure(case: Case) -> Measure:
 
 
 #: The cases over budget, from ``--over-ids``: the to-do list.  2026-12-11, main b32c94f:
-#: 30 cases; the 18 MUL_MAT ones left the list when the matmuls went to activation blocks.
+#: 30 cases; the 10 MUL_MAT ones left the list when the matmuls went to activation blocks.
 _OVER_IDS = {
     "FLASH_ATTN_EXT-hs=128kv=4096nb=4096mask-f16kv",
     "FLASH_ATTN_EXT-hs=128kv=65536nb=4096mask-f16kv",
