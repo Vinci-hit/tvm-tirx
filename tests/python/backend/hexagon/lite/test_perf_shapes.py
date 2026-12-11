@@ -1,0 +1,737 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Every hexagon-lite kernel at the shapes llama.cpp measures, against the VTCM budget.
+
+The shapes are the perf cases of ``make_test_cases_perf()`` in
+``tests/test-backend-ops.cpp`` of ggml-org/llama.cpp at commit
+:data:`LLAMA_CPP_COMMIT` (``test-backend-ops perf``).  Each case builds the
+kernel the way a device branch would call it and checks that the kernel's
+VTCM fits ``qcom/sm8750`` (8 MiB).  Nothing runs: only the trace, which is
+where ``@hxl.kernel`` refuses a kernel that asks for more VTCM than the chip has.
+
+Three kinds of case:
+
+* ``FITS``: the kernel builds and fits.
+* ``OVER``: the kernel asks for more than 8 MiB.  Marked ``xfail(strict=True)``
+  with what is resident that should be streamed, so the suite stays green and
+  this list is the to-do list; a kernel that is fixed turns its case XPASS,
+  which fails the suite until the mark is removed.
+* ``CANNOT``: the kernel cannot express the case at all (a type, a layout or
+  a mode it lacks).  Skipped with the reason.
+
+A perf case of an op that has no hexagon-lite kernel is not listed.  Ops with
+a kernel but no perf case are in :data:`NO_PERF_CASE`.  Run this file as a
+script for the table: ``python tests/python/backend/hexagon/lite/test_perf_shapes.py``.
+"""
+
+import dataclasses
+import re
+import sys
+from collections.abc import Callable
+
+import pytest
+
+import tvm_tirx.backend.hexagon.lite as hxl
+from tvm_tirx.backend.hexagon.kernels import (
+    concat,
+    cpy,
+    cumsum,
+    elementwise,
+    flash_attn,
+    get_rows,
+    glu,
+    hadamard,
+    matmul,
+    norm,
+    reduce,
+    roll,
+    rope,
+    softmax,
+    tri,
+)
+
+#: ggml-org/llama.cpp master on 2026-12-11; ``make_test_cases_perf()`` starts at line 16872.
+LLAMA_CPP_COMMIT = "0a78c1a33c0ad28446f8ae33df7dde43aa2d6901"
+
+#: ``qcom/sm8750`` (Snapdragon 8 Elite, v79) has 8 MiB; ggml-hexagon keeps a
+#: 128-byte guard at the end (``htp_vtcm_usable_size``), so a kernel gets this much.
+VTCM_BYTES = 8 * 1024 * 1024 - 128
+
+F32, F16 = "float32", "float16"
+
+FITS, OVER, CANNOT = "fits", "over", "cannot"
+
+
+@dataclasses.dataclass
+class Case:
+    """One perf case: ``op`` and ``ne`` as test-backend-ops prints them."""
+
+    op: str
+    ne: str
+    dtype: str
+    expect: str
+    build: Callable | None = None
+    #: OVER: what is resident that should be streamed.  CANNOT: what is missing.
+    why: str = ""
+
+    @property
+    def id(self):
+        return f"{self.op}-{self.ne}-{self.dtype}".replace(" ", "")
+
+
+def _rows(ne):
+    """Rows of a contiguous ggml tensor: the product of ne[1:]."""
+    n = 1
+    for d in ne[1:]:
+        n *= d
+    return n
+
+
+# ---------------------------------------------------------------------------- the cases
+
+_MM_X = "activations: all m x k rows (x_rows f32 + act fp16 tiles) stay in VTCM"
+_MM_F32_X = "activations: all m x k rows (x) stay in VTCM"
+_FA_Q = "per-head state: all nq query rows (q_rows, q_tiles, o_acc, mask slots) stay in VTCM"
+_MM_W = (
+    "weights: each chunk of 64 output columns spans all of k (3 q8_0 slots + 2 fp16 "
+    "dequant buffers of 64 x k)"
+)
+_ROW = "a whole row per slot (x and y, per worker): no column chunks for long rows"
+
+
+def _cases():
+    cases = []
+    add = cases.append
+
+    # MUL_MAT 4096 x 14336 at bs 1..512 (test_mul_mat(type_a, F32, 4096, bs, 14336)).
+    # ggml m = 4096 outputs, n = bs tokens; the kernels take (tokens, outputs, k).
+    for bs in (1, 2, 3, 4, 5, 8, 512):
+        add(
+            Case(
+                "MUL_MAT",
+                f"m=4096 n={bs} k=14336",
+                "f32 x f32",
+                None,
+                lambda bs=bs: matmul.make_kernel(bs, 4096, 14336),
+                _MM_F32_X,
+            )
+        )
+        for w in ("f16", "q4_0", "q8_0"):
+            add(
+                Case(
+                    "MUL_MAT",
+                    f"m=4096 n={bs} k=14336",
+                    f"{w} x f32 (hmx)",
+                    None,
+                    lambda bs=bs, w=w: matmul.make_hmx_kernel(bs, 4096, 14336, weights=w),
+                    _MM_X if bs == 512 else _MM_W,
+                )
+            )
+    # LoRA at prefill: test_mul_mat(F16, F32, 2048, 512, k).
+    for k in (16, 32, 48, 64):
+        if k % 32:
+            add(
+                Case(
+                    "MUL_MAT",
+                    f"m=2048 n=512 k={k}",
+                    "f16 x f32 (hmx)",
+                    CANNOT,
+                    why="k must be a multiple of 32 (no k padding)",
+                )
+            )
+        else:
+            add(
+                Case(
+                    "MUL_MAT",
+                    f"m=2048 n=512 k={k}",
+                    "f16 x f32 (hmx)",
+                    None,
+                    lambda k=k: matmul.make_hmx_kernel(512, 2048, k),
+                    _MM_X,
+                )
+            )
+    add(
+        Case(
+            "MUL_MAT",
+            "m=16416 n=1 k=128 bs=[8,1] nr=[4,1] perm",
+            "f16 x f32",
+            CANNOT,
+            why="batched and broadcast operands: the kernels are one 2-D product",
+        )
+    )
+
+    # FLASH_ATTN_EXT, f16 K/V, one head of each case (the kernel is one head).
+    for kv in (4096, 65536):
+        for hs in (64, 128, 256, 512):
+            for nb in (1, 4096):
+                add(
+                    Case(
+                        "FLASH_ATTN_EXT",
+                        f"hs={hs} kv={kv} nb={nb} mask",
+                        "f16 kv",
+                        None,
+                        lambda hs=hs, kv=kv, nb=nb: flash_attn.make_kernel(
+                            nb, kv, hs, scale=hs**-0.5, mask=True
+                        ),
+                        _FA_Q,
+                    )
+                )
+    for kv in (4096, 16384, 65536, 131072):
+        for nb in (1, 512):
+            if nb == 1 and kv in (4096, 65536):
+                continue  # the same head as in the grid above
+            add(
+                Case(
+                    "FLASH_ATTN_EXT",
+                    f"hs=256 kv={kv} nb={nb} mask",
+                    "f16 kv",
+                    None,
+                    lambda kv=kv, nb=nb: flash_attn.make_kernel(
+                        nb, kv, 256, scale=256**-0.5, mask=True
+                    ),
+                    _FA_Q,
+                )
+            )
+    add(
+        Case(
+            "FLASH_ATTN_EXT",
+            "hs=256 kv=20000 nb=512",
+            "f16 kv",
+            CANNOT,
+            why="kv must be a multiple of the 64-row block (no tail block)",
+        )
+    )
+    add(
+        Case(
+            "FLASH_ATTN_EXT",
+            "hs=72/40/80 kv=5776/4096 (vision)",
+            "f16 kv",
+            CANNOT,
+            why="head size must be a multiple of 64",
+        )
+    )
+    add(
+        Case(
+            "FLASH_ATTN_EXT",
+            "hsk=576 hsv=512 (MLA)",
+            "f16 kv",
+            CANNOT,
+            why="one head size for K and V",
+        )
+    )
+    add(
+        Case(
+            "FLASH_ATTN_EXT", "q8_0 / q4_0 / bf16 / f8 K,V", "-", CANNOT, why="K and V are f16 only"
+        )
+    )
+
+    # GLU: SWIGLU at a 27B FFN width, fused [gate|up] and split.
+    for dt, name in ((F32, "f32"), (F16, "f16")):
+        for n in (512, 2048):
+            add(
+                Case(
+                    "GLU swiglu",
+                    f"[2*17408, {n}]",
+                    name,
+                    None,
+                    lambda dt=dt, n=n: glu.make_kernel("swiglu", n, 17408, dtype=dt, halves=True),
+                    _ROW,
+                )
+            )
+            add(
+                Case(
+                    "GLU swiglu split",
+                    f"[17408, {n}]",
+                    name,
+                    None,
+                    lambda dt=dt, n=n: glu.make_kernel("swiglu", n, 17408, dtype=dt),
+                    _ROW,
+                )
+            )
+    add(Case("GLU swiglu", "[2*17408, n]", "bf16", CANNOT, why="no bf16"))
+
+    # UNARY: LEAKY_RELU at FFN width.
+    for n in (512, 2048):
+        add(
+            Case(
+                "LEAKY_RELU",
+                f"[17408, {n}]",
+                "f32",
+                None,
+                lambda n=n: elementwise.make_unary("leaky_relu", n, 17408, params=(0.1,)),
+                _ROW,
+            )
+        )
+
+    # ADD with a broadcast row.
+    add(
+        Case(
+            "ADD",
+            "[4096, 1] + [4096, 1]",
+            "f32",
+            None,
+            lambda: elementwise.make_binary("add", 1, 4096),
+        )
+    )
+    add(
+        Case(
+            "ADD",
+            "[4096, 512] + [4096, 1]",
+            "f32",
+            None,
+            lambda: elementwise.make_binary("add", 512, 4096, broadcast=True),
+        )
+    )
+
+    # RMS_NORM (no weight) and L2_NORM.
+    for n in (1, 512):
+        for ne in ((4096, n), (128, 32 * n)):
+            add(
+                Case(
+                    "RMS_NORM",
+                    f"[{ne[0]}, {ne[1]}]",
+                    "f32",
+                    None,
+                    lambda ne=ne: norm.make_kernel(ne[1], ne[0], kind="rms_norm", weight=None),
+                    _ROW,
+                )
+            )
+    add(Case("RMS_NORM", "[4096, n]", "bf16", CANNOT, why="no bf16"))
+    add(
+        Case(
+            "RMS_NORM_MUL_ROPE",
+            "fused",
+            "f32",
+            CANNOT,
+            why="no fused norm + rope kernel (norm and rope are separate)",
+        )
+    )
+    for n in (128, 256):
+        add(
+            Case(
+                "L2_NORM",
+                f"[{n}, 16, 16]",
+                "f32",
+                None,
+                lambda n=n: norm.make_kernel(256, n, kind="l2_norm", weight=None, eps=1e-12),
+            )
+        )
+    add(
+        Case(
+            "L2_NORM batch",
+            "[n, 16, 16] x2/x4 strided",
+            "f32",
+            CANNOT,
+            why="strided views: the kernel takes contiguous rows",
+        )
+    )
+
+    # SOFT_MAX without a mask.
+    for ne in (
+        (4096, 4096, 5),
+        (12888, 256, 5),
+        (77, 4096, 5),
+        (1024, 1024, 10),
+        (77, 1024, 10),
+        (256, 256, 20),
+        (64, 64, 20),
+        (77, 64, 20),
+        (16, 65537, 1),
+    ):
+        add(
+            Case(
+                "SOFT_MAX",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne: softmax.make_kernel(_rows(ne), ne[0]),
+                _ROW,
+            )
+        )
+    for col in (8192, 16384, 32768, 65536, 131072, 262144, 524288):
+        for rows in (1, 4, 16):
+            add(
+                Case(
+                    "SOFT_MAX",
+                    f"[{col}, {rows}]",
+                    "f32",
+                    None,
+                    lambda col=col, rows=rows: softmax.make_kernel(rows, col),
+                    _ROW,
+                )
+            )
+
+    # Reductions.
+    for ne in ((32, 10), (1024, 10), (32000, 512)):
+        add(
+            Case(
+                "ARGMAX",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne: reduce.make_kernel(ne[1], ne[0], kind="argmax"),
+            )
+        )
+    for ne in ((8192, 1), (8192, 8192), (128, 8192)):
+        add(
+            Case(
+                "SUM_ROWS",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne: reduce.make_kernel(ne[1], ne[0], kind="sum"),
+            )
+        )
+        add(
+            Case(
+                "SUM",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne: reduce.make_flat(ne[0] * ne[1], kind="sum"),
+            )
+        )
+    add(Case("MEAN", "[256, 256, 3] ...", "f32", CANNOT, why="no mean in the reduction table"))
+    for ne in ((128, 128, 4, 4), (2048, 16, 5, 4), (20000, 10, 4, 1)):
+        add(
+            Case(
+                "CUMSUM",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne: cumsum.make_kernel(_rows(ne), ne[0]),
+            )
+        )
+
+    # TRI.
+    add(
+        Case(
+            "TRI lower",
+            "[256, 256, 4, 4]",
+            "f32",
+            None,
+            lambda: tri.make_kernel("lower", 256 * 16, 256, height=256),
+        )
+    )
+    add(
+        Case(
+            "TRI upper_diag",
+            "[1024, 1024, 8, 4]",
+            "f32",
+            None,
+            lambda: tri.make_kernel("upper_diag", 1024 * 32, 1024, height=1024),
+        )
+    )
+
+    # ROPE, forward, f32, no freq factors.  ne = [d, heads, tokens].
+    for ne, mode in (
+        ((128, 32, 512), "normal"),
+        ((128, 64, 512), "normal"),
+        ((64, 8, 512), "neox"),
+        ((256, 8, 512), "neox"),
+    ):
+        add(
+            Case(
+                f"ROPE {mode}",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne, mode=mode: rope.make_kernel(ne[2], ne[1], ne[0], mode=mode),
+            )
+        )
+    add(
+        Case(
+            "ROPE",
+            "[80, 32, 512] n_dims=20; [512, 8, 512] n_dims=128",
+            "f32",
+            CANNOT,
+            why="partial rotation (n_dims < head size)",
+        )
+    )
+    add(Case("ROPE", "mrope / imrope / vision", "f32", CANNOT, why="normal and neox only"))
+    add(Case("ROPE", "f16 / bf16; backward", "-", CANNOT, why="f32 forward only"))
+
+    # GET_ROWS: embedding lookups.
+    for r in (1, 2048):
+        add(
+            Case(
+                "GET_ROWS",
+                f"[2560, 65536] r={r}",
+                "f16 -> f32",
+                None,
+                lambda r=r: get_rows.make_kernel(65536, r, 2560, dtype=F16, out_dtype=F32),
+            )
+        )
+    add(Case("GET_ROWS", "[160, 2000000] r=16/32768", "f8_e4m3", CANNOT, why="no f8"))
+
+    # ROLL.
+    for ne in ((42, 512, 1, 1), (380, 512, 1, 1)):
+        add(
+            Case(
+                "ROLL",
+                f"{list(ne)} shift=4",
+                "f32",
+                None,
+                lambda ne=ne: roll.make_ggml_kernel(list(ne), (4, 0, 0, 0)),
+            )
+        )
+
+    # CONCAT, contiguous operands.
+    for dt, name in ((F32, "f32"), (F16, "f16")):
+        shapes = [((ne0, 8, 256, 1), 256, 2) for ne0 in (64, 1024, 4096, 16384)]
+        shapes += [((2050, 8, 256, 1), 256, 2), ((1024, 8, 2048, 1), 2048, 2)]
+        shapes += [((ne0, 8, 256, 1), 256, 0) for ne0 in (64, 1024, 4096, 16384)]
+        shapes += [((2050, 8, 256, 1), 255, 0)]
+        if dt == F32:
+            shapes += [((32, 18, 2, ne3), 5, 2) for ne3 in (1, 128, 1024)]
+            shapes += [((64, 36, 2, 128), 5, 2)]
+        for ne_a, nb, dim in shapes:
+            ne_b = list(ne_a)
+            ne_b[dim] = nb
+
+            def build(ne_a=ne_a, ne_b=ne_b, dim=dim, dt=dt):
+                a, b, axis = concat.ggml_view(list(ne_a), ne_b, dim)
+                return concat.make_kernel(a, b, axis, dtype=dt)
+
+            add(Case("CONCAT", f"{list(ne_a)} + {nb} dim={dim}", name, None, build))
+    add(
+        Case(
+            "CONCAT",
+            "[3, ch, 1, 1] v=16 (GDN); [3, 8192, 4, 1] v=1",
+            "f32",
+            CANNOT,
+            why="non-contiguous operand views",
+        )
+    )
+    add(Case("CONCAT", "[512, 1, 2, 1024] + 5 dim=2", "q8_0", CANNOT, why="no q8_0"))
+
+    # CPY.
+    add(
+        Case(
+            "CPY",
+            "[512, 3072]",
+            "f32 -> f16",
+            None,
+            lambda: cpy.make_kernel(3072, 512, dtype=F32, out_dtype=F16),
+        )
+    )
+    for dt, name in ((F32, "f32"), (F16, "f16")):
+        add(
+            Case(
+                "CPY transpose",
+                "[786432, 256] perm=[1,0,2,3]",
+                name,
+                None,
+                lambda dt=dt: cpy.make_transposed(256, 768 * 1024, dtype=dt),
+            )
+        )
+        add(
+            Case(
+                "CPY transpose",
+                "[786432, 256] src transposed",
+                name,
+                None,
+                lambda dt=dt: cpy.make_transposed(256, 768 * 1024, dtype=dt),
+            )
+        )
+    add(
+        Case(
+            "CPY",
+            "[8192|3072, 512, 2] perm=[0,2,1,3]",
+            "f32",
+            CANNOT,
+            why="3-D permutation: the kernels are a 2-D copy or a 2-D transpose",
+        )
+    )
+    add(
+        Case(
+            "CPY transpose",
+            "[768, 1024, 256] perm=[1,0,2,3] / src transposed",
+            "f16",
+            CANNOT,
+            why="a batch of 256 transposes: make_transposed is one 2-D transpose",
+        )
+    )
+    add(Case("CPY", "bf16; f32 <-> q4_0", "-", CANNOT, why="no bf16, no q4_0 conversion"))
+
+    # HADAMARD (MUL_MAT with the hadamard hint): rows = n, size = k.
+    for dt, name in ((F32, "f32"), (F16, "f16")):
+        sizes = [
+            (128, 1),
+            (64, 1),
+            (256, 1),
+            (128, 32),
+            (64, 2048),
+            (128, 2048),
+            (256, 2048),
+            (512, 2048),
+        ]
+        if dt == F16:
+            sizes += [(1024, 2048), (4096, 2048), (8192, 2048)]
+        for size, n in sizes:
+            add(
+                Case(
+                    "HADAMARD",
+                    f"k={size} n={n}",
+                    name,
+                    None,
+                    lambda size=size, n=n, dt=dt: hadamard.make_kernel(n, size, dtype=dt),
+                )
+            )
+    return cases
+
+
+#: Ops with a hexagon-lite kernel and no case in ``make_test_cases_perf()``.
+NO_PERF_CASE = {
+    "SET_ROWS": "no perf case",
+    "PAD": "only PAD_REFLECT_1D (reflect mode, which the kernel lacks)",
+    "FILL": "no perf case",
+    "REPEAT": "no perf case",
+    "NORM": "only GROUP_NORM (not in the norm table)",
+    "UNARY": "only LEAKY_RELU; the other 20 unary ops have no perf case",
+    "GLU": "only SWIGLU",
+    "SUB / MUL / DIV": "only ADD",
+}
+
+
+# ---------------------------------------------------------------------------- measuring
+
+_NEEDS = re.compile(r"needs (\d+) bytes of VTCM")
+
+
+@dataclasses.dataclass
+class Measure:
+    bytes: int | None
+    fits: bool | None
+    largest: list
+    error: str = ""
+
+
+def measure(case: Case) -> Measure:
+    """Build the case's kernel; its VTCM bytes, whether they fit, the largest buffers."""
+    if case.build is None:
+        return Measure(None, None, [])
+    try:
+        kernel = case.build()
+    except hxl.VTCMOverflowError as err:
+        return Measure(err.session.vtcm_bytes(), False, err.session.vtcm_report(top=3))
+    session = kernel.session
+    return Measure(
+        session.vtcm_bytes(), session.vtcm_bytes() <= VTCM_BYTES, session.vtcm_report(top=3)
+    )
+
+
+#: The cases over budget, from ``--over-ids`` on 2026-12-11 (main b32c94f): the to-do list.
+_OVER_IDS = {
+    "FLASH_ATTN_EXT-hs=128kv=4096nb=4096mask-f16kv",
+    "FLASH_ATTN_EXT-hs=128kv=65536nb=4096mask-f16kv",
+    "FLASH_ATTN_EXT-hs=256kv=4096nb=4096mask-f16kv",
+    "FLASH_ATTN_EXT-hs=256kv=65536nb=4096mask-f16kv",
+    "FLASH_ATTN_EXT-hs=512kv=4096nb=4096mask-f16kv",
+    "FLASH_ATTN_EXT-hs=512kv=65536nb=4096mask-f16kv",
+    "FLASH_ATTN_EXT-hs=64kv=4096nb=4096mask-f16kv",
+    "FLASH_ATTN_EXT-hs=64kv=65536nb=4096mask-f16kv",
+    "MUL_MAT-m=4096n=1k=14336-q8_0xf32(hmx)",
+    "MUL_MAT-m=4096n=2k=14336-q8_0xf32(hmx)",
+    "MUL_MAT-m=4096n=3k=14336-q8_0xf32(hmx)",
+    "MUL_MAT-m=4096n=4k=14336-q8_0xf32(hmx)",
+    "MUL_MAT-m=4096n=512k=14336-f16xf32(hmx)",
+    "MUL_MAT-m=4096n=512k=14336-f32xf32",
+    "MUL_MAT-m=4096n=512k=14336-q4_0xf32(hmx)",
+    "MUL_MAT-m=4096n=512k=14336-q8_0xf32(hmx)",
+    "MUL_MAT-m=4096n=5k=14336-q8_0xf32(hmx)",
+    "MUL_MAT-m=4096n=8k=14336-q8_0xf32(hmx)",
+    "SOFT_MAX-[131072,16]-f32",
+    "SOFT_MAX-[131072,1]-f32",
+    "SOFT_MAX-[131072,4]-f32",
+    "SOFT_MAX-[262144,16]-f32",
+    "SOFT_MAX-[262144,1]-f32",
+    "SOFT_MAX-[262144,4]-f32",
+    "SOFT_MAX-[524288,16]-f32",
+    "SOFT_MAX-[524288,1]-f32",
+    "SOFT_MAX-[524288,4]-f32",
+    "SOFT_MAX-[65536,16]-f32",
+    "SOFT_MAX-[65536,1]-f32",
+    "SOFT_MAX-[65536,4]-f32",
+}
+
+CASES = _cases()
+for _case in CASES:
+    if _case.expect is None:
+        _case.expect = OVER if _case.id in _OVER_IDS else FITS
+
+
+def _param(case: Case):
+    marks = []
+    if case.expect == OVER:
+        marks.append(
+            pytest.mark.xfail(
+                raises=hxl.VTCMOverflowError, strict=True, reason=f"over 8 MiB of VTCM: {case.why}"
+            )
+        )
+    elif case.expect == CANNOT:
+        marks.append(pytest.mark.skip(reason=f"the kernel cannot express it: {case.why}"))
+    return pytest.param(case, id=case.id, marks=marks)
+
+
+@pytest.mark.parametrize("case", [_param(c) for c in CASES])
+def test_perf_shape_fits_vtcm(case):
+    kernel = case.build()
+    assert kernel.session.vtcm_bytes() <= VTCM_BYTES
+
+
+def test_case_ids_are_unique():
+    ids = [c.id for c in CASES]
+    assert len(ids) == len(set(ids))
+    assert _OVER_IDS <= set(ids), _OVER_IDS - set(ids)
+
+
+def test_overflow_names_the_largest_buffer():
+    with pytest.raises(hxl.VTCMOverflowError, match=r"largest: x_rows \d+") as err:
+        matmul.make_hmx_kernel(512, 4096, 14336, weights="q4_0")
+    # The number the device run printed on 2026-12-11.
+    assert err.value.session.vtcm_bytes() == 49960960
+
+
+def _mib(n):
+    return f"{n / 2**20:.2f}"
+
+
+def table(cases=None) -> str:
+    """The markdown table of every case (builds each kernel)."""
+    lines = [
+        "| op | ne | type | VTCM MiB | fits | largest buffers / reason |",
+        "|---|---|---|---|---|---|",
+    ]
+    for case in cases or CASES:
+        m = measure(case)
+        if m.bytes is None:
+            lines.append(f"| {case.op} | {case.ne} | {case.dtype} | - | cannot | {case.why} |")
+            continue
+        largest = ", ".join(f"{name} {_mib(n)}" for name, n in m.largest)
+        verdict = "yes" if m.fits else "**no**"
+        lines.append(
+            f"| {case.op} | {case.ne} | {case.dtype} | {_mib(m.bytes)} | {verdict} | {largest} |"
+        )
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    if "--over-ids" in sys.argv:
+        print(sorted(c.id for c in CASES if c.build is not None and measure(c).fits is False))
+    else:
+        print(table())
