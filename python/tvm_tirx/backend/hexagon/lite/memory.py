@@ -389,12 +389,16 @@ def vtcm(
     if context is None:
         raise RuntimeError("hxl.vtcm is only valid inside an @hxl.kernel body")
     shared = session is None or session.workers == 1
+    record = (name or "vtcm", nbytes, shared)
     if session is None:
         context.vtcm_shared += nbytes
+        context.vtcm_buffers.append(record)
     elif session.workers > 1:
         session.vtcm_private += nbytes
+        session.vtcm_buffers.append(record)
     else:
         session.vtcm_shared += nbytes
+        session.vtcm_buffers.append(record)
     ty = I.Tensor(shape, dtype, scope=VTCM, align=align or -1)
     tensor = I.bind_(I.alloc_tensor(ty_args=[ty]), name=name)
     if shared:

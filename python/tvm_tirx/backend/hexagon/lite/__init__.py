@@ -65,7 +65,17 @@ from tvm_tirx.script import tirx as _T
 
 from . import idioms
 from .contract import ContractError, check_contract, inspect_contract
-from .entry import Kernel, barrier, device_entry, kernel, leader, num_workers, parallel, worker_id
+from .entry import (
+    Kernel,
+    VTCMOverflowError,
+    barrier,
+    device_entry,
+    kernel,
+    leader,
+    num_workers,
+    parallel,
+    worker_id,
+)
 from .memory import Rows, VBuf, dma, hmx_tiles, local, rows, vtcm
 from .pipeline import Stage, copies, stage, stream
 
@@ -85,6 +95,7 @@ __all__ = [
     "Rows",
     "Stage",
     "VBuf",
+    "VTCMOverflowError",
     "barrier",
     "check_contract",
     "copies",

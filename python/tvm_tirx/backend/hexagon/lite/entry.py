@@ -54,6 +54,14 @@ def current(required: bool = True) -> Session | None:
     return session
 
 
+class VTCMOverflowError(ValueError):
+    """A kernel asks for more VTCM than its target has; ``session`` has the buffers."""
+
+    def __init__(self, message: str, session: Session):
+        super().__init__(message)
+        self.session = session
+
+
 class Session:
     """Trace-time state of the device region of one ``@hxl.kernel``."""
 
@@ -67,9 +75,25 @@ class Session:
         #: VTCM bytes of buffers shared by the team, and per worker.
         self.vtcm_shared = 0
         self.vtcm_private = 0
+        #: Every VTCM buffer of the kernel: ``(name, bytes, shared)``; a buffer
+        #: that is not shared is one per worker.
+        self.vtcm_buffers = []
 
     def vtcm_bytes(self) -> int:
         return self.vtcm_shared + self.workers * self.vtcm_private
+
+    def vtcm_report(self, top: int | None = None) -> list[tuple[str, int]]:
+        """The VTCM buffers, largest first: ``(name, total bytes)``.
+
+        A per-worker buffer counts once for each worker and is named
+        ``name (x workers)``.
+        """
+        rows = [
+            (name if shared else f"{name} (x{self.workers})", n if shared else n * self.workers)
+            for name, n, shared in self.vtcm_buffers
+        ]
+        rows.sort(key=lambda row: -row[1])
+        return rows if top is None else rows[:top]
 
 
 class Kernel:
@@ -130,6 +154,8 @@ class _TraceContext:
         self.vtcm_shared = 0
         #: The VTCM tensors every worker sees (allocated before the entry).
         self.shared_tensors = []
+        #: ``(name, bytes, shared)`` of the buffers allocated before the entry.
+        self.vtcm_buffers = []
 
 
 class _DeviceEntry:
@@ -151,6 +177,7 @@ class _DeviceEntry:
         capacity = int(target.attrs.get("vtcm-capacity", 0) or 0)
         self.session = Session(context.name, workers, capacity)
         self.session.vtcm_shared = context.vtcm_shared
+        self.session.vtcm_buffers = list(context.vtcm_buffers)
         self.frame = None
         if workers > 1:
             self.frame = I.parallel_launch()
@@ -269,10 +296,12 @@ def kernel(*, target: str = DEFAULT_TARGET, check_ir: bool = True, operands: dic
         if function_loc is not None:
             func = func.with_body(func.body, loc=function_loc)
         if session.vtcm_capacity and session.vtcm_bytes() > session.vtcm_capacity:
-            raise ValueError(
+            largest = ", ".join(f"{name} {n}" for name, n in session.vtcm_report(top=3))
+            raise VTCMOverflowError(
                 f"{fn.__name__} needs {session.vtcm_bytes()} bytes of VTCM "
                 f"({session.vtcm_shared} shared + {session.workers} x {session.vtcm_private} "
-                f"per worker); {target} has {session.vtcm_capacity}"
+                f"per worker); {target} has {session.vtcm_capacity}; largest: {largest}",
+                session,
             )
         if check_ir:
             from .contract import check_contract  # pylint: disable=import-outside-toplevel
