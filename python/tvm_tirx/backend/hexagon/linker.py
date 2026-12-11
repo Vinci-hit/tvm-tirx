@@ -17,7 +17,9 @@
 """Hexagon shared-library linking and custom linker registration."""
 
 import functools
+import itertools
 import os
+import shutil
 from pathlib import Path
 
 import tvm_ffi
@@ -125,3 +127,56 @@ def has_hexagon_toolchain() -> bool:
         )
     except Exception:  # pylint: disable=broad-except
         return False
+
+
+def _object_keeper(out: Path, written: list):
+    """A ``link_shared`` that copies the objects to ``out``, numbered across calls."""
+    counter = itertools.count()
+
+    def keep_objects(so_name, objs, extra_args=None):  # pylint: disable=unused-argument
+        for obj in objs:
+            dst = out / f"tirx_{next(counter)}.o"
+            shutil.copy(getattr(obj, "value", obj), dst)
+            written.append(dst)
+        Path(so_name).write_bytes(b"")
+        return 0
+
+    return keep_objects
+
+
+def export_objects(kernels, out_dir, target="qcom/sm8750"):
+    """Compile ``kernels`` for Hexagon and keep the object files, for linking elsewhere.
+
+    For linking TIRx kernels into another DSP library (llama.cpp's
+    ``libggml-htp``) rather than loading them through TVM.  ``kernels`` maps an
+    exported name to a ``tirx.Function`` or an object with a ``.func`` (an
+    ``hxl`` kernel); all go into one IRModule, and each exports
+    ``__tvm_ffi_<name>`` (tvm-ffi's ``TVMFFISafeCallType``).
+
+    While compiling, ``tvm.contrib.hexagon.link_shared`` is replaced by a
+    function that copies the objects to ``out_dir`` instead of linking them.
+    Compilation can call it more than once; the objects are numbered across
+    calls (``tirx_0.o``, ``tirx_1.o``, ...), so a later call does not
+    overwrite an earlier one's objects.  The original linker is restored
+    afterwards.
+
+    Returns the paths of all objects written: link every one of them.
+    """
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    written = []
+    keep_objects = _object_keeper(out, written)
+
+    funcs = {
+        name: getattr(k, "func", k).with_attr("global_symbol", name).with_attr("tirx.noalias", True)
+        for name, k in kernels.items()
+    }
+    name = "tvm.contrib.hexagon.link_shared"
+    original = tvm_ffi.get_global_func(name)
+    tvm_ffi.register_global_func(name, keep_objects, override=True)
+    try:
+        tgt = tvm_tirx.target.Target(target)
+        tvm_tirx.compile(tvm_tirx.IRModule(funcs), target=tvm_tirx.target.Target(tgt, tgt))
+    finally:
+        tvm_ffi.register_global_func(name, original, override=True)
+    return written

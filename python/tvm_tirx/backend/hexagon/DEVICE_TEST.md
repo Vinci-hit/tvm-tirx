@@ -17,7 +17,7 @@
 
 # hexagon-lite 上机测试文档
 
-2026-12-08，对应 main 的 c83b829。
+2026-12-08 初版，对应 main 的 c83b829。2026-12-11 按 2026-12-10 的真机复盘更新：加了验收口径、构建部署清单和逐算子记录格式，第 3 步的结果列按复盘回填，仓库里修了复盘发现的几处问题（见“2026-12-11 仓库里改了什么”）。结果列是用户在自己机器上测得、在复盘里报告的，**没有在云端或设备上重跑**。
 
 ## 目标和范围
 
@@ -37,6 +37,51 @@
 
 不在这次范围里：argsort / top_k（没进 main）、多设备拆分、VTCM 放不下的超长行。
 
+## 验收口径（2026-12-10 复盘定的）
+
+一个用例算“TIRx 跑通”，四条都要满足：
+
+1. ggml 算子进了我们加的 TIRx 分支（形状、类型、参数、布局都精确匹配）；
+2. 分支调的是预编译的 TIRx 内核，不是原版 HTP 实现；
+3. 内核在 DSP 上跑完，经 FFI 返回 0；
+4. `test-backend-ops` 和 CPU 参考比较通过。
+
+不匹配的用例退回原版，所以 **`test-backend-ops` 整批 OK 什么也证明不了**：ADD 的 119/119 里只有匹配的那个形状是 TIRx 算的。证明分支命中只认“双证”：
+
+- **毒值**：在精确匹配门之后（或 FFI 调用返回之后）把输出写成毒值，指定用例必须 FAIL，其它用例不受影响；
+- **clean**：去掉毒值，同一个用例 OK。
+
+毒值放在 op 入口（比如 `op_cpy` 开头直接写毒值返回）只证明 handler 被调到，不证明 TIRx 内核被调到，不算。共享 helper 的毒值也不能替别的算子作证（MUL、DIV 要有自己的）。另外每个分支都要有一个**不匹配**的用例，证明它仍走原版并且通过。
+
+FARF 日志在当前设备通路上读不到，不能拿“日志里没有”当“没派发”。
+
+## 构建和部署清单
+
+每次改了内核、分支或 shim，按这个顺序做，缺一步就是在测旧产物：
+
+1. 生成内核目标文件（`export_objects`，见第 1 步），记下内核个数、`.o` 个数和 `workers`。`.o` 不止一个时全部都要链。
+2. **单独重建 DSP skel**：它是 llama.cpp 构建里一个独立的 ExternalProject，主 ninja 不会因为 `.o` 变了重链它。到 DSP 子构建目录强制重链。
+3. 看真实退出码。管道（`| tee`、`| tail`）会吃掉前面命令的失败；用 `set -o pipefail` 或单独检查 `$?`，不能只看后台任务的 exit=0。
+4. host 库和 DSP skel **成套**推到手机。只推一边会出现 host 和 DSP 版本不一致。
+5. DSP 会话报 `failed to open session 0x80000406` 时，是 skel 的加载路径不对，不是内核的问题。
+6. 记录 tvm-tirx 和 llama.cpp 的提交号（加上未提交改动的说明）、`.so` 的哈希。
+7. 测完按约定停掉手机上的测试进程和业务栈（省电），并核对状态：看有没有残留进程，不只是“没再发起新任务”。
+
+## 逐算子记录格式
+
+每个算子一行，可以审计：
+
+| 字段 | 例子 |
+| --- | --- |
+| 版本 | tvm-tirx 提交号、llama.cpp 提交号、skel 哈希 |
+| 设备 | 序列号、`hwinfo` 行 |
+| 用例 | `test-backend-ops` 打印的完整参数（`type=...,ne=[...]` 等） |
+| 内核 | 导出符号、形状、`workers` |
+| 毒值 | 放在哪（文件和函数）、该用例 FAIL 的输出 |
+| clean | 同一用例 OK 的输出 |
+| 回退 | 一个不匹配的用例，走原版并 OK |
+| 日志 | 原始日志路径 |
+
 ## 准备
 
 需要一台装了 docker 的 x86 Linux 和一部 SM8750 手机。tvm-tirx 这边生成内核的目标文件，不需要 Hexagon SDK；SDK 只用来编 llama.cpp。
@@ -51,6 +96,7 @@ git submodule update --init --recursive
 CMAKE_ARGS="-DTVM_TIRX_USE_CUDA=OFF" uv sync --no-default-groups   # 约 10 分钟，自带能生成 Hexagon 代码的 LLVM 23
 ```
 
+- **tvm-tirx 本机构建的坑**（复盘里遇到的）：GCC 9 解析不了依赖类型的成员模板调用（仓库已在 `ir_utils.cc` 加 `template` 修掉）；预编译 LLVM 静态库引用旧 libstdc++ 没有的 `std::__throw_bad_array_new_length`，要么换新一点的 GCC，要么自己补这个符号；预编译 Z3 有同样问题，可以先关掉 Z3（那样 harness 的符号检查用不了）。别装默认的开发依赖组（带 torch/CUDA，很占磁盘），用 `--no-default-groups`。
 - **要拷进 llama.cpp 的文件**（第 1 步用）：tvm-tirx 的 `src/backend/hexagon/runtime/` 下的 `.c` 和 `.h`，以及 `3rdparty/tvm-ffi/include/tvm/ffi/c_api.h` 和 `3rdparty/tvm-ffi/3rdparty/dlpack/include/dlpack/dlpack.h`。
 
 ## 第 0 步：确认芯片参数，跑一遍原版作基线
@@ -79,44 +125,26 @@ ggml-hex: HTP0 hwinfo: threads N, hvx N, hmx N, vtcm N MB
 
 内核在 tvm-tirx 这边编成 Hexagon 目标文件（`.o`），再和 runtime shim 一起链进 llama.cpp 的 `libggml-htp-v79.so`。每个内核的形状和类型在编译时就定死了，先按第 3 步挑好要测的形状。
 
-1. **生成目标文件**（tvm-tirx 机器上，不需要 SDK）。把原来的链接函数换成一个只保留 `.o` 的函数；要测的内核放进同一个 IRModule 一次编译，每个起不同的名字：
+1. **生成目标文件**（tvm-tirx 机器上，不需要 SDK）。用 `linker.export_objects`：要测的内核放进同一个 IRModule 一次编译，每个起不同的名字，目标文件留在一个目录里：
 
 ```python
-import shutil
-from pathlib import Path
-
-import tvm_ffi
-import tvm_tirx
-import tvm_tirx.backend.hexagon.linker  # 先让原来的链接函数注册，下面才能覆盖它
 from tvm_tirx.backend.hexagon.kernels import elementwise
+from tvm_tirx.backend.hexagon.linker import export_objects
 
-OUT = Path("tirx_objs")
-OUT.mkdir(exist_ok=True)
-
-def keep_objects(so_name, objs, extra_args=None):
-    for i, obj in enumerate(objs):
-        shutil.copy(getattr(obj, "value", obj), OUT / f"tirx_{i}.o")
-    Path(so_name).write_bytes(b"")
-    return 0
-
-tvm_ffi.register_global_func("tvm.contrib.hexagon.link_shared", keep_objects, override=True)
-
-kernels = {
-    "tirx_add_60x10": elementwise.make_binary("add", 60, 10),
-}
-funcs = {
-    name: k.func.with_attr("global_symbol", name).with_attr("tirx.noalias", True)
-    for name, k in kernels.items()
-}
-target = tvm_tirx.target.Target("qcom/sm8750")
-tvm_tirx.compile(tvm_tirx.IRModule(funcs), target=tvm_tirx.target.Target(target, target))
+objs = export_objects(
+    {"tirx_add_60x10": elementwise.make_binary("add", 60, 10)},
+    "tirx_objs",
+)
+print(objs)  # 全部都要链
 ```
+
+编译时链接回调可能被调不止一次。早先文档里的写法每次都从 `tirx_0.o` 编号，后一次会覆盖前一次的对象，内核符号就丢了；`export_objects` 跨回调连续编号，返回所有写出的文件。
 
 得到的几个 `.o`（32 位 Hexagon ELF）全部都要链。每个内核导出一个函数 `__tvm_ffi_<名字>`，比如 `__tvm_ffi_tirx_add_60x10`，调用约定是 tvm-ffi 的 `TVMFFISafeCallType`：`int f(void* self, const TVMFFIAny* args, int32_t num_args, TVMFFIAny* result)`，返回 0 表示成功。参数顺序和形状看 `kernel.func.script()` 的函数签名。
 
 2. **把 shim 和目标文件加进 libggml-htp**：在 `ggml/src/ggml-hexagon/htp/CMakeLists.txt` 的 `add_library(${HTP_LIB} SHARED ...)` 里加上 `tirx_hexagon_dma.c`、`tirx_hexagon_vtcm.c`、`tirx_hexagon_parallel.c`、`tirx_hexagon_hmx.c`、`tirx_hexagon_llamacpp.c` 和上一步的 `.o`，再加上它们的头文件、`c_api.h`、`dlpack.h` 所在目录。定义 `TIRX_HEXAGON_HMX_ASM`：HMX 指令只能用 SDK 的 clang 汇编，不定义的话 HMX 内核一调用就 abort。
 
-3. **在 htp 里补一段 glue 代码**。llama.cpp 里没有 tvm-ffi 运行时，内核要用的两个函数自己给：
+3. **在 htp 里补一段 glue 代码**。llama.cpp 里没有 tvm-ffi 运行时，内核报错要用的函数自己给。`__TVMBackendSetDevice` 现在由 `tirx_hexagon_llamacpp_bind` 填（2026-12-11 起）；用旧版仓库的话，按下面注释里的写法自己填：
 
 ```c
 #include <stdint.h>
@@ -131,22 +159,13 @@ void TVMFFIErrorSetRaisedFromCStrParts(const char* kind, const char** parts, int
   for (int32_t i = 0; i < n; ++i) FARF(ERROR, "tirx:   %s", parts[i] ? parts[i] : "");
 }
 
-/* 每个内核计算前都会通过这个指针调一次“设置设备”，bind 没有填它，
-   不补的话第一次调用就会跳到空指针。 */
-extern void* __TVMBackendSetDevice __attribute__((weak));
-static int tirx_set_device(int device_type, int device_id) {
-  (void)device_type;
-  (void)device_id;
-  return 0;
-}
-
-void tirx_bind(struct htp_context* ctx) {
-  tirx_hexagon_llamacpp_bind(ctx);
-  if (&__TVMBackendSetDevice != NULL) __TVMBackendSetDevice = (void*)tirx_set_device;
-}
+/* 调第一个 TIRx 内核之前一定要 bind（复盘里漏调过，DSP 报 0x600A、
+   主机报 dspqueue_read failed 0x2e）。bind 也填 __TVMBackendSetDevice：
+   每个内核计算前都通过这个指针调一次，空着就是跳空指针。 */
+void tirx_bind(struct htp_context* ctx) { tirx_hexagon_llamacpp_bind(ctx); }
 ```
 
-`tirx_hexagon_llamacpp.c` 从没编译过（它要 SDK 和 llama.cpp 的 htp 头文件）。它用到的 `htp_context` 字段（`hvx_queue`、`n_threads`、`dma[]`、`vtcm_base`、`vtcm_size`、`hmx_queue`）在 aa16847 的 `htp-ctx.h` 里都有；换了更新的 llama.cpp，可能要按新的头文件改。
+`tirx_hexagon_llamacpp.c` 在用户机器上和 llama.cpp d264076 一起编过、跑过。它用到的 `htp_context` 字段是 `hvx_queue`、`n_hvx`、`dma[]`、`vtcm_base`、`vtcm_size`、`hmx_queue`。worker 池大小用的是 `n_hvx`（HVX 上下文数，SM8750 上 6），不是 `n_threads`（全部硬件线程，8）：`hvx_queue` 只有 `n_hvx` 个槽，按 8 发会失败。仓库里有对应的主机回归 `tests/python/backend/hexagon/runtime/test_llamacpp_bind.py`（假的 htp 头文件，8 线程、6 个 HVX）。
 
 shim 出错时默认把消息写到 stderr 再 `abort()`，DSP 上看不到 stderr。编 shim 时用 `-include tirx_fail_hook.h` 带上下面两行，出错时 FARF 日志里才有原因：
 
@@ -167,6 +186,7 @@ shim 出错时默认把消息写到 stderr 再 `abort()`，DSP 上看不到 stde
 
 做法是在 htp 的算子分发里加一个分支：形状和类型正好是编译好的那个内核时调 TIRx 内核，其它情况照旧走原版；然后用 `test-backend-ops` 和 CPU 后端的结果比。它按 NMSE 判对错，阈值是每个算子自己的。
 
+0. **先挑真实用例，再写固定形状的分支。** 复盘里第 8 组就是先按方便的 5×10 写分支，结果测试里根本没有这个形状，测试 OK 全是原版算的。要确认的是到了 DSP 上的真实 `ne[]`、`nb[]`、batch 语义、参数和类型：比如一元算子 `[10,5,1,1]` 到 DSP 一元路径会被拍平成 `[50,1,1,1]`，SUM_ROWS 的输出是 `[1,5]` 不是 `[5,1]`，SWIGLU 单输入 halves 模式输入宽 10、输出宽 5。拿不准时，把 `ne`/`nb` 临时写进输出，让测试的错误分支打印出来。
 1. **挑形状**：先不加 `-p` 跑一遍 `test-backend-ops -b HTP0:0 -o ADD`，输出里每个用例都带参数（`type=...,ne=[...]`）。挑连续存储、没有广播的用例，比如 ADD 的 `ne=[10,5,4,3]`：`ne[0]` 是一行的长度，其余几维相乘是行数，对应 `make_binary("add", 60, 10)`。
 2. **接进分发**：`htp/main.c` 里 `case HTP_OP_ADD:` 那一组最后调 `op_binary(octx)`。在它前面加判断，形状和类型对上时调下面的 `tirx_call3`，返回非 0 就打日志并退回原版。`octx->ctx` 就是 `tirx_bind` 要的 `htp_context`（bind 一次就够），源张量在 `octx->src[]` 里，字段名见 `htp-ctx.h` 的 `struct htp_ops_context` 和 `struct htp_tensor`。
 
@@ -199,31 +219,62 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 ./scripts/snapdragon/run.py --target adb --devices HTP0:0 -- test-backend-ops -b HTP0:0 -o ADD -p "10,5,4,3"
 ```
 
-在分支里加一行 FARF，先确认日志里确实走到了 TIRx 分支，再看 OK / FAIL。要比快慢，把模式换成 `perf`（`test-backend-ops perf ...`），和去掉分支的原版各跑一次。
+按“验收口径”做毒值和 clean 两轮，再加一个不匹配的回退用例。FARF 读不到，不靠日志判断有没有走分支。
+
+要比快慢，等正确性验收完再做：限定 `-b HTP0`（不然日志里混着 GPUOpenCL 的行），统一形状和类型，先停掉手机上的业务负载并注意温度，解析时 MFLOPS/GFLOPS/TFLOPS 都要认，和去掉分支的原版各跑一次。
 
 4. **顺序**：从只搬数据的算子测到 HMX。前一行没过就先别往下测，问题多半在大家共用的部分（DMA、VTCM、线程）。
 
-| # | ggml 算子（`-o`） | 内核（`kernels.` 下） | 主要验证 | 结果 |
+结果列来自 2026-12-10 复盘（用户在 SM8750 上测，没有在这里重跑）。“双证”是上面验收口径里的毒值 FAIL + clean OK，只对列出的那个小形状和参数成立，不代表其它形状、类型和融合变体。
+
+| # | ggml 算子（`-o`） | 内核（`kernels.` 下） | 主要验证 | 结果（2026-12-10） |
 | --- | --- | --- | --- | --- |
-| 1 | CPY | `cpy.make_kernel` | DMA、VTCM、f32 和 f16 互转 | 未测 |
-| 2 | ADD、SUB、MUL、DIV | `elementwise.make_binary` | 6 个 HVX 线程、DMA 流水线 | 未测 |
-| 3 | 一元算子（SILU、GELU、EXP 等） | `elementwise.make_unary` | exp、倒数等数学函数的精度 | 未测 |
-| 4 | GLU 类（SWIGLU、GEGLU 等） | `glu.make_kernel` | 两个输入逐元素组合 | 未测 |
-| 5 | RMS_NORM、NORM、L2_NORM | `norm.make_kernel` | 行内归约 | 未测 |
-| 6 | SOFT_MAX | `softmax.make_kernel` | 行内最大值、exp、求和 | 未测 |
-| 7 | SUM_ROWS、SUM、ARGMAX、CUMSUM | `reduce.make_kernel`、`reduce.make_flat`、`cumsum.make_kernel` | 掩码存储、按元素顺序的循环、线程间合并 | 未测 |
-| 8 | GET_ROWS、SET_ROWS、CONCAT、PAD、REPEAT、ROLL、FILL、TRI | 同名模块的 `make_kernel` | 纯数据搬运、非对齐访问 | 未测 |
+| 1 | CPY | `cpy.make_kernel` | DMA、VTCM、f32 和 f16 互转 | 部分：f32/f16 四种组合 clean OK，但毒值放在 `op_cpy` 入口，只证明 handler 可达；要把毒值挪到 `tirx_try_cpy` 匹配之后重做 |
+| 2 | ADD、SUB、MUL、DIV | `elementwise.make_binary` | 6 个 HVX 线程、DMA 流水线 | ADD、SUB 双证（连续 f32 5×10）；MUL、DIV 只有 clean，缺各自的毒值。已知漏洞：TIRx 两输入分支在 `n_srcs` 检查之前，`n_srcs > 2` 的融合用例会被误拦截，未修 |
+| 3 | 一元算子（SILU、GELU、EXP 等） | `elementwise.make_unary` | exp、倒数等数学函数的精度 | ABS、NEG、SQR、SQRT 双证（50 个连续元素）；其余未测 |
+| 4 | GLU 类（SWIGLU、GEGLU 等） | `glu.make_kernel` | 两个输入逐元素组合 | SWIGLU 双证（单输入 halves、非 view、非 swapped，5×5）；SIGGLU 已编译但 `!src1` 门让它走不到，未验；其余未测 |
+| 5 | RMS_NORM、NORM、L2_NORM | `norm.make_kernel` | 行内归约 | RMS_NORM 双证（eps=1e-6、无权重）；NORM、L2_NORM 和带权重/融合的未测 |
+| 6 | SOFT_MAX | `softmax.make_kernel` | 行内最大值、exp、求和 | 双证（无 mask/sinks、scale=1、max_bias=0） |
+| 7 | SUM_ROWS、SUM、ARGMAX、CUMSUM | `reduce.make_kernel`、`reduce.make_flat`、`cumsum.make_kernel` | 掩码存储、按元素顺序的循环、线程间合并 | 四个都双证（5×10 或 50 个元素的小形状） |
+| 8 | GET_ROWS、SET_ROWS、CONCAT、PAD、REPEAT、ROLL、FILL、TRI | 同名模块的 `make_kernel` | 纯数据搬运、非对齐访问 | 撤回，0 个验收：选的固定形状测试里没有，OK 全是原版算的。正在返工，见下面“第 8 组” |
 | 9 | ROPE | `rope.make_kernel` | sin/cos、奇偶交错 | 未测 |
 | 10 | MUL_MAT（f32） | `matmul.make_kernel` | HVX 乘加 | 未测 |
 | 11 | MUL_MAT（f16、Q4_0、Q8_0） | `matmul.make_hmx_kernel` | HMX 队列；权重 tile 布局要和 llama.cpp 重排后的一致 | 未测 |
 | 12 | FLASH_ATTN_EXT | `flash_attn.make_kernel` | HMX 和线程组配合 | 未测 |
 
+双证合计 13 个算子：ADD、SUB、ABS、NEG、SQR、SQRT、SWIGLU、RMS_NORM、SOFT_MAX、SUM_ROWS、SUM、ARGMAX、CUMSUM。
+
+**worker 数**：曾经用 6 个 worker 生成（16 个内核、2 个 `.o`），对 15 类算子跑过 clean 小形状回归；但没有在 6 个 worker 下逐个重做毒值，5 行的小形状也不能保证 6 个 worker 都分到行。之后的产物（包括第 8 组）是 `workers=1` 生成的。记录里要写明用的是哪个。
+
+**原版基线**（同一台手机，原版 HTP）：19,488 OK、379 FAIL、10,741 不支持。FAIL 集中在 MUL_MAT_ID（139）、MUL_MAT（118）、MUL_MAT_FUSION（57）、MUL_MAT_ADD（30），其余是 SSM_SCAN、GDN_PROLOGUE 等。基线里本来就 FAIL 的用例不能用来豁免 TIRx 分支。
+
+**性能**：还没有可用的 TIRx 对原版同条件结论。旧的性能报告撤回（日志混了 GPU 后端，解析漏了 TFLOPS）。
+
+### 第 8 组：先对齐 ggml 的真实语义
+
+这三个算子不是改一下元素总数就能对上，仓库里加了按 ggml `ne`（最内轴在前）建内核的入口，并在 harness 里按 ggml 语义的 4 维参考验证过（`tests/python/backend/hexagon/lite/test_ggml_shapes.py`），没上过机：
+
+| 算子 | 测试用例 | 错的拍平 | 对的做法 |
+| --- | --- | --- | --- |
+| CONCAT | dim=1，A `ne=[11,12,13,14]`，B `ne=[11,7,13,14]` | A=(11,2184)、B=(11,1274)：总数对，拼的块不对 | `concat.ggml_view(ne_a, ne_b, dim)` 给出 A=(182,132)、B=(182,77)、axis=1：每行是 dim 以上的一个 batch |
+| SET_ROWS | 目标 `ne=[1,8,1,3]`，每批写 2 行 | 拍成 24 行后直接用 `make_kernel(24,6,1)`：索引是批内局部的，三批都会写到前两行 | `set_rows.make_kernel(8, 2, 1, batches=(1, 3))`：第 b 批第 j 行写到 `8*b + Idx`，即 0、1、8、9、16、17，没写到的行保留原值；索引 batch 可广播（`idx_batches=(ne11, ne12)`） |
+| ROLL | `ne=[10,5,4,3]`，shift `(3,-2,1,-1)` | 60×10 矩阵上的二维 roll | `roll.make_ggml_kernel(ne, shift)`：只移一个轴时就是一次二维 roll（`ne=[42,512,1,1]`、shift `(4,0,0,0)` 对应 `make_kernel(512, 42, (0, 4))`，见 `roll.ggml_single_axis`）；多个轴时每个 `(i2, i3)` 批次是源批次 `(i2-s2, i3-s3)` 的二维 roll，构建时展开 |
+
+SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那种要先在分支里判类型，不匹配就退回原版。GET_ROWS、PAD、REPEAT、FILL、TRI 要按同样的思路先查真实用例的 `ne` 和参数，再写分支。
+
 ## 预期的差异和已知风险
 
 | 风险 | 会看到什么 | 怎么办 |
 | --- | --- | --- |
-| bind 没填 `__TVMBackendSetDevice` | 第一次调 TIRx 内核就崩 | 第 1 步的 glue 代码已经补上，仓库里回头再修 |
-| `tirx_hexagon_llamacpp.c` 从没编译过 | 编译报错（字段名、函数签名） | 照当前 llama.cpp 的 `htp-ctx.h`、`work-queue.h`、`hmx-queue.h` 改 |
+| bind 没填 `__TVMBackendSetDevice` | 第一次调 TIRx 内核就崩 | 2026-12-11 起 bind 填它 |
+| 调内核前没 bind | DSP 报 `0x600A`，主机报 `dspqueue_read failed 0x2e` | 第一个 TIRx 内核之前调 `tirx_bind` |
+| worker 池按 `n_threads` 绑 | 默认 launch 发 8 个任务，`hvx_queue` 只有 6 个槽 | 2026-12-11 起用 `n_hvx`；有主机回归 |
+| 对象被覆盖 | 链接时找不到某些 `__tvm_ffi_*` | 用 `export_objects`，链它返回的全部 `.o` |
+| DSP skel 没重建 | 改了代码，设备上表现不变 | 按构建部署清单单独重链 skel，host 库和 skel 成套部署 |
+| 测试 OK 但没走 TIRx | 形状、参数不匹配，退回了原版 | 按验收口径做毒值 + clean |
+| 固定参数的内核误拦截 | eps、mask、scale、swapped 等不同的用例算错 | 匹配门把参数也比上，并加回退用例 |
+| 二元分支在 `n_srcs` 检查前 | `n_srcs > 2` 的融合用例丢输入 | 分支先查 `n_srcs == 2`（llama.cpp 那边，未修） |
+| `tirx_hexagon_llamacpp.c` 换 llama.cpp 版本 | 编译报错（字段名、函数签名） | 照当前 llama.cpp 的 `htp-ctx.h`、`work-queue.h`、`hmx-queue.h` 改 |
 | shim 出错时 abort，消息写在 stderr | DSP 会话直接崩，日志里没有原因 | 用第 1 步的 `TIRX_HEXAGON_FAIL_HOOK` 把消息转到 FARF |
 | harness 把 qf32 当 IEEE float 算 | 结果最后几位和 harness 不同 | 正常；llama.cpp 自己的 HTP 算子也用 qf32，`test-backend-ops` 的阈值容得下 |
 | HVX 指令语义没在真机核对过 | 某个算子 FAIL，harness 里却是对的 | 按第 2 步查 |
@@ -236,9 +287,22 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 
 把这些贴回线程，下一步按结果定：修 bug、调参数，或者继续写算子。
 
-- [ ] `hwinfo` 那一行的原文。
-- [ ] 原版 `test-backend-ops` 在 HTP0:0 上的结果（哪些算子 OK、FAIL、不支持），作为基线。
+已经带回来的（2026-12-10 复盘）：`hwinfo` 是 `threads 8, hvx 6, hmx 1, vtcm 8 MB`，和代码的假设一致；原版基线和第 3 步结果见上表。下一轮按“逐算子记录格式”每个算子带一行。
+
+- [x] `hwinfo` 那一行的原文。
+- [x] 原版 `test-backend-ops` 在 HTP0:0 上的结果（哪些算子 OK、FAIL、不支持），作为基线。
 - [ ] 第 3 步表格里每一行的结果；FAIL 的贴出 `test-backend-ops` 打印的用例参数和 NMSE。
 - [ ] 崩溃或挂住时的 FARF 日志（`tirx:` 开头的行）和当时在跑的内核。
 - [ ] 编译、链接报错的原文，尤其是 `tirx_hexagon_llamacpp.c` 和 HMX shim 的。
 - [ ] 可选：`perf` 模式下 TIRx 和原版的耗时。
+
+## 2026-12-11 仓库里改了什么
+
+都只在云端的主机上验证过，没上设备：
+
+- `tirx_hexagon_llamacpp.c`：worker 池用 `ctx->n_hvx`；bind 填 `__TVMBackendSetDevice`。主机回归 `test_llamacpp_bind.py`：用改之前的代码会失败，改之后通过。
+- `linker.export_objects`：生成 `.o` 时跨回调连续编号，不覆盖。
+- `ir_utils.cc`：GCC 9 的 `template` 消歧。
+- `concat.ggml_view`、`set_rows.make_kernel(batches=..., idx_batches=...)`、`roll.make_ggml_kernel` / `roll.ggml_single_axis`：按 ggml 的 batch 语义建内核，`test_ggml_shapes.py` 按 ggml 语义的参考验证。
+
+还没做、要在 llama.cpp 那边改的（不在这个仓库）：二元分支的 `n_srcs` 检查、SIGGLU 的 `!src1` 门、CPY 毒值位置、MUL/DIV 各自的毒值、第 8 组的 `tirx_try_*` 补齐和重新上机。LLVM 静态库缺 libstdc++ 符号的兼容补丁也没进仓库（它只在旧 GCC 上需要）。

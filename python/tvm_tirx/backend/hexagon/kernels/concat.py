@@ -29,7 +29,11 @@ DDR to DDR, no VTCM, no HVX, no team (``hi.copy``; a descriptor moves at
 most 65535 rows).  ggml tensors have up to four axes: concatenating
 contiguous ones along any axis is this kernel on their flattened views, with
 everything in front of the axis as the rows and the rest as the columns
-(``axis=1``).
+(``axis=1``): :func:`ggml_view` gives those shapes.  The rows are the batches
+of the concatenation, so they must be the axes *above* ggml's ``dim``: for
+``A.ne = [11, 12, 13, 14]``, ``B.ne = [11, 7, 13, 14]``, ``dim = 1`` that is
+``A = (182, 132)``, ``B = (182, 77)``; flattening to ``(11, 2184)`` and
+``(11, 1274)`` keeps the element counts but joins the wrong pieces.
 
 Not covered: sides of another type than the result (llama.cpp streams those
 through VTCM and converts, like the converting ``cpy``), transposed sides and
@@ -56,6 +60,27 @@ def out_shape(a_shape, b_shape, axis: int) -> tuple[int, int]:
         f"concat of {tuple(a_shape)} and {tuple(b_shape)} along axis {axis}: the axis is 0 or "
         "1, and the sides agree in the other one"
     )
+
+
+def ggml_view(ne_a, ne_b, dim: int) -> tuple[tuple[int, int], tuple[int, int], int]:
+    """``(a_shape, b_shape, axis)`` of ``make_kernel`` for ggml's ``concat(A, B, dim)``.
+
+    ``ne_a``, ``ne_b`` are ggml's ``ne`` (innermost axis first) of contiguous
+    sides; they agree on every axis but ``dim``.  Each row is one batch (one
+    index of the axes above ``dim``), A's part of it and then B's.
+    """
+    ne_a, ne_b = list(ne_a) + [1] * (4 - len(ne_a)), list(ne_b) + [1] * (4 - len(ne_b))
+    if not 0 <= dim < 4:
+        raise ValueError(f"concat dim {dim}: ggml has axes 0..3")
+    if any(ne_a[i] != ne_b[i] for i in range(4) if i != dim):
+        raise ValueError(f"concat of ne {ne_a} and {ne_b} along {dim}: other axes differ")
+    rows = int(np.prod(ne_a[dim + 1 :]))
+    return (rows, int(np.prod(ne_a[: dim + 1]))), (rows, int(np.prod(ne_b[: dim + 1]))), 1
+
+
+def ggml_reference(A, B, *, dim: int):
+    """ggml's ``concat`` on numpy arrays in ggml's axis order reversed (``ne[3]`` first)."""
+    return np.concatenate([A, B], axis=A.ndim - 1 - dim)
 
 
 def make_kernel(a_shape, b_shape, axis: int, *, dtype: str = "float32", block: int = MAX_DMA_ROWS):
