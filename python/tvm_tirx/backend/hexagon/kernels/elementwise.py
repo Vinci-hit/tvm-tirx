@@ -142,13 +142,13 @@ BINARY = {
     "div": Op(hi.div_f32, _div),
 }
 
-DTYPES = ("float32", "float16")
+DTYPES = ("float32", "float16", "bfloat16")
 
 
 def _check_dtype(*dtypes):
     for dtype in dtypes:
         if dtype not in DTYPES:
-            raise ValueError(f"element-wise rows are float32 or float16, got {dtype!r}")
+            raise ValueError(f"element-wise rows are float32, float16 or bfloat16, got {dtype!r}")
 
 
 def check_params(op: str, spec: Op, params):

@@ -39,6 +39,7 @@ script for the table: ``python tests/python/backend/hexagon/lite/test_perf_shape
 """
 
 import dataclasses
+import math
 import re
 import sys
 from collections.abc import Callable
@@ -71,7 +72,7 @@ LLAMA_CPP_COMMIT = "0a78c1a33c0ad28446f8ae33df7dde43aa2d6901"
 #: 128-byte guard at the end (``htp_vtcm_usable_size``), so a kernel gets this much.
 VTCM_BYTES = 8 * 1024 * 1024 - 128
 
-F32, F16 = "float32", "float16"
+F32, F16, BF16 = "float32", "float16", "bfloat16"
 
 FITS, OVER, CANNOT = "fits", "over", "cannot"
 
@@ -103,8 +104,6 @@ def _rows(ne):
 
 # ---------------------------------------------------------------------------- the cases
 
-_ROW = "a whole row per slot (x and y, per worker): no column chunks for long rows"
-
 
 def _cases():
     cases = []
@@ -135,35 +134,39 @@ def _cases():
                     lambda bs=bs, w=w: matmul.make_hmx_kernel(bs, 4096, 14336, weights=w),
                 )
             )
-    # LoRA at prefill: test_mul_mat(F16, F32, 2048, 512, k).
+    # LoRA at prefill: test_mul_mat(F16, F32, 2048, 512, k); k = 16 and 48 are padded
+    # to whole tiles with zeros.
     for k in (16, 32, 48, 64):
-        if k % 32:
-            add(
-                Case(
-                    "MUL_MAT",
-                    f"m=2048 n=512 k={k}",
-                    "f16 x f32 (hmx)",
-                    CANNOT,
-                    why="k must be a multiple of 32 (no k padding)",
-                )
+        add(
+            Case(
+                "MUL_MAT",
+                f"m=2048 n=512 k={k}",
+                "f16 x f32 (hmx)",
+                None,
+                lambda k=k: matmul.make_hmx_kernel(512, 2048, k),
             )
-        else:
-            add(
-                Case(
-                    "MUL_MAT",
-                    f"m=2048 n=512 k={k}",
-                    "f16 x f32 (hmx)",
-                    None,
-                    lambda k=k: matmul.make_hmx_kernel(512, 2048, k),
-                )
-            )
+        )
+    # Grouped-query attention at decode: 8 K/V heads, 32 query heads, 16416 keys.  KQ: K
+    # stored token by token (perm [0,2,1,3]: a row of K is 8 heads of 128); KQV: V^T
+    # rows of k_v = 2 * 16416.
     add(
         Case(
             "MUL_MAT",
             "m=16416 n=1 k=128 bs=[8,1] nr=[4,1] perm",
             "f16 x f32",
-            CANNOT,
-            why="batched and broadcast operands: the kernels are one 2-D product",
+            None,
+            lambda: matmul.make_batched(
+                16416, 1, 128, batches=32, ratio=4, a_cols=8 * 128, a_stride=128
+            ),
+        )
+    )
+    add(
+        Case(
+            "MUL_MAT",
+            "m=128 n=1 k=16416 bs=[8,1] nr=[4,1] k_v=32832",
+            "f16 x f32",
+            None,
+            lambda: matmul.make_batched(128, 1, 16416, batches=32, ratio=4, a_cols=2 * 16416),
         )
     )
 
@@ -197,41 +200,77 @@ def _cases():
                     ),
                 )
             )
-    add(
-        Case(
-            "FLASH_ATTN_EXT",
-            "hs=256 kv=20000 nb=512",
-            "f16 kv",
-            CANNOT,
-            why="kv must be a multiple of the 64-row block (no tail block)",
+    # Long context with keys that fill no whole KV block (10000 = 156 x 64 + 16).
+    for kv in (10000, 20000):
+        for nb in (1, 512):
+            add(
+                Case(
+                    "FLASH_ATTN_EXT",
+                    f"hs=256 kv={kv} nb={nb} mask",
+                    "f16 kv",
+                    None,
+                    lambda kv=kv, nb=nb: flash_attn.make_kernel(
+                        nb, kv, 256, scale=256**-0.5, mask=True
+                    ),
+                )
+            )
+    # Vision encoders, no mask: head sizes padded to 64 (Qwen3-VL 72, 40; Qwen2.5-VL 80).
+    for hs, kv in ((72, 5776), (40, 5776), (80, 4096)):
+        add(
+            Case(
+                "FLASH_ATTN_EXT",
+                f"hs={hs} kv={kv} nb={kv}",
+                "f16 kv",
+                None,
+                lambda hs=hs, kv=kv: flash_attn.make_kernel(kv, kv, hs, scale=hs**-0.5),
+            )
         )
-    )
-    add(
-        Case(
-            "FLASH_ATTN_EXT",
-            "hs=72/40/80 kv=5776/4096 (vision)",
-            "f16 kv",
-            CANNOT,
-            why="head size must be a multiple of 64",
+    # MLA (DeepSeek, GLM): K rows of 576, V rows of 512.
+    for kv, nb, kvt in (
+        (4096, 1, "f16"),
+        (16384, 1, "f16"),
+        (32768, 1, "f16"),
+        (49152, 1, "f16"),
+        (8192, 32, "f16"),
+        (8192, 512, "f16"),
+        (32768, 512, "q8_0"),
+    ):
+        add(
+            Case(
+                "FLASH_ATTN_EXT",
+                f"hsk=576 hsv=512 kv={kv} nb={nb} mask",
+                f"{kvt} kv",
+                None,
+                lambda kv=kv, nb=nb, kvt=kvt: flash_attn.make_kernel(
+                    nb, kv, 576, dv=512, scale=576**-0.5, mask=True, kv_type=kvt
+                ),
+            )
         )
-    )
-    add(
-        Case(
-            "FLASH_ATTN_EXT",
-            "hsk=576 hsv=512 (MLA)",
-            "f16 kv",
-            CANNOT,
-            why="one head size for K and V",
+    # K and V stored as a KV cache: bf16, f8_e4m3, q8_0 and q4_0 rows.
+    typed = [(256, kv, 1, t) for kv in (4096, 16384, 32768) for t in ("q8_0", "q4_0", "bf16")]
+    typed += [(256, kv, 1, "f8_e4m3") for kv in (4096, 16384, 32768)]
+    typed += [(64, 7680, nb, t) for nb in (1, 512) for t in ("q4_0", "q8_0")]
+    typed += [(96, 8192, 128, "q8_0")]
+    typed += [(192, kv, nq, "q8_0") for kv in (8192, 32768) for nq in (128, 256, 512, 1024)]
+    typed += [(256, 32768, nq, "q8_0") for nq in (256, 512, 1024, 2048)]
+    typed += [(128, 4096, nq, "q8_0") for nq in (512, 1024)]
+    typed += [(256, kv, 1, "q8_0") for kv in (128, 512, 1024, 2048, 10000, 20000)]
+    typed += [(256, kv, 512, "q8_0") for kv in (10000, 20000)]
+    for hs, kv, nb, kvt in typed:
+        add(
+            Case(
+                "FLASH_ATTN_EXT",
+                f"hs={hs} kv={kv} nb={nb} mask",
+                f"{kvt} kv",
+                None,
+                lambda hs=hs, kv=kv, nb=nb, kvt=kvt: flash_attn.make_kernel(
+                    nb, kv, hs, scale=hs**-0.5, mask=True, kv_type=kvt
+                ),
+            )
         )
-    )
-    add(
-        Case(
-            "FLASH_ATTN_EXT", "q8_0 / q4_0 / bf16 / f8 K,V", "-", CANNOT, why="K and V are f16 only"
-        )
-    )
 
     # GLU: SWIGLU at a 27B FFN width, fused [gate|up] and split.
-    for dt, name in ((F32, "f32"), (F16, "f16")):
+    for dt, name in ((F32, "f32"), (F16, "f16"), (BF16, "bf16")):
         for n in (512, 2048):
             add(
                 Case(
@@ -240,7 +279,6 @@ def _cases():
                     name,
                     None,
                     lambda dt=dt, n=n: glu.make_kernel("swiglu", n, 17408, dtype=dt, halves=True),
-                    _ROW,
                 )
             )
             add(
@@ -250,10 +288,8 @@ def _cases():
                     name,
                     None,
                     lambda dt=dt, n=n: glu.make_kernel("swiglu", n, 17408, dtype=dt),
-                    _ROW,
                 )
             )
-    add(Case("GLU swiglu", "[2*17408, n]", "bf16", CANNOT, why="no bf16"))
 
     # UNARY: LEAKY_RELU at FFN width.
     for n in (512, 2048):
@@ -264,7 +300,6 @@ def _cases():
                 "f32",
                 None,
                 lambda n=n: elementwise.make_unary("leaky_relu", n, 17408, params=(0.1,)),
-                _ROW,
             )
         )
 
@@ -291,26 +326,60 @@ def _cases():
     # RMS_NORM (no weight) and L2_NORM.
     for n in (1, 512):
         for ne in ((4096, n), (128, 32 * n)):
-            add(
-                Case(
-                    "RMS_NORM",
-                    f"[{ne[0]}, {ne[1]}]",
-                    "f32",
-                    None,
-                    lambda ne=ne: norm.make_kernel(ne[1], ne[0], kind="rms_norm", weight=None),
-                    _ROW,
+            for dt, name in ((F32, "f32"), (BF16, "bf16")):
+                add(
+                    Case(
+                        "RMS_NORM",
+                        f"[{ne[0]}, {ne[1]}]",
+                        name,
+                        None,
+                        lambda ne=ne, dt=dt: norm.make_kernel(
+                            ne[1], ne[0], kind="rms_norm", weight=None, dtype=dt
+                        ),
+                    )
                 )
+    # RMS_NORM_MUL_ROPE (a whole graph): rms_norm * w of [4096, n] alone (rope=false) is
+    # rms_norm_mul; of heads of 128, then neox rope; the K heads then set_rows into f16
+    # rows of a destination twice the tokens (dst [1024, 2n]).
+    for n in (1, 512):
+        add(
+            Case(
+                "RMS_NORM_MUL_ROPE",
+                f"[4096, {n}] rope=0",
+                "f32",
+                None,
+                lambda n=n: norm.make_kernel(n, 4096, eps=1e-6),
             )
-    add(Case("RMS_NORM", "[4096, n]", "bf16", CANNOT, why="no bf16"))
-    add(
-        Case(
-            "RMS_NORM_MUL_ROPE",
-            "fused",
-            "f32",
-            CANNOT,
-            why="no fused norm + rope kernel (norm and rope are separate)",
         )
-    )
+        add(
+            Case(
+                "RMS_NORM_MUL_ROPE",
+                f"[128, 32, {n}] neox",
+                "f32",
+                None,
+                lambda n=n: rope.make_kernel(
+                    n, 32, 128, mode="neox", norm_eps=1e-6, norm_weight=True
+                ),
+            )
+        )
+        add(
+            Case(
+                "RMS_NORM_MUL_ROPE",
+                f"[128, 8, {n}] neox set_rows",
+                "f32 -> f16",
+                None,
+                lambda n=n: rope.make_kernel(
+                    n,
+                    8,
+                    128,
+                    mode="neox",
+                    norm_eps=1e-6,
+                    norm_weight=True,
+                    out_dtype=F16,
+                    dst_rows=2 * n,
+                ),
+            )
+        )
     for n in (128, 256):
         add(
             Case(
@@ -321,15 +390,26 @@ def _cases():
                 lambda n=n: norm.make_kernel(256, n, kind="l2_norm", weight=None, eps=1e-12),
             )
         )
-    add(
-        Case(
-            "L2_NORM batch",
-            "[n, 16, 16] x2/x4 strided",
-            "f32",
-            CANNOT,
-            why="strided views: the kernel takes contiguous rows",
-        )
-    )
+    # L2_NORM_BATCH: 2 or 4 norms of views into one [n, 16 * N, 16] qkv buffer (the
+    # last view; every one has the same VTCM).
+    for n in (128, 256):
+        for parts in (2, 4):
+            add(
+                Case(
+                    "L2_NORM batch",
+                    f"[{n}, 16, 16] x{parts} strided",
+                    "f32",
+                    None,
+                    lambda n=n, parts=parts: norm.make_kernel(
+                        256,
+                        n,
+                        kind="l2_norm",
+                        weight=None,
+                        eps=1e-12,
+                        x_view=(256 * parts, 16, 16 * parts, 16 * (parts - 1)),
+                    ),
+                )
+            )
 
     # SOFT_MAX without a mask.
     for ne in (
@@ -350,7 +430,6 @@ def _cases():
                 "f32",
                 None,
                 lambda ne=ne: softmax.make_kernel(_rows(ne), ne[0]),
-                _ROW,
             )
         )
     for col in (8192, 16384, 32768, 65536, 131072, 262144, 524288):
@@ -362,7 +441,6 @@ def _cases():
                     "f32",
                     None,
                     lambda col=col, rows=rows: softmax.make_kernel(rows, col),
-                    _ROW,
                 )
             )
 
@@ -396,7 +474,17 @@ def _cases():
                 lambda ne=ne: reduce.make_flat(ne[0] * ne[1], kind="sum"),
             )
         )
-    add(Case("MEAN", "[256, 256, 3] ...", "f32", CANNOT, why="no mean in the reduction table"))
+    # MEAN: one mean per row of ne0 (ggml_mean), the sum's kernel times 1/ne0.
+    for ne in ((256, 256, 3), (512, 1), (281, 1536), (8192, 1), (8192, 8192), (128, 8192)):
+        add(
+            Case(
+                "MEAN",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne: reduce.make_kernel(math.prod(ne[1:]), ne[0], kind="mean"),
+            )
+        )
     for ne in ((128, 128, 4, 4), (2048, 16, 5, 4), (20000, 10, 4, 1)):
         add(
             Case(
@@ -428,33 +516,58 @@ def _cases():
         )
     )
 
-    # ROPE, forward, f32, no freq factors.  ne = [d, heads, tokens].
-    for ne, mode in (
-        ((128, 32, 512), "normal"),
-        ((128, 64, 512), "normal"),
-        ((64, 8, 512), "neox"),
-        ((256, 8, 512), "neox"),
-    ):
+    # ROPE: test_rope(type, ne = [d, heads, tokens], n_dims, mode, ..., ff, v, fw) for
+    # forward and backward, f32 / f16 / bf16, with and without freq factors, contiguous
+    # and as a view (v=1: ne0 x2, ne1 x4, ne2 x3 parent).  test-backend-ops' n_dims of
+    # the vision case is the pair count times 2: ggml_rope_multi gets n_dims / 2.
+    rope_shapes = [
+        ((128, 32, 512), 128, "normal"),
+        ((128, 64, 512), 128, "normal"),
+        ((80, 32, 512), 20, "neox"),
+        ((64, 8, 512), 64, "neox"),
+        ((128, 12, 512), 128, "mrope"),
+        ((128, 12, 512), 128, "imrope"),
+        ((80, 16, 2), 40, "vision"),
+    ]
+
+    def rope_case(ne, n_dims, mode, dt, ff, v, fw):
+        d, heads, tokens = ne
+        name = {F32: "f32", F16: "f16", BF16: "bf16"}[dt] + ("" if fw else " back")
         add(
             Case(
                 f"ROPE {mode}",
-                str(list(ne)),
-                "f32",
+                f"{list(ne)} n_dims={n_dims} ff={int(ff)} v={v}",
+                name,
                 None,
-                lambda ne=ne, mode=mode: rope.make_kernel(ne[2], ne[1], ne[0], mode=mode),
+                lambda: rope.make_kernel(
+                    tokens,
+                    heads,
+                    d,
+                    mode=mode,
+                    n_dims=n_dims,
+                    freq_factors=ff,
+                    backward=not fw,
+                    dtype=dt,
+                    src_rows=(4 * heads, 2 * d) if v else None,
+                ),
             )
         )
-    add(
-        Case(
-            "ROPE",
-            "[80, 32, 512] n_dims=20; [512, 8, 512] n_dims=128",
-            "f32",
-            CANNOT,
-            why="partial rotation (n_dims < head size)",
-        )
-    )
-    add(Case("ROPE", "mrope / imrope / vision", "f32", CANNOT, why="normal and neox only"))
-    add(Case("ROPE", "f16 / bf16; backward", "-", CANNOT, why="f32 forward only"))
+
+    for fw in (True, False):
+        for dt in (F32, F16, BF16):
+            for ff in (False, True):
+                for v in (0, 1):
+                    for ne, n_dims, mode in rope_shapes:
+                        rope_case(ne, n_dims, mode, dt, ff, v, fw)
+    # Real models, forward, 512-token prefill: Qwen3.5 (imrope of 64 of 256), Gemma 4.
+    for dt in (F32, F16):
+        for ne, n_dims, mode, ff in (
+            ((256, 8, 512), 64, "imrope", False),
+            ((256, 16, 512), 64, "imrope", False),
+            ((256, 8, 512), 256, "neox", False),
+            ((512, 8, 512), 128, "neox", True),
+        ):
+            rope_case(ne, n_dims, mode, dt, ff, 0, True)
 
     # GET_ROWS: embedding lookups.
     for r in (1, 2048):
@@ -467,7 +580,17 @@ def _cases():
                 lambda r=r: get_rows.make_kernel(65536, r, 2560, dtype=F16, out_dtype=F32),
             )
         )
-    add(Case("GET_ROWS", "[160, 2000000] r=16/32768", "f8_e4m3", CANNOT, why="no f8"))
+    # The n-gram table of an f8 model: 2,000,000 rows of 160 e4m3 values.
+    for r in (16, 32768):
+        add(
+            Case(
+                "GET_ROWS",
+                f"[160, 2000000] r={r}",
+                "f8_e4m3 -> f32",
+                None,
+                lambda r=r: get_rows.make_kernel(2000000, r, 160, dtype=get_rows.F8, out_dtype=F32),
+            )
+        )
 
     # ROLL.
     for ne in ((42, 512, 1, 1), (380, 512, 1, 1)):
@@ -499,16 +622,26 @@ def _cases():
                 return concat.make_kernel(a, b, axis, dtype=dt)
 
             add(Case("CONCAT", f"{list(ne_a)} + {nb} dim={dim}", name, None, build))
-    add(
-        Case(
-            "CONCAT",
-            "[3, ch, 1, 1] v=16 (GDN); [3, 8192, 4, 1] v=1",
-            "f32",
-            CANNOT,
-            why="non-contiguous operand views",
+    # GDN conv input: [3, channels] and the tokens as a transposed B (v=16); a view A.
+    gdn = [((3, ch, 1, 1), tok, 16) for ch in (8192, 10240) for tok in (512, 2048, 4096)]
+    gdn += [((3, 8192, 4, 1), 1, 1), ((3, 8192, 1, 1), 61, 16)]
+    for ne_a, nb, v in gdn:
+        ne_b = [nb, *ne_a[1:]]
+        add(
+            Case(
+                "CONCAT",
+                f"{list(ne_a)} + {nb} dim=0 v={v}",
+                "f32",
+                None,
+                lambda ne_a=ne_a, ne_b=ne_b, v=v: concat.make_ggml_kernel(ne_a, ne_b, 0, v=v),
+            )
         )
-    )
-    add(Case("CONCAT", "[512, 1, 2, 1024] + 5 dim=2", "q8_0", CANNOT, why="no q8_0"))
+
+    def q8_0_concat():  # blocks move whole: a concatenation of halfword rows
+        a, b, axis = concat.ggml_view([512, 1, 2, 1024], [512, 1, 5, 1024], 2, fmt="q8_0")
+        return concat.make_kernel(a, b, axis, dtype="uint16")
+
+    add(Case("CONCAT", "[512, 1, 2, 1024] + 5 dim=2", "q8_0", None, q8_0_concat))
 
     # CPY.
     add(
@@ -539,25 +672,37 @@ def _cases():
                 lambda dt=dt: cpy.make_transposed(256, 768 * 1024, dtype=dt),
             )
         )
-    add(
-        Case(
-            "CPY",
-            "[8192|3072, 512, 2] perm=[0,2,1,3]",
-            "f32",
-            CANNOT,
-            why="3-D permutation: the kernels are a 2-D copy or a 2-D transpose",
+    for ne0 in (8192, 3072):
+        add(
+            Case(
+                "CPY",
+                f"[{ne0}, 512, 2] perm=[0,2,1,3]",
+                "f32",
+                None,
+                lambda ne0=ne0: cpy.make_permuted([ne0, 512, 2, 1], [0, 2, 1, 3]),
+            )
         )
-    )
-    add(
-        Case(
-            "CPY transpose",
-            "[768, 1024, 256] perm=[1,0,2,3] / src transposed",
-            "f16",
-            CANNOT,
-            why="a batch of 256 transposes: make_transposed is one 2-D transpose",
+    for dt, name in ((F16, "f16"), (BF16, "bf16")):
+        for how in ("perm=[1,0,2,3]", "src transposed"):
+            add(
+                Case(
+                    "CPY transpose",
+                    f"[768, 1024, 256] {how}",
+                    name,
+                    None,
+                    lambda dt=dt: cpy.make_transposed(1024, 768, dtype=dt, batch=256),
+                )
+            )
+    for src, dst in ((F32, "q4_0"), ("q4_0", F32)):
+        add(
+            Case(
+                "CPY",
+                "[8192, 512, 2]",
+                f"{src.replace('float', 'f')} -> {dst.replace('float', 'f')}",
+                None,
+                lambda src=src, dst=dst: cpy.make_kernel(1024, 8192, dtype=src, out_dtype=dst),
+            )
         )
-    )
-    add(Case("CPY", "bf16; f32 <-> q4_0", "-", CANNOT, why="no bf16, no q4_0 conversion"))
 
     # HADAMARD (MUL_MAT with the hadamard hint): rows = n, size = k.
     for dt, name in ((F32, "f32"), (F16, "f16")):
@@ -628,21 +773,9 @@ def measure(case: Case) -> Measure:
 
 #: The cases over budget, from ``--over-ids``: the to-do list.  2026-12-11, main b32c94f:
 #: 30 cases; the 10 MUL_MAT ones left the list when the matmuls went to activation blocks,
-#: the 8 FLASH_ATTN_EXT ones (4096 queries) when attention went to query blocks.
-_OVER_IDS = {
-    "SOFT_MAX-[131072,16]-f32",
-    "SOFT_MAX-[131072,1]-f32",
-    "SOFT_MAX-[131072,4]-f32",
-    "SOFT_MAX-[262144,16]-f32",
-    "SOFT_MAX-[262144,1]-f32",
-    "SOFT_MAX-[262144,4]-f32",
-    "SOFT_MAX-[524288,16]-f32",
-    "SOFT_MAX-[524288,1]-f32",
-    "SOFT_MAX-[524288,4]-f32",
-    "SOFT_MAX-[65536,16]-f32",
-    "SOFT_MAX-[65536,1]-f32",
-    "SOFT_MAX-[65536,4]-f32",
-}
+#: the 8 FLASH_ATTN_EXT ones (4096 queries) when attention went to query blocks, the
+#: 12 SOFT_MAX ones (rows of 65536 columns and more) when long rows went to chunks.
+_OVER_IDS: set[str] = set()
 
 CASES = _cases()
 for _case in CASES:
@@ -677,7 +810,7 @@ def test_case_ids_are_unique():
 
 def test_overflow_names_the_largest_buffer():
     with pytest.raises(hxl.VTCMOverflowError, match=r"largest: x \(x6\) \d+") as err:
-        softmax.make_kernel(1, 524288)
+        softmax.make_kernel(1, 524288, block=2)  # whole rows, two per slot
     session = err.value.session
     assert session.vtcm_bytes() > VTCM_BYTES
     assert [name for name, _ in session.vtcm_report()] == ["x (x6)", "y (x6)"]

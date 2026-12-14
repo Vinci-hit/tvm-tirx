@@ -17,7 +17,8 @@
 """Reductions: one number for a row, or for a whole tensor.
 
 ``HTP_OP_SUM_ROWS``, ``HTP_OP_SUM`` and ``HTP_OP_ARGMAX`` of llama.cpp's
-``sum-rows-ops.c``.  A reduction walks a *run* of consecutive elements and
+``sum-rows-ops.c``, and ggml's ``mean`` (which llama.cpp's HTP backend leaves to
+the CPU).  A reduction walks a *run* of consecutive elements and
 keeps a *state* of a few vectors; one row of :data:`REDUCTIONS` is four
 functions of that state:
 
@@ -34,6 +35,7 @@ functions of that state:
 kind   state                            fold                         per vector
 ====== ================================ ============================ ==========
 sum    partial sums (qf32)              ``Vqf32_vadd_Vqf32Vsf``      1
+mean   the same; ``finish`` times 1/n   ``Vqf32_vadd_Vqf32Vsf``      1
 argmax largest so far, where, position  compare, two muxes, ``+32``  4
 ====== ================================ ============================ ==========
 
@@ -105,6 +107,9 @@ class Reduction(NamedTuple):
     ``ref(x)`` is the numpy result per row of a float64 matrix.  ``out`` is
     the result's type when it is not a float (``"int32"``: an index).
     ``ordered``: ``fold`` must get the elements in the run's order.
+    ``mean``: the result is ``finish`` over the number of elements reduced, as
+    ggml-cpu's ``mean`` divides each row's sum by ``ne00`` (here one multiply
+    by the f32 ``1/n``).
     """
 
     init: Callable
@@ -115,6 +120,7 @@ class Reduction(NamedTuple):
     accs: int = 1
     out: str | None = None
     ordered: bool = False
+    mean: bool = False
 
 
 def _sum_init(_base):
@@ -167,6 +173,9 @@ def _argmax_finish(state):
 
 REDUCTIONS = {
     "sum": Reduction(_sum_init, _sum_fold, _sum_merge, _sum_finish, lambda x: x.sum(axis=1)),
+    "mean": Reduction(
+        _sum_init, _sum_fold, _sum_merge, _sum_finish, lambda x: x.mean(axis=1), mean=True
+    ),
     "argmax": Reduction(
         _argmax_init,
         _argmax_fold,
@@ -195,9 +204,12 @@ def out_type(kind: str, dtype: str = "float32", out_dtype: str | None = None) ->
     return out_dtype
 
 
-def _result(spec: Reduction, state, out_dtype: str):
-    """``finish`` as lanes of ``out_dtype``: an f16 result is clamped, then narrowed."""
+def _result(spec: Reduction, state, out_dtype: str, n: int):
+    """``finish`` of ``n`` elements as lanes of ``out_dtype``: an f16 result is clamped,
+    then narrowed."""
     value = spec.finish(state)
+    if spec.mean:
+        value = hi.mul_f32(value, hi.splat_f32(float(np.float32(1.0 / n))))
     if out_dtype == "float16":
         value = hi.clamp_f16_f32(value)
         return hi.f32_to_f16_shuff(value, value)
@@ -223,7 +235,8 @@ def make_kernel(
 
     ``kind`` is a row of :data:`REDUCTIONS`.  ``block`` is the rows per DMA
     descriptor: by default a worker's share of the rows, at most what fills
-    a 32 KiB slot.  The kernel is named ``sum_rows``, ``argmax_rows``.
+    a 32 KiB slot.  The kernel is named ``sum_rows``, ``mean_rows``,
+    ``argmax_rows``.
     """
     spec = REDUCTIONS[kind]
     out_dtype = out_type(kind, dtype, out_dtype)
@@ -239,7 +252,7 @@ def make_kernel(
         def compute(t, ins, outs):
             with hxl.serial(blocks.nrows(t)) as r:
                 state = _run(spec, spec.init(0), ins[0][r])
-                hi.store_lane(outs[0], r, _result(spec, state, out_dtype))
+                hi.store_lane(outs[0], r, _result(spec, state, out_dtype, cols))
 
         hxl.stream(
             blocks.count,
@@ -337,7 +350,7 @@ def make_flat(
             state = load(states[workers - 1])
             for worker in reversed(range(workers - 1)):
                 state = spec.merge(state, load(states[worker]))
-            result.vstore(0, _result(spec, state, out_dtype))
+            result.vstore(0, _result(spec, state, out_dtype, n))
             hi.copy(hxl.rows(Y), hxl.rows(result))
 
     body.__name__ = kind

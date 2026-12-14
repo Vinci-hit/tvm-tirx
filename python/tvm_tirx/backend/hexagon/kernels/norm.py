@@ -83,7 +83,7 @@ from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 H = hxl.hvx
 
-_FLOATS = ("float32", "float16")
+_FLOATS = ("float32", "float16", "bfloat16")
 
 
 class Norm(NamedTuple):
@@ -222,7 +222,7 @@ def operands(
     table["Y"] = (row, out_dtype or dtype)
     for name, (_, kind) in table.items():
         if kind not in _FLOATS:
-            raise ValueError(f"{name} is float32 or float16, got {kind!r}")
+            raise ValueError(f"{name} is float32, float16 or bfloat16, got {kind!r}")
     return table
 
 
@@ -238,6 +238,7 @@ def make_kernel(
     scale: float | None = None,
     block: int = 2,
     workers: int = 6,
+    x_view=None,
     **dtypes,
 ):
     """Trace a norm of ``rows x cols``; the defaults are llama.cpp's ``rms_norm_mul``.
@@ -245,11 +246,21 @@ def make_kernel(
     ``kind`` is a row of :data:`NORMS`; ``weight``, ``add``, ``glu`` and
     ``scale`` choose the tail (see the module).  ``dtypes`` are ``dtype``
     (``X``), ``w_dtype``, ``b_dtype``, ``z_dtype`` and ``out_dtype``, each
-    float32 or float16.  The kernel is named after what it does:
+    float32, float16 or bfloat16.  The kernel is named after what it does:
     ``rms_norm_mul_add``, ``l2_norm``, ...
+
+    ``x_view=(parent_rows, group, stride, offset)``: ``X`` is a view of a
+    ``parent_rows x cols`` tensor whose rows come in runs of ``group``, ``stride``
+    rows apart from ``offset`` (ggml's strided ``q`` / ``k`` / ``v`` views of a
+    fused projection, :meth:`~.idioms.RowBlocks.of_view`); ``X`` is the parent.
     """
     spec = NORMS[kind]
     table = operands(rows, cols, weight=weight, add=add, glu=glu, **dtypes)
+    if x_view is not None:
+        parent_rows, group, stride, offset = x_view
+        if (rows - 1) // group * stride + offset + (rows - 1) % group >= parent_rows:
+            raise ValueError(f"x_view {tuple(x_view)} reads past {parent_rows} parent rows")
+        table["X"] = ((parent_rows, cols), table["X"][1])
     w_rows = _weight_rows(weight, rows)
     tail_names = [name for name in ("W", "B", "Z") if name in table]
     # a tensor with a row per row of X is streamed with it; fewer weight rows are shared
@@ -299,9 +310,14 @@ def make_kernel(
                     compute="float32",
                 )
 
+        def rows_of(name):
+            if name == "X" and x_view is not None:
+                return blocks.of_view(X, *x_view[1:])
+            return blocks.of(tensors[name])
+
         hxl.stream(
             blocks.count,
-            loads=[(slots(name), blocks.of(tensors[name])) for name in streamed],
+            loads=[(slots(name), rows_of(name)) for name in streamed],
             stores=[(slots("Y"), blocks.of(Y))],
             compute=compute,
         )
@@ -319,6 +335,7 @@ def reference(
     eps: float = 1e-6,
     scale: float | None = None,
     glu: str | None = None,
+    x_view=None,
     **_,
 ):
     """The numpy reference of ``make_kernel(rows, cols, **options)``, given the same
@@ -326,6 +343,10 @@ def reference(
     spec = NORMS[kind]
 
     def ref(X, Y, W=None, B=None, Z=None, **_):
+        if x_view is not None:  # the rows of the view, in order
+            _, group, stride, offset = x_view
+            r = np.arange(Y.shape[0])
+            X = X[r // group * stride + offset + r % group]
         x = X.astype(np.float64)
         row_scale, offset = spec.ref(x, eps)
         y = (x - offset) * row_scale * (1.0 if scale is None else scale)
@@ -349,6 +370,8 @@ def inputs(rows: int, cols: int, seed: int = 0, **options):
     """Random operands for ``make_kernel(rows, cols, **options)``, given the same options."""
     rng = np.random.default_rng(seed)
     table = operands(rows, cols, **{k: v for k, v in options.items() if k in _TENSOR_OPTIONS})
+    if options.get("x_view") is not None:
+        table["X"] = ((options["x_view"][0], cols), table["X"][1])
     data = {
         name: rng.standard_normal(shape).astype(dtype)
         for name, (shape, dtype) in table.items()

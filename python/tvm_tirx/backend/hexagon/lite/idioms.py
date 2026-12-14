@@ -54,9 +54,9 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   ``rotate_f32`` (rope's rotation) and ``fwht32_pair`` (the Walsh-Hadamard
   transform of two vectors at once, on ``W_vshuff_VVR``);
 * rows: ``row_map`` / ``row_reduce`` loop over the vectors of one VTCM row of
-  any width (the last vector masked), f16 rows computed in f32 if asked; the
-  map's function may take its position in the row (``index=True``), and the
-  reduction may fold several accumulators in one pass or run in element
+  any width (the last vector masked), f16 and bf16 rows computed in f32 if
+  asked; the map's function may take its position in the row (``index=True``),
+  and the reduction may fold several accumulators in one pass or run in element
   order (``ordered=True``: a scan, an argmax); ``store_all`` (one vector
   everywhere), ``store_lane`` (one element: a result that is one number per
   row), ``repeat_row`` (a row's start repeated along it, with unaligned
@@ -329,6 +329,97 @@ def f32_to_f16_shuff(even, odd):
     return let(T.reinterpret(H.Vhf_equals_Wqf32(H.W_vcombine_VV(q1, q0)), ty="float16x64"))
 
 
+#: ``0xFFFF0000`` as an int32 literal: the high halfword of every word.
+_HIGH_HALVES = -0x10000
+
+
+def bf16_to_f32_shuff(v):
+    """64 bf16 values -> f32 vectors ``(even elements, odd elements)``.
+
+    A bf16 is the high half of an f32.  Element ``2i`` is the low halfword of
+    word ``i``, so shifting the word left by 16 (``Vw_vasl_VwR``) makes it an
+    f32; element ``2i + 1`` is the high halfword, an f32 once the low half is
+    cleared (``V_vand_VV``).  Two instructions, no shuffle, exact; the halves
+    are those of :func:`f16_to_f32_shuff`.
+    """
+    even = H.Vw_vasl_VwR(v, 16)
+    odd = H.V_vand_VV(v, H.V_vsplat_R(_HIGH_HALVES))
+    return (
+        let(T.reinterpret(even, ty="float32x32")),
+        let(T.reinterpret(odd, ty="float32x32")),
+    )
+
+
+def _bf16_rounded(x):
+    """f32 words whose high halves are ``x`` rounded to bf16 (ggml ``ggml_compute_fp32_to_bf16``).
+
+    Round to nearest even: ``u + 0x7fff + ((u >> 16) & 1)``; a NaN keeps its
+    high half with the quiet bit set (``(u >> 16) | 64``) instead.  Integer
+    operations only, so the result is ggml's to the bit.
+    """
+    u = let(T.reinterpret(x, ty="int32x32"))
+    lsb = H.V_vand_VV(H.Vuw_vlsr_VuwR(u, 16), H.V_vsplat_R(1))
+    rounded = H.Vw_vadd_VwVw(H.Vw_vadd_VwVw(u, H.V_vsplat_R(0x7FFF)), lsb)
+    nan = H.Q_vcmp_gt_VuwVuw(H.V_vand_VV(u, H.V_vsplat_R(0x7FFFFFFF)), H.V_vsplat_R(0x7F800000))
+    return let(H.V_vmux_QVV(nan, H.V_vor_VV(u, H.V_vsplat_R(0x400000)), rounded))
+
+
+def f32_to_bf16_shuff(even, odd):
+    """Inverse of :func:`bf16_to_f32_shuff`: halfword ``2i`` is ``even[i]``, ``2i+1`` is ``odd[i]``.
+
+    Each f32 rounded to nearest even (:func:`_bf16_rounded`), then the odd
+    ones keep their high halves (``V_vand_VV``) and the even ones move down
+    into the low halves (``Vuw_vlsr_VuwR``), ``V_vor_VV``.  (v73's
+    ``Vbf_vcvt_VsfVsf`` does it in one instruction; its lane order and
+    rounding are not checked on hardware yet, so it is not used.)
+    """
+    low = H.Vuw_vlsr_VuwR(_bf16_rounded(even), 16)
+    high = H.V_vand_VV(_bf16_rounded(odd), H.V_vsplat_R(_HIGH_HALVES))
+    return let(T.reinterpret(H.V_vor_VV(high, low), ty="bfloat16x64"))
+
+
+def bf16_to_f32(v):
+    """64 bf16 values -> two f32 vectors ``(lo, hi)`` in element order (0-31, 32-63).
+
+    ``W_vshuff_VVR(v, 0, -2)`` puts every bf16 above a zero halfword.
+    """
+    words = let(H.W_vshuff_VVR(v, H.V_vzero(), -2))
+    return (
+        let(T.reinterpret(H.V_lo_W(words), ty="float32x32")),
+        let(T.reinterpret(H.V_hi_W(words), ty="float32x32")),
+    )
+
+
+def f32_to_bf16(lo, hi):
+    """Two f32 vectors (elements 0-31, 32-63) -> one bf16 vector, rounded to nearest even.
+
+    ``W_vdeal_VVR(hi, lo, -4)`` parts the even elements from the odd ones,
+    then :func:`f32_to_bf16_shuff`.
+    """
+    dealt = let(H.W_vdeal_VVR(hi, lo, -4))
+    return f32_to_bf16_shuff(H.V_lo_W(dealt), H.V_hi_W(dealt))
+
+
+#: Element types of 16 bits that ``compute="float32"`` row loops widen and narrow.
+HALF_DTYPES = ("float16", "bfloat16")
+
+
+def _widen_shuff(v, dtype: str):
+    return f16_to_f32_shuff(v) if dtype == "float16" else bf16_to_f32_shuff(v)
+
+
+def _widen(v, dtype: str):
+    return f16_to_f32(v) if dtype == "float16" else bf16_to_f32(v)
+
+
+def _narrow_shuff(even, odd, dtype: str):
+    return f32_to_f16_shuff(even, odd) if dtype == "float16" else f32_to_bf16_shuff(even, odd)
+
+
+def _narrow(lo, hi, dtype: str):
+    return f32_to_f16(lo, hi) if dtype == "float16" else f32_to_bf16(lo, hi)
+
+
 def splat_f16(x):
     """``Vh_vsplat_R(bits(x))``: ``x`` in all 64 halfword lanes."""
     return let(T.reinterpret(H.Vh_vsplat_R(f16_bits(x)), ty="float16x64"))
@@ -580,6 +671,141 @@ def dequant_tile(dst: VBuf, i, src: VBuf, r, fmt: str):
             dst.vstore(i, 64 * (2 * p + h), value)
 
 
+#: Halfwords per block of 32 values in a ggml row of these formats: the fp16
+#: scale ``d``, then the values (``block_q8_0``: 32 int8; ``block_q4_0``: 16
+#: bytes, value ``j`` in the low nibble of byte ``j``, value ``j + 16`` in its
+#: high nibble, both biased by 8).
+QUANT_BLOCK_HALFWORDS = {"q8_0": 17, "q4_0": 9}
+
+
+def _quant_pair(row: VBuf, pair: int, n_blocks: int, fmt: str):
+    """Blocks ``2 * pair`` and ``2 * pair + 1`` of a ggml row: ``(numbers, scales)``, f16 vectors.
+
+    ``numbers`` holds the 64 integers (32 of each block) as exact f16 values,
+    ``scales`` the first block's scale in halfwords 0-31 and the second's in
+    32-63; ``None`` if the first block is past ``n_blocks``.  ``pair`` may be a
+    loop variable over pairs that are both in the row.
+    """
+    hw = QUANT_BLOCK_HALFWORDS[fmt]
+    a, b = 2 * pair, 2 * pair + 1
+    static = isinstance(pair, int)  # a loop variable stands for pairs of two whole blocks
+    if static and a >= n_blocks:
+        return None
+    second = not static or b < n_blocks
+    span = 32 if fmt == "q8_0" else 16  # bytes of values per block
+    first_values = row.vloadu(hw * a + 1)
+    if second:
+        values = H.V_vmux_QVV(H.Q_vsetq_R(span), first_values, row.vloadu(hw * b + 1 - span // 2))
+    else:
+        values = first_values
+    if fmt == "q4_0":
+        low = H.V_vand_VV(values, H.Vb_vsplat_R(0x0F))
+        high = H.Vub_vlsr_VubR(values, 4)
+        values = H.Vb_vsub_VbVb(H.V_lo_W(H.W_vshuff_VVR(high, low, -16)), H.Vb_vsplat_R(8))
+    numbers = let(H.Vhf_equals_Vh(H.V_lo_W(H.Wh_vunpack_Vb(values))))
+    scale_a = H.Vh_vsplat_R(T.cast(row.load(hw * a), "int32"))
+    scale_b = H.Vh_vsplat_R(T.cast(row.load(hw * b), "int32")) if second else H.V_vzero()
+    return numbers, let(H.V_vmux_QVV(H.Q_vsetq_R(64), scale_a, scale_b))
+
+
+def f16_from_quant_row(row: VBuf, pair: int, n_blocks: int, fmt: str):
+    """Values ``64 * pair ..`` of a row of ggml ``q8_0`` / ``q4_0`` blocks as one f16 vector.
+
+    ``row`` is the row as ``uint16`` (blocks are 34 or 18 bytes, so every block
+    starts on a halfword).  Blocks ``2 * pair`` and ``2 * pair + 1``: two
+    unaligned loads put the values of the first in bytes 0-31 (0-15 for q4_0)
+    and of the second behind them, a ``V_vmux_QVV`` joins them; q4_0 splits
+    the nibbles (``V_vand_VV`` / ``Vub_vlsr_VubR``) and interleaves the halves
+    16 bytes at a time (``W_vshuff_VVR``), less 8; ``Wh_vunpack_Vb`` widens,
+    ``Vhf_equals_Vh`` converts, and one ``Vqf16_vmpy_VhfVhf`` applies the two
+    scales (scalar loads, ``Vh_vsplat_R`` each, joined at byte 64).  A block
+    past ``n_blocks`` reads as zeros (the padding of a head size).  The row
+    needs room behind its last block for the loads (``hxl.vtcm(..., pitch=)``).
+    """
+    got = _quant_pair(row, pair, n_blocks, fmt)
+    if got is None:
+        return let(T.reinterpret(H.V_vzero(), ty="float16x64"))
+    numbers, scales = got
+    return let(H.Vhf_equals_Vqf16(H.Vqf16_vmpy_VhfVhf(numbers, scales)))
+
+
+def f32_from_quant_row(row: VBuf, pair: int, n_blocks: int, fmt: str):
+    """Values ``64 * pair ..`` of a row of ggml blocks as two f32 vectors, ggml's to the bit.
+
+    :func:`f16_from_quant_row`'s loads and unpacking, then the integers and
+    the scales widened (:func:`f16_to_f32`, exact) and multiplied in f32, as
+    ggml's ``dequantize_row_q4_0`` / ``_q8_0`` do: the product of an fp16
+    scale and a small integer is exact in f32, where an f16 product rounds.
+    Blocks past ``n_blocks`` read as zeros.
+    """
+    got = _quant_pair(row, pair, n_blocks, fmt)
+    if got is None:
+        return splat_f32(0.0), splat_f32(0.0)
+    numbers, scales = got
+    n_lo, n_hi = f16_to_f32(numbers)
+    s_lo, s_hi = f16_to_f32(scales)
+    return mul_f32(n_lo, s_lo), mul_f32(n_hi, s_hi)
+
+
+def q4_0_block_from_f32(x):
+    """32 f32 values -> one ggml ``q4_0`` block (18 bytes) in bytes 0-17 of a vector.
+
+    ggml's ``quantize_row_q4_0_ref``: the value of largest magnitude, the
+    first of equals (:func:`reduce_argmax_f32` on ``|x|`` with keys
+    ``2 * lane + sign``, so the smallest key is the first lane and carries its
+    sign), ``d = max / -8``, ``q = min(15, trunc(x / d + 8.5))``.  ``1 / d``
+    is :func:`inverse_f32_guard` (Newton steps, not IEEE division: a value that
+    lands within an ulp of a rounding edge can take the neighbouring code).
+    The nibbles pack with a rotation by 16 lanes and two ``vpacke``; ``d`` goes
+    in front (``V_vlalign_VVR`` by two bytes).  Bytes 18 on are scrap: store
+    blocks with ``vstoreu`` in rising order, each over the scrap of the last.
+    """
+    zero_v = zero()
+    keys = H.V_vor_VV(
+        const_vec([2 * lane for lane in range(F32_LANES)], "int32"), H.Vuw_vlsr_VuwR(x, 31)
+    )
+    amax, key = reduce_argmax_f32(abs_f32(x), keys)
+    sign = H.Vw_vasl_VwR(H.V_vand_VV(key, H.V_vsplat_R(1)), 31)
+    # an all-zero block keeps +0 as its max, as the C loop does (it starts from 0)
+    big = _mux_f32(H.Q_vcmp_eq_VwVw(amax, zero_v), zero_v, H.V_vor_VV(amax, sign))
+    d = mul_f32(big, splat_f32(-0.125))
+    scaled = add_f32(mul_f32(x, inverse_f32_guard(d)), splat_f32(8.5))
+    q = H.Vw_vmin_VwVw(truncate_f32(scaled), H.V_vsplat_R(15))
+    packed = H.V_vor_VV(q, H.Vw_vasl_VwR(H.V_vror_VR(q, 64), 4))  # lanes 0-15
+    halves = H.Vh_vpacke_VwVw(packed, packed)
+    qs = H.Vb_vpacke_VhVh(halves, halves)  # bytes 0-15
+    return let(H.V_vlalign_VVR(qs, f32_to_f16(d, d), 2))
+
+
+def f16_from_bf16(v):
+    """64 bf16 values (``uint16`` lanes) -> one f16 vector.
+
+    A bf16 is the high half of an f32: ``W_vshuff_VVR(v, 0, -2)`` puts each
+    under a zero halfword, giving the f32 values 0-31 and 32-63, and
+    :func:`f32_to_f16` narrows them (values beyond the f16 range saturate).
+    """
+    return f32_to_f16(*bf16_to_f32(v))
+
+
+def f16_from_f8_e4m3(v):
+    """128 ``f8_e4m3`` values (bytes) -> two f16 vectors (values 0-63, 64-127).
+
+    ``Wuh_vunpack_Vub`` widens the bytes; per halfword the sign moves to bit 15
+    and exponent and mantissa to bits 7-14 (``(h & 0x80) << 8 | (h & 0x7f) << 7``):
+    that fp16 is the value times ``2^-8`` for normal and subnormal inputs alike
+    (e4m3's exponent bias is 7, fp16's 15), so one exact multiply by 256 ends
+    it.  e4m3's NaN (``0x7f``) comes out as 480.
+    """
+    wide = H.Wuh_vunpack_Vub(v)
+    out = []
+    for half in (H.V_lo_W(wide), H.V_hi_W(wide)):
+        sign = H.Vh_vasl_VhR(H.V_vand_VV(half, H.Vh_vsplat_R(0x80)), 8)
+        rest = H.Vh_vasl_VhR(H.V_vand_VV(half, H.Vh_vsplat_R(0x7F)), 7)
+        bits = T.reinterpret(H.V_vor_VV(sign, rest), ty="float16x64")
+        out.append(mul_f16(bits, splat_f16(256.0)))
+    return tuple(out)
+
+
 def hmx_scales(buf, scale: float = 1.0, bias: float = 0.0):
     """Fill the 256-byte HMX column-scale area ``buf`` (128 fp16, 256-byte aligned).
 
@@ -712,6 +938,14 @@ def _f(x):
 def _mux_f32(pred, a, b):
     """``V_vmux_QVV`` of two f32 vectors, bound."""
     return let(T.reinterpret(H.V_vmux_QVV(pred, a, b), ty="float32x32"))
+
+
+def select_f32(pred, a, b):
+    """Lane ``j`` of ``a`` where lane ``j`` of ``pred`` is set, else of ``b``: ``V_vmux_QVV``.
+
+    ``pred`` is a predicate of 4-byte lanes, such as :func:`leading_lanes`.
+    """
+    return _mux_f32(pred, a, b)
 
 
 def truncate_f32(v):
@@ -1218,7 +1452,7 @@ def clamp_f16(x, low: float, high: float):
 
 
 # ---------------------------------------------------------------------------
-# rows of VTCM: full vectors, then the last one masked; f16 rows computed in f32
+# rows of VTCM: full vectors, then the last one masked; f16 and bf16 rows computed in f32
 # ---------------------------------------------------------------------------
 
 
@@ -1236,12 +1470,13 @@ class _RowLoop:
     A *step* covers ``step`` elements of every view and calls ``fn`` once per
     *half*.  ``compute=None``: every view has the same lanes per vector and
     ``fn`` sees the vectors as loaded (32 f32 or 64 f16 lanes), one half.
-    ``compute="float32"``: ``fn`` sees f32 vectors; f16 views are widened on
-    load and narrowed on store, so a step is 64 elements in two halves.  If
-    every view is f16 the halves are the even and odd elements
-    (:func:`f16_to_f32_shuff`, no shuffle instruction, like llama.cpp's
-    ``_shuff`` loops); with f32 views among them, or when ``ordered``, elements
-    0-31 and 32-63 (:func:`f16_to_f32`, :func:`f32_to_f16`).
+    ``compute="float32"``: ``fn`` sees f32 vectors; f16 and bf16 views are
+    widened on load and narrowed on store, so a step is 64 elements in two
+    halves.  If every view is 16-bit the halves are the even and odd elements
+    (:func:`f16_to_f32_shuff`, :func:`bf16_to_f32_shuff`: no shuffle
+    instruction, like llama.cpp's ``_shuff`` loops); with f32 views among
+    them, or when ``ordered``, elements 0-31 and 32-63 (:func:`f16_to_f32`,
+    :func:`bf16_to_f32` and their inverses).
     """
 
     def __init__(self, views: Sequence[VBuf], n: int, compute: str | None, ordered: bool = False):
@@ -1254,12 +1489,14 @@ class _RowLoop:
                 )
             self.mode, self.step = "same", views[0].lanes
         elif compute == "float32":
-            if not dtypes <= {"float32", "float16"}:
-                raise TypeError(f"compute='float32' takes float32 or float16 rows, got {dtypes}")
-            if "float16" not in dtypes:
+            if not dtypes <= {"float32", *HALF_DTYPES}:
+                raise TypeError(
+                    f"compute='float32' takes float32, float16 or bfloat16 rows, got {dtypes}"
+                )
+            if not dtypes & set(HALF_DTYPES):
                 self.mode, self.step = "same", F32_LANES
             else:
-                even_odd = dtypes == {"float16"} and not ordered
+                even_odd = dtypes <= set(HALF_DTYPES) and not ordered
                 self.mode = "shuffled" if even_odd else "natural"
                 self.step = F16_LANES
         else:
@@ -1287,9 +1524,10 @@ class _RowLoop:
         """The vectors ``fn`` sees for ``view`` at element ``col``, one per half."""
         if self.mode == "same":
             return [view.vload(col)]
-        if view.dtype == "float16":
+        if view.dtype in HALF_DTYPES:
             v = view.vload(col)
-            return list(f16_to_f32_shuff(v) if self.mode == "shuffled" else f16_to_f32(v))
+            widen = _widen_shuff if self.mode == "shuffled" else _widen
+            return list(widen(v, view.dtype))
         return [view.vload(col + F32_LANES * h) if live[h] else None for h in range(2)]
 
     def store(self, view: VBuf, col, values: list, count: int):
@@ -1298,10 +1536,10 @@ class _RowLoop:
         if self.mode == "same":
             view.vstore(col, values[0], count=masked)
             return
-        if view.dtype == "float16":
+        if view.dtype in HALF_DTYPES:
             lo, hi = (v if v is not None else splat_f32(0.0) for v in values)
-            pack = f32_to_f16_shuff if self.mode == "shuffled" else f32_to_f16
-            view.vstore(col, pack(lo, hi), count=masked)
+            narrow = _narrow_shuff if self.mode == "shuffled" else _narrow
+            view.vstore(col, narrow(lo, hi, view.dtype), count=masked)
             return
         for h, value in enumerate(values):
             part = min(max(count - F32_LANES * h, 0), F32_LANES)
@@ -1345,8 +1583,8 @@ def row_map(
     ``compute=None``: ``fn`` gets the vectors as loaded, so every view needs the
     same lanes per vector (e.g. :func:`add_f16` on f16 rows).
     ``compute="float32"``: ``fn`` gets f32 vectors whatever the rows hold, f16
-    rows widened and narrowed around it (``fn`` must be lane-wise then: with
-    only f16 rows its halves are the even and odd elements).  Per step:
+    and bf16 rows widened and narrowed around it (``fn`` must be lane-wise
+    then: with only 16-bit rows its halves are the even and odd elements).  Per step:
     ``vload`` x len(ins) (+ conversions), ``fn`` per half, ``vstore`` x len(out).
 
     ``index=True``: ``fn(i, *vectors)`` also gets the row element that is in
@@ -1716,6 +1954,24 @@ class RowBlocks:
     def of(self, tensor, cols=None):
         return lambda t: rows(tensor, self.row0(t), self.nrows(t), cols=cols)
 
+    def of_view(self, tensor, group: int, stride: int, offset: int = 0, cols=None):
+        """Like :meth:`of`, for rows that come in runs of ``group`` consecutive rows of ``tensor``.
+
+        Row ``r`` is ``tensor`` row ``(r // group) * stride + offset + r % group``:
+        ggml's view with its own row-group stride (``nb2``), such as one of
+        the ``q``, ``k``, ``v`` parts of a fused projection.  A block stays in
+        one run, so ``block`` must divide ``group``.
+        """
+        if group % self.block:
+            raise ValueError(f"blocks of {self.block} rows straddle runs of {group} rows")
+
+        def window(t):
+            r0 = self.row0(t)
+            first = T.floordiv(r0, group) * stride + offset + T.floormod(r0, group)
+            return rows(tensor, first, self.nrows(t), cols=cols)
+
+        return window
+
     def per_row(self, tensor):
         """``t ->`` the elements of a 1-D ``tensor`` that belong to block ``t``, one per row."""
         return lambda t: rows(tensor, 0, 1, cols=(self.row0(t), self.nrows(t)))
@@ -1916,10 +2172,14 @@ def copy_shared(dst, src):
 __all__ = [
     "F16_LANES",
     "F32_LANES",
+    "HALF_DTYPES",
+    "QUANT_BLOCK_HALFWORDS",
     "abs_f16",
     "abs_f32",
     "add_f16",
     "add_f32",
+    "bf16_to_f32",
+    "bf16_to_f32_shuff",
     "ceil_f32",
     "clamp_f16",
     "clamp_f16_f32",
@@ -1934,10 +2194,16 @@ __all__ = [
     "erf_f32",
     "exp_f32",
     "f16_bits",
+    "f16_from_bf16",
+    "f16_from_f8_e4m3",
+    "f16_from_quant_row",
     "f16_to_f32",
     "f16_to_f32_shuff",
     "f32_bits",
+    "f32_from_quant_row",
     "f32_from_tile_pair",
+    "f32_to_bf16",
+    "f32_to_bf16_shuff",
     "f32_to_f16",
     "f32_to_f16_shuff",
     "fast_sigmoid_f32",
@@ -1968,6 +2234,7 @@ __all__ = [
     "neg_f32",
     "one_lane",
     "prefix_sum_f32",
+    "q4_0_block_from_f32",
     "reduce_argmax_f32",
     "reduce_max_f32",
     "reduce_sum_f32",
@@ -1983,6 +2250,7 @@ __all__ = [
     "rows_from_tiles",
     "rsqrt_f32",
     "scale_offset_f32",
+    "select_f32",
     "sgn_f32",
     "sigmoid_f32",
     "silu_f32",

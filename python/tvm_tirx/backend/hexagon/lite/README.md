@@ -312,8 +312,11 @@ between race on it. The harness reports each of these mistakes:
   (its lanes past the row hold padding) and stored masked; in a reduction those lanes
   keep the old accumulator (`V_vmux_QVV` with `Q_vsetq_R`), so any lane-wise `fn` is
   exact, whatever its neutral element. `compute="float32"` lets `fn` see f32 vectors
-  for f16 rows: with only f16 rows the halves are the even and odd elements (no
-  shuffle), next to f32 rows they are elements 0-31 and 32-63.
+  for f16 and bf16 rows: with only 16-bit rows the halves are the even and odd
+  elements (no shuffle; a bf16 is the high half of an f32, so its even elements are
+  a shift and its odd ones a mask, and it goes back rounded to nearest even with
+  integer operations, ggml's `ggml_compute_fp32_to_bf16` to the bit), next to f32
+  rows they are elements 0-31 and 32-63.
   `row_map(..., index=True)` calls `fn(i, *vectors)` with the row element that is in
   lane 0, for a function of the position; `row_reduce` with a tuple for `init` folds
   several accumulators in one pass (`fn` gets the tuple and returns one), and with
@@ -523,8 +526,8 @@ UNARY["hardswish"] = Op(
 The rest follows from the row:
 
 - Row types. The `f32` function runs whatever the rows hold (`compute="float32"`:
-  f16 rows are widened and narrowed around it), also when `X` and `Y` differ in
-  type. If the op has an `f16` function and every row is f16, that one runs instead,
+  f16 and bf16 rows are widened and narrowed around it), also when `X` and `Y`
+  differ in type. If the op has an `f16` function and every row is f16, that one runs instead,
   on 64 elements per instruction and with no conversion: `abs neg relu step clamp sqr
   cpy`, and `add sub mul`.
 - A fused scale and bias, `make_unary(op, ..., pre=(s, b), post=(s, b))`: `post_s *
@@ -618,7 +621,7 @@ that repeat, or a row per row streamed with `X`), `add=True` (`+ B`, a residual)
 `scale=` (a `ggml_scale` behind the norm: one multiply per row, none per vector).
 `norm.make_kernel(rows, cols)` is `rms_norm_mul`; `add=True` and `glu="swiglu"` make
 `rms_norm_mul_add` and `rms_norm_mul_glu`, and the same tails work behind `norm` and
-`l2_norm`. `X`, `W`, `B`, `Z` and `Y` are each f32 or f16. llama.cpp has a row
+`l2_norm`. `X`, `W`, `B`, `Z` and `Y` are each f32, f16 or bf16. llama.cpp has a row
 function per combination of types (4, 8 and 16 for the three RMS ops, and as many
 again for its wide-row mode) and runs the GLU as a second pass over the output; here
 the types are arguments of one loop, the tail is one pass, and the kernel's tensors
@@ -693,7 +696,7 @@ and the result is f32.
 
 ## Reductions and scans
 
-`sum_rows`, `sum` and `argmax` turn many elements into one number, and `cumsum`
+`sum_rows`, `sum`, `mean` and `argmax` turn many elements into one number, and `cumsum`
 hands a number from each vector to the next. None of them needed a primitive: the
 row loops do the work, and a few idioms say what the instruction set has no word for.
 
@@ -714,6 +717,7 @@ def _argmax_fold(state, v):            # 32 more elements
 
 REDUCTIONS = {
     "sum": Reduction(_sum_init, _sum_fold, _sum_merge, _sum_finish, ref=...),
+    "mean": Reduction(_sum_init, _sum_fold, _sum_merge, _sum_finish, ref=..., mean=True),
     "argmax": Reduction(_argmax_init, _argmax_fold, _argmax_merge, _argmax_finish, ref=...,
                         accs=3, out="int32", ordered=True),
 }
@@ -726,7 +730,9 @@ follow each other, and `finish` combines the 32 lanes into the result, in every 
 value and, among equal ones, the smallest index. So `argmax` is the first of the
 largest elements, as `numpy.argmax` has it; a NaN is never greater than anything and
 is passed over. (llama.cpp's lane reduction calls two values equal when their bits
-are, so `0.0` and `-0.0` are two maxima there.)
+are, so `0.0` and `-0.0` are two maxima there.) `mean=True` multiplies the result
+by the f32 `1/n` of the elements reduced: ggml's `mean` is the sum's row, and one
+multiply per result.
 
 | Kind | Per f32 vector | Per 64 f16 elements | Per result |
 | --- | --- | --- | --- |
@@ -826,31 +832,44 @@ rows too; only what is stored is clamped to the f16 range and narrowed.
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
 `make_kernel`, `reference` and `inputs`, for rows of any width: `norm`
 (`rms_norm`, `norm` and `l2_norm` with an optional weight, residual, GLU and scale
-behind them; every operand f32 or f16), `tri` (the four triangles of a matrix or a
+behind them; every operand f32, f16 or bf16; `x_view=` reads `X` as a strided view,
+runs of rows a stride apart, as ggml's `q`, `k`, `v` parts of a fused projection), `tri` (the four triangles of a matrix or a
 stack of them, f32 or f16), `hadamard` (the fast transform of each row),
 `elementwise` (the 21 unary ops of the table above, from `cpy` and `neg` to the three
 GELUs, with their parameters and an optional fused scale and bias, for f32 or f16
 rows and a change of type; binary add/sub/mul/div with broadcast), `glu` (the eight
 gated units, from two tensors or the halves of one), `softmax`
-(scale, optional f32 or f16 mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
+(scale, optional f32 or f16 mask; a row too long for VTCM goes in column chunks that
+the team shares, a pass for the max and the sum and a pass for the result), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
 pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
 that HVX dequantizes chunk by chunk under the previous HMX job; worker 0 drives HMX
 and the DMA, the six HVX threads share every conversion; both cut the activations
 into blocks of rows that fit VTCM and stream all of the weights under each block,
-so 512 tokens of `k = 14336` take the same 8 MiB as one), `flash_attn` (one
+so 512 tokens of `k = 14336` take the same 8 MiB as one; `make_batched`: ggml's
+batched `mul_mat` with broadcast, f16 weights read through ggml's strides (a K cache
+stored token by token, a V cache in rows of `2 * n_kv`), a decode's few activation
+rows resident in shared VTCM and one pass over each weight row for all the query
+heads that share it), `flash_attn` (one
 head on HMX: f32 Q and O, f16 K, V and mask, a three-stage shared stream over the KV
 blocks; worker 0 drives the two HMX jobs of a block, the six HVX threads share the K
 and V tile conversions, the online softmax (a query row pair per loop iteration) and
 the f32 accumulation; the query rows go in blocks of row tiles that fit VTCM, with
 all of K and V streamed under each block, so 4096 queries fit as 512 do). `tvm_tirx.backend.hexagon.quant` is the host side of the
 quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
-byte-identical to `htp-repack.cpp`. `get_rows` (`Y = W[Idx]`: same type as
-DDR -> DDR copies, f16 -> f32 through HVX) and `rope` (normal and neox, f32: a
+byte-identical to `htp-repack.cpp`, and ggml's row layout of the blocks (a KV cache,
+a quantized `cpy` or `concat`). `get_rows` (`Y = W[Idx]`: same type as
+DDR -> DDR copies, f16, bf16 or f8 e4m3 -> f32 through HVX) and `rope` (normal, neox, M-RoPE, interleaved M-RoPE and vision, partial
+rotation, freq factors, backward, f32 / f16 / bf16 rows, a strided source: a
 per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it;
-the frequencies are vector literals) take their row or position from data.
+the frequencies and, for the multi modes, which position each pair takes are
+vector literals worked out from the mode and sections when the kernel is made;
+with `norm_eps=` the same kernel is test-backend-ops' `RMS_NORM_MUL_ROPE` graph in
+one pass: `rms_norm` and the weight into the f32 row the rotation reads, and with
+`dst_rows=` each token's heads to the destination row its index names, narrowed to
+f16, as a K cache's `set_rows`) take their row or position from data.
 `reduce` has the reductions of the table above, `make_kernel` for one number per
-row (`sum_rows`, `argmax`) and `make_flat` for one number of a whole tensor (`sum`,
-`argmax` of one row), from f32 or f16; `cumsum` is the running sum along each row,
+row (`sum_rows`, `mean`, `argmax`) and `make_flat` for one number of a whole tensor
+(`sum`, `argmax` of one row), from f32 or f16; `cumsum` is the running sum along each row,
 f32 or f16 on either side.
 
 The operators that only move data need little or no compute. `cpy` of one type,
@@ -860,9 +879,19 @@ streams the rows of `X` through VTCM and builds each result row there with
 `hi.repeat_row`. `set_rows` (`Y[Idx[i]] = X[i]`) mirrors `get_rows`: the destination
 row of each descriptor is read from VTCM, rows of one type are DDR -> DDR copies and
 f32 <-> f16 rows stream through HVX. `cpy` to another float type is the identity of
-the unary kernel. `cpy.make_transposed` (`ggml_cont` of a permuted view) streams
+the unary kernel; `cpy` between f32 and ggml's `q4_0` (and from `q8_0`) streams rows
+of blocks: `hi.q4_0_block_from_f32` is ggml's reference quantizer on one f32 vector
+(the first value of largest magnitude by `reduce_argmax_f32` on keys `2 * lane +
+sign`), `hi.f32_from_quant_row` its dequantizer, bit for bit. A `concat` of
+quantized tensors moves whole blocks, so it is one of halfword rows
+(`concat.ggml_view(..., fmt=)`). `cpy.make_transposed` (`ggml_cont` of a permuted view) streams
 tiles of llama.cpp's layout (about 64 KiB: up to 256 source rows, f16 at most 256
-columns) and turns each with gathers, as above. Where llama.cpp streams rows through
+columns) and turns each with gathers, as above; `batch=` turns a stack of matrices,
+their tiles one list the team splits. `cpy.make_permuted` (`perm = [0, 2, 1, 3]`)
+keeps the rows whole: one window per matrix, every `ne2`-th row of `Y`.
+`concat.make_ggml_kernel` takes test-backend-ops' views of the sides as their
+parents (a run of consecutive rows is one window) and a transposed side (the GDN
+conv input) through the same tile transposes, into its window of `Y`. Where llama.cpp streams rows through
 VTCM for `pad` and a same-type `set_rows`, these kernels move the same bytes with
 DMA alone; which is faster on the device is not measured.
 
@@ -881,9 +910,10 @@ models scatters; the library has no primitive for them yet), what the operators 
 move data leave out (`set_rows` into Q8_0 rows, `repeat` of rows too long for VTCM,
 `fill` of a tensor whose rows are not contiguous, the VTCM path that llama.cpp's
 `roll` takes on several devices, `concat` and transposing `cpy` with a type change),
-rope's YaRN scaling, partial rotation and M-RoPE, f16 rope
-and flash attention rows that are not whole tiles (matmul and attention still need
-`k`, `n` and head sizes that are multiples of 32), the f16 sum-of-squares fast path
+rope's YaRN scaling, matmul outputs that are
+not whole tiles (`n` must be a multiple of 32; `k` and attention's head size and key
+count may be anything: they are padded with zeros, or end in a short last block),
+the f16 sum-of-squares fast path
 (`Wsf_vmpyacc_WsfVhfVhf`; the row loops widen first), and constant tables larger
 than a few vectors (llama.cpp's lookup tables: `const_vec` is one vector).
 

@@ -780,6 +780,140 @@ def test_deinterleave_splits_even_and_odd_elements():
     assert report.verdict == "clean", report.format()
 
 
+def _convert_rows(kind, raw, d, dp, pitch=None):
+    """Run one of the K/V row converters over every row of ``raw`` into ``dp`` f16 columns."""
+    from tvm_tirx.backend.hexagon.kernels import flash_attn  # pylint: disable=import-outside-toplevel
+
+    rows, width = raw.shape
+    dtype = {np.dtype(np.uint16): "uint16", np.dtype(np.uint8): "uint8"}[raw.dtype]
+
+    @hxl.kernel()
+    def convert(K: hxl.Tensor((rows, width), dtype), Y: hxl.Tensor((rows, dp), "float16")):
+        hxl.device_entry(workers=1)
+        src = hxl.vtcm((rows, width), dtype, pitch=pitch, name="src")
+        out = hxl.vtcm((rows, dp), "float16", name="out")
+        with hxl.serial(rows) as i:  # the room behind a quantized row: zeros
+            hi.row_map(lambda: hxl.hvx.V_vzero(), src[i], [], n=pitch or width)
+        hi.copy(hxl.rows(src, 0, rows), hxl.rows(K, 0, rows))
+        with hxl.serial(rows) as i:
+            flash_attn._to_f16_row(out[i], src[i], kind, d)  # pylint: disable=protected-access
+        hi.copy(hxl.rows(Y, 0, rows), hxl.rows(out, 0, rows))
+
+    result = convert.run({"K": raw, "Y": np.zeros((rows, dp), np.float16)})
+    assert result.report.verdict == "clean", result.report.format()
+    return result.outputs["Y"]
+
+
+# KV-cache rows to fp16 rows, bit for bit: ggml's q8_0 / q4_0 blocks (a head size of 96
+# leaves an odd block and a padding pair), bf16 (the high half of an f32) and f8_e4m3
+# (every code but NaN, subnormals included).
+@pytest.mark.parametrize("kind", ["q8_0", "q4_0", "bf16", "f8_e4m3"])
+@pytest.mark.parametrize("d", [64, 96, 256])
+def test_kv_rows_convert_to_f16_exactly(kind, d):
+    from tvm_tirx.backend.hexagon.kernels import flash_attn  # pylint: disable=import-outside-toplevel
+
+    rng = np.random.default_rng(d)
+    if kind == "f8_e4m3":
+        codes = np.arange(256, dtype=np.uint8)
+        raw = rng.choice(codes[(codes & 0x7F) != 0x7F], (3, d)).astype(np.uint8)
+    else:
+        raw = flash_attn.encode_kv(rng.standard_normal((3, d)) * 3, kind)
+    row = flash_attn.kv_row(kind, d)
+    dp = flash_attn.padded(d)
+    got = _convert_rows(kind, raw, d, dp, pitch=row.pitch)
+    want = np.zeros((3, dp), np.float16)
+    want[:, :d] = flash_attn.decode_kv(raw, kind, d)
+    np.testing.assert_array_equal(got, want)
+
+
+def _bf16_bits(x):
+    """ggml's ``ggml_compute_fp32_to_bf16``: round to nearest even, NaN quieted."""
+    u = np.asarray(x, np.float32).view(np.uint32).astype(np.uint64)
+    rounded = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+    nan = (u & 0x7FFFFFFF) > 0x7F800000
+    return np.where(nan, ((u >> 16) | 64).astype(np.uint16), rounded)
+
+
+# f32 -> bf16 -> f32 through the row loops, bit for bit with ggml: the even/odd halves of
+# bf16-only rows and the element-order halves next to an f32 row, ties, NaN, infinities,
+# subnormals and a masked tail.
+@pytest.mark.parametrize("n", [64, 100])
+def test_bf16_rows_round_trip_exactly(n):
+    import ml_dtypes  # pylint: disable=import-outside-toplevel
+
+    rng = np.random.default_rng(n)
+    x = (rng.standard_normal(n) * 1000).astype(np.float32)
+    x[:8] = [np.nan, np.inf, -np.inf, -0.0, 1e-40, 1.0 + 2**-8, 1.0 + 3 * 2**-8, 65504.0 * 4]
+    bf = "bfloat16"
+
+    @hxl.kernel()
+    def trip(
+        X: hxl.Tensor((n,), F32),
+        B: hxl.Tensor((n,), bf),
+        C: hxl.Tensor((n,), bf),
+        Y: hxl.Tensor((n,), F32),
+    ):
+        hxl.device_entry(workers=1)
+        xv, yv = hxl.vtcm((n,), F32, name="x"), hxl.vtcm((n,), F32, name="y")
+        bv, cv = hxl.vtcm((n,), bf, name="b"), hxl.vtcm((n,), bf, name="c")
+        hi.copy(hxl.rows(xv), hxl.rows(X))
+        hi.row_map(lambda v: v, bv, [xv], compute="float32")  # f32 -> bf16, element order
+        hi.row_map(lambda v: hi.mul_f32(v, hi.splat_f32(1.0)), cv, [bv], compute="float32")
+        hi.row_map(lambda v: v, yv, [cv], compute="float32")  # bf16 -> f32
+        hi.copy(hxl.rows(B), hxl.rows(bv))
+        hi.copy(hxl.rows(C), hxl.rows(cv))
+        hi.copy(hxl.rows(Y), hxl.rows(yv))
+
+    zeros = np.zeros(n, ml_dtypes.bfloat16)
+    result = trip.run({"X": x, "B": zeros, "C": zeros.copy(), "Y": np.zeros(n, np.float32)})
+    assert result.report.verdict == "clean", result.report.format()
+    want = _bf16_bits(x)
+    np.testing.assert_array_equal(result.outputs["B"].view(np.uint16), want)
+    got_c = result.outputs["C"].view(np.uint16)
+    keep = ~np.isnan(x)  # the multiply may return another NaN
+    np.testing.assert_array_equal(got_c[keep], want[keep])
+    assert np.isnan(result.outputs["Y"][~keep]).all()
+    np.testing.assert_array_equal(
+        result.outputs["Y"][keep], (want[keep].astype(np.uint32) << 16).view(np.float32)
+    )
+
+
+# ggml blocks to f32 values bit for bit (ggml's dequantize_row_*: an fp16 scale times a
+# small integer is exact in f32), an odd last block included; and f32 to q4_0 blocks as
+# ggml's quantize_row_q4_0_ref writes them: ties of magnitude (the first wins), an
+# all-zero block that starts with -0.0, the largest value negative.
+@pytest.mark.parametrize("fmt", ["q4_0", "q8_0"])
+def test_quant_blocks_to_f32_exactly(fmt):
+    from tvm_tirx.backend.hexagon import quant  # pylint: disable=import-outside-toplevel
+    from tvm_tirx.backend.hexagon.kernels import cpy  # pylint: disable=import-outside-toplevel
+
+    rows, cols = 3, 160
+    data = cpy.quantized_inputs(rows, cols, dtype=fmt, out_dtype=F32)
+    kernel = cpy.make_quantized(rows, cols, dtype=fmt, out_dtype=F32)
+    result = kernel.run(data)
+    assert result.report.verdict == "clean", result.report.format()
+    np.testing.assert_array_equal(result.outputs["Y"], quant.dequantize_rows(data["X"], fmt))
+
+
+def test_q4_0_blocks_from_f32_match_ggml():
+    from tvm_tirx.backend.hexagon import quant  # pylint: disable=import-outside-toplevel
+    from tvm_tirx.backend.hexagon.kernels import cpy  # pylint: disable=import-outside-toplevel
+
+    rows, cols = 4, 256
+    data = cpy.quantized_inputs(rows, cols, seed=5)
+    x = data["X"]
+    x[0, :32] = 0.0
+    x[0, 0] = -0.0
+    x[1, :32] = 1.0
+    x[1, 3], x[1, 7] = -2.0, 2.0  # equal magnitudes: the first, negative one sets d
+    x[1, 32:64] = 0.5
+    x[1, 40], x[1, 41] = 3.0, -3.0  # the first, positive one
+    x[2, 64:96] = -np.arange(32, dtype=np.float32)
+    result = cpy.make_quantized(rows, cols).run(data)
+    assert result.report.verdict == "clean", result.report.format()
+    np.testing.assert_array_equal(result.outputs["Y"], quant.block_rows(x, "q4_0"))
+
+
 def test_f16_round_trip_and_widening_order():
     n = 64
 

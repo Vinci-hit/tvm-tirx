@@ -22,9 +22,11 @@ source row from a scalar load of it.  The team splits the output rows.
 
 * same type: one DDR -> DDR copy per row, no VTCM hop and no HVX
   (``get_rows_thread_sametype``), as ``hxl.copies``;
-* f16 table, f32 output: each row streams through VTCM and HVX widens it
-  (``get_rows_thread_flat``), as ``hxl.stream`` whose load address is
-  data-dependent.
+* f16, bf16 or f8 (e4m3) table, f32 output: each row streams through VTCM
+  and HVX widens it (``get_rows_thread_flat``), as ``hxl.stream`` whose load
+  address is data-dependent.  An f8 vector holds 128 values: two f16 vectors
+  (:func:`~tvm_tirx.backend.hexagon.lite.idioms.f16_from_f8_e4m3`, exact),
+  four f32 ones.  ggml's f8 NaN (``0x7f``) comes out as 480 there.
 
 An index out of range is a bad DMA source: the harness reports the access
 out of bounds for the inputs it runs, and ``symcheck`` reports any
@@ -38,7 +40,45 @@ import numpy as np
 import tvm_tirx.backend.hexagon.lite as hxl
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
-CONVERSIONS = (("float32", "float32"), ("float16", "float16"), ("float16", "float32"))
+#: ggml's ``GGML_TYPE_F8_E4M3``: 4 exponent bits (bias 7), 3 mantissa bits, no infinity.
+F8 = "float8_e4m3fn"
+
+CONVERSIONS = (
+    ("float32", "float32"),
+    ("float16", "float16"),
+    ("bfloat16", "bfloat16"),
+    (F8, F8),
+    ("float16", "float32"),
+    ("bfloat16", "float32"),
+    (F8, "float32"),
+)
+
+#: f8 values per HVX vector.
+F8_LANES = 128
+
+
+def widen_f8_row(dst, src, n: int):
+    """``dst[:n] = src[:n]``: a VTCM row of f8 (e4m3) values to a row of f32 ones.
+
+    Per 128 values: one ``vmem`` load, :func:`~.idioms.f16_from_f8_e4m3` (two f16
+    vectors), :func:`~.idioms.f16_to_f32` on each, four stores, the last ones of
+    the row masked.  Whole vectors in a serial loop, then the tail.
+    """
+
+    def chunk(c, count):
+        halves = hi.f16_from_f8_e4m3(src.vload(c))
+        parts = [part for half in halves for part in hi.f16_to_f32(half)]
+        for p, part in enumerate(parts):
+            left = count - hi.F32_LANES * p
+            if left > 0:
+                dst.vstore(c + hi.F32_LANES * p, part, count=left if left < hi.F32_LANES else None)
+
+    full, tail = divmod(n, F8_LANES)
+    if full:
+        with hxl.serial(full) as i:
+            chunk(i * F8_LANES, F8_LANES)
+    if tail:
+        chunk(full * F8_LANES, tail)
 
 
 def make_kernel(
@@ -79,8 +119,11 @@ def make_kernel(
         w_slots = hxl.vtcm((1, cols), dtype, stages=2, name="w")
         y_slots = hxl.vtcm((1, cols), out_dtype, stages=2, name="y")
 
-        def widen(t, ins, outs):  # the cpy row loop: f16 in, f32 out, any width
-            hi.row_map(lambda v: v, outs[0][0], [ins[0][0]], compute="float32")
+        def widen(t, ins, outs):  # the cpy row loop: f16 or bf16 in, f32 out, any width
+            if dtype == F8:
+                widen_f8_row(outs[0][0], ins[0][0], cols)
+            else:
+                hi.row_map(lambda v: v, outs[0][0], [ins[0][0]], compute="float32")
 
         hxl.stream(
             count,
@@ -95,7 +138,7 @@ def make_kernel(
 def inputs(n_src: int, n_idx: int, cols: int, *, dtype="float32", out_dtype=None, seed=0):
     rng = np.random.default_rng(seed)
     return {
-        "W": rng.standard_normal((n_src, cols)).astype(dtype),
+        "W": (rng.standard_normal((n_src, cols)) * 4).astype(dtype),
         "Idx": rng.integers(0, n_src, n_idx).astype(np.int32),
         "Y": np.zeros((n_idx, cols), out_dtype or dtype),
     }

@@ -28,7 +28,7 @@ import tvm_ffi
 import tvm_tirx
 import tvm_tirx.backend.hexagon.lite as hxl
 import tvm_tirx.testing
-from tvm_tirx.backend.hexagon import harness
+from tvm_tirx.backend.hexagon import harness, quant
 from tvm_tirx.backend.hexagon.kernels import (
     concat,
     cpy,
@@ -183,6 +183,48 @@ def test_softmax_any_width(cols, mask_dtype):
     assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-6))
 
 
+# Rows in column chunks shared by the team: shares of 2, 1 and 0 chunks plus the
+# columns past the chunks (1000 = 7 x 128 + 104); whole chunks only; one thread
+# with an f16 mask; the causal mask leaves whole chunks masked; a row narrower
+# than the chunk.
+@pytest.mark.parametrize(
+    "rows, cols, chunk, mask_dtype, workers",
+    [
+        (3, 1000, 128, F32, 6),
+        (2, 512, 64, None, 6),
+        (5, 300, 64, F16, 1),
+        (4, 4096, 256, F16, 6),
+        (2, 100, 128, None, 6),
+    ],
+)
+def test_softmax_in_column_chunks(rows, cols, chunk, mask_dtype, workers):
+    mask = mask_dtype is not None
+    options = dict(mask=mask, mask_dtype=mask_dtype or F32, chunk=chunk, workers=workers)
+    kernel = softmax.make_kernel(rows, cols, scale=0.5, **options)
+    assert kernel.session.vtcm_bytes() == softmax.layout(rows, cols, **options).vtcm
+    data = softmax.inputs(rows, cols, mask=mask, mask_dtype=mask_dtype or F32)
+    ref = functools.partial(softmax.reference, scale=0.5)
+    assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-6))
+
+
+def test_softmax_layout_fits_the_budget():
+    # Whole rows while two (then one) per slot fit, chunks past that: llama.cpp's
+    # widest perf rows take 0.75 MiB.
+    assert softmax.layout(16, 32768).block == 2
+    assert softmax.layout(16, 65536).block == 1
+    for cols in (131072, 524288):
+        plan = softmax.layout(16, cols, mask=True, mask_dtype=F16)
+        assert plan.chunk == softmax.CHUNK and plan.vtcm < 2**20, plan
+    # A small budget sends 2 x 600 columns to chunks; the kernel is still exact.
+    plan = softmax.layout(2, 600, budget=40 * 1024)
+    assert plan.chunk is not None, plan
+    kernel = softmax.make_kernel(2, 600, budget=40 * 1024, chunk=128)
+    ref = functools.partial(softmax.reference, scale=1.0)
+    assert_clean(kernel.check(softmax.inputs(2, 600), ref, rtol=1e-4, atol=1e-6))
+    with pytest.raises(ValueError, match="not both"):
+        softmax.layout(2, 600, block=1, chunk=128)
+
+
 @pytest.mark.parametrize("m, n, k", [(1, 48, 64), (2, 16, 32), (4, 40, 96)])
 def test_matmul(m, n, k):
     kernel = matmul.make_kernel(m, n, k)
@@ -302,10 +344,27 @@ def test_matmul_hmx_layout_fits_the_budget():
     )
 
 
+# k that ends inside a tile: the weights padded with zero columns on the host, the
+# last activation tile with zeros past k (alone, after whole slices, in a block loop).
+@pytest.mark.parametrize(
+    "m, n, k, options",
+    [
+        (70, 64, 16, {}),
+        (40, 128, 48, {}),
+        (100, 64, 80, {"m_block": 64, "act_cols": 32}),
+        (33, 64, 48, {"workers": 1}),
+    ],
+)
+def test_matmul_hmx_k_padded_to_whole_tiles(m, n, k, options):
+    kernel = matmul.make_hmx_kernel(m, n, k, **options)
+    data = matmul.hmx_inputs(m, n, k)
+    assert_clean(kernel.check(data, matmul.hmx_reference, rtol=2e-3, atol=1e-3))
+
+
 def test_matmul_hmx_options_are_checked():
-    with pytest.raises(ValueError, match="multiple of 32"):
-        matmul.make_hmx_kernel(4, 64, 48)
-    with pytest.raises(ValueError, match="n=96 of 64"):
+    with pytest.raises(ValueError, match="q4_0 weights come in blocks of 32"):
+        matmul.make_hmx_kernel(4, 64, 48, weights="q4_0")
+    with pytest.raises(ValueError, match="n=96 must be a multiple of 64"):
         matmul.make_hmx_kernel(4, 96, 64, nc=2)
     with pytest.raises(ValueError, match="whole 32-row tiles"):
         matmul.make_hmx_kernel(70, 64, 64, m_block=48)
@@ -367,9 +426,33 @@ def test_flash_attn_with_fewer_blocks_than_stages():
     assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
-def test_flash_attn_needs_whole_blocks():
-    with pytest.raises(ValueError, match="multiples of 64"):
-        flash_attn.make_kernel(8, 100, 64, scale=0.125)
+def test_flash_attn_kv_blocks_are_multiples_of_64():
+    with pytest.raises(ValueError, match="multiple of 64"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, bc=96)
+
+
+# Keys that fill no whole KV block (tails of 8, 40 and 44 keys, only a short block)
+# and head sizes padded to 64 (72, 40, 80), with query blocks and one thread.
+@pytest.mark.parametrize(
+    "nq, nkv, d, mask, options",
+    [
+        (40, 200, 64, True, {}),
+        (40, 232, 64, True, {}),
+        (8, 50, 64, False, {}),
+        (33, 230, 72, True, {}),
+        (20, 192, 40, False, {}),
+        (70, 300, 80, True, {"m_block": 32}),
+        (16, 130, 80, True, {"workers": 1}),
+    ],
+)
+def test_flash_attn_any_head_size_and_keys(nq, nkv, d, mask, options):
+    scale = 1 / np.sqrt(d)
+    kernel = flash_attn.make_kernel(nq, nkv, d, scale=scale, mask=mask, **options)
+    plan = flash_attn.layout(nq, nkv, d, mask=mask, m_block=options.get("m_block"))
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    ref = functools.partial(flash_attn.reference, scale=scale)
+    data = flash_attn.inputs(nq, nkv, d, mask=mask)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
 # Query blocks: whole blocks in a run-time loop and a short last block with padding
@@ -392,6 +475,43 @@ def test_flash_attn_in_query_blocks(nq, nkv, d, mask, m_block, workers):
     assert plan.blocks == -(-nq // m_block) and kernel.session.vtcm_bytes() == plan.vtcm
     ref = functools.partial(flash_attn.reference, scale=scale)
     assert_clean(kernel.check(flash_attn.inputs(nq, nkv, d, mask=mask), ref, rtol=1e-2, atol=2e-3))
+
+
+# K and V stored as a KV cache (q8_0 / q4_0 blocks, bf16, f8_e4m3) behind a fourth
+# stage that converts them; K and V of different head sizes (MLA-like); with a short
+# last block, a padded head size, query blocks and one thread.
+@pytest.mark.parametrize(
+    "nq, nkv, d, dv, kv_type, options",
+    [
+        (40, 192, 64, None, "q8_0", {}),
+        (40, 200, 64, None, "q4_0", {}),
+        (33, 192, 96, None, "q8_0", {}),
+        (20, 256, 128, None, "bf16", {}),
+        (20, 230, 64, None, "f8_e4m3", {}),
+        (16, 192, 96, 64, "f16", {}),
+        (70, 192, 64, 128, "q8_0", {"m_block": 32}),
+        (16, 130, 64, None, "q4_0", {"workers": 1}),
+    ],
+)
+def test_flash_attn_kv_cache_types_and_head_sizes(nq, nkv, d, dv, kv_type, options):
+    scale = 1 / np.sqrt(d)
+    kernel = flash_attn.make_kernel(
+        nq, nkv, d, dv=dv, scale=scale, mask=True, kv_type=kv_type, **options
+    )
+    plan = flash_attn.layout(
+        nq, nkv, d, dv=dv, mask=True, kv_type=kv_type, m_block=options.get("m_block")
+    )
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    data = flash_attn.inputs(nq, nkv, d, dv=dv, mask=True, kv_type=kv_type)
+    ref = functools.partial(flash_attn.reference, scale=scale, kv_type=kv_type)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_kv_types_are_checked():
+    with pytest.raises(ValueError, match="unknown K/V type"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, kv_type="q5_0")
+    with pytest.raises(ValueError, match="blocks of 32"):
+        flash_attn.make_kernel(8, 128, 72, scale=0.125, kv_type="q8_0")
 
 
 def test_flash_attn_layout_fits_the_budget():
@@ -600,7 +720,7 @@ def test_unary_parameters_are_checked():
         elementwise.make_unary("relu", 4, 32, params=(1.0, 2.0))
     with pytest.raises(ValueError, match=r"scale takes \(scale, bias\), got 0 value"):
         elementwise.make_unary("scale", 4, 32)
-    with pytest.raises(ValueError, match="float32 or float16"):
+    with pytest.raises(ValueError, match="float32, float16 or bfloat16"):
         elementwise.make_unary("relu", 4, 32, dtype="int32")
 
 
@@ -709,7 +829,7 @@ def test_glu_options_are_checked():
         glu.make_kernel("swiglu", 4, 32, swapped=True)
     with pytest.raises(ValueError, match=r"swiglu_oai takes \(alpha, limit\), got 1 value"):
         glu.make_kernel("swiglu_oai", 4, 32, params=(7.0,))
-    with pytest.raises(ValueError, match="float32 or float16"):
+    with pytest.raises(ValueError, match="float32, float16 or bfloat16"):
         glu.make_kernel("swiglu", 4, 32, dtype="int8")
     with pytest.raises(KeyError):
         glu.make_kernel("selu", 4, 32)
@@ -838,7 +958,7 @@ def test_norm_options_are_checked():
         norm.make_kernel(12, 32, weight=5)
     with pytest.raises(ValueError, match="weight is None, 'row', 'rows' or a number of weight"):
         norm.make_kernel(12, 32, weight="cols")
-    with pytest.raises(ValueError, match="B is float32 or float16, got 'int8'"):
+    with pytest.raises(ValueError, match="B is float32, float16 or bfloat16, got 'int8'"):
         norm.make_kernel(4, 32, add=True, b_dtype="int8")
     with pytest.raises(ValueError, match="squared is not a normal float32"):
         norm.make_kernel(4, 32, kind="l2_norm", weight=None, eps=1e-25)
@@ -1435,7 +1555,66 @@ def test_rope(mode, n_tokens, n_heads, d):
     kernel = rope.make_kernel(n_tokens, n_heads, d, mode=mode)
     ref = functools.partial(rope.reference, mode=mode)
     # Positions up to 512: sincos loses ~|theta| * 2^-24 in its range reduction.
-    assert_clean(kernel.check(rope.inputs(n_tokens, n_heads, d), ref, rtol=1e-4, atol=1e-4))
+    data = rope.inputs(n_tokens, n_heads, d, mode=mode)
+    assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-4))
+
+
+# The rope variants of llama.cpp's perf list against a port of ggml-cpu's loops (not of
+# the kernel's pair plan): partial rotation (20 of 80, neox; 40 of 96, normal), M-RoPE and
+# interleaved M-RoPE (all of a head, and 64 of 256), vision (pairs half a head apart, each
+# section counting from 0), freq factors, backward, f16 / bf16 rows, a strided source.
+@pytest.mark.parametrize(
+    "n_tokens, n_heads, d, options",
+    [
+        (5, 3, 80, {"mode": "neox", "n_dims": 20}),
+        (4, 2, 96, {"mode": "normal", "n_dims": 40}),
+        (4, 2, 128, {"mode": "mrope"}),
+        (4, 2, 128, {"mode": "imrope"}),
+        (4, 2, 256, {"mode": "imrope", "n_dims": 64}),
+        (3, 2, 80, {"mode": "vision"}),
+        (4, 2, 128, {"mode": "neox", "freq_factors": True, "backward": True}),
+        (4, 2, 80, {"mode": "vision", "freq_factors": True}),
+        (4, 2, 128, {"mode": "normal", "dtype": "float16"}),
+        (4, 2, 80, {"mode": "neox", "n_dims": 20, "dtype": "bfloat16", "backward": True}),
+        (4, 2, 64, {"mode": "normal", "src_rows": (8, 128)}),
+        (3, 2, 128, {"mode": "imrope", "dtype": "float16", "src_rows": (8, 256)}),
+    ],
+)
+def test_rope_variants(n_tokens, n_heads, d, options):
+    kernel = rope.make_kernel(n_tokens, n_heads, d, **options)
+    names = ("mode", "n_dims", "freq_factors", "dtype", "src_rows")
+    data = rope.inputs(n_tokens, n_heads, d, **{k: v for k, v in options.items() if k in names})
+    names = ("mode", "n_dims", "backward")
+    ref = functools.partial(rope.reference, **{k: v for k, v in options.items() if k in names})
+    tol = {"float32": 1e-4, "float16": 2e-3, "bfloat16": 2e-2}[options.get("dtype", "float32")]
+    assert_clean(kernel.check(data, ref, rtol=tol, atol=tol))
+
+
+def test_rope_pair_plan_follows_ggml():
+    # M-RoPE: runs of 42 pairs per position kind; imrope: t h w t h w ...; vision: two
+    # sections of 20 pairs, the second counting its exponent from 0 again.
+    comps, exps = rope.pair_plan("mrope", 128, (42, 42, 42, 0))
+    assert comps == [0] * 42 + [1] * 22 and exps == list(range(64))
+    comps, _ = rope.pair_plan("imrope", 128, (42, 42, 42, 0))
+    assert comps[:7] == [0, 1, 2, 0, 1, 2, 0]
+    comps, exps = rope.pair_plan("vision", 40, (20, 20, 0, 0))
+    assert comps == [0] * 20 + [1] * 20 and exps == list(range(20)) * 2
+    assert rope.pair_plan("neox", 20) == ([0] * 10, list(range(10)))
+
+
+def test_rope_options_are_checked():
+    with pytest.raises(ValueError, match="unknown rope mode 'yarn'"):
+        rope.make_kernel(2, 2, 64, mode="yarn")
+    with pytest.raises(ValueError, match="vision rope turns the whole head: n_dims must be d/2=40"):
+        rope.make_kernel(2, 2, 80, mode="vision", n_dims=20)
+    with pytest.raises(ValueError, match="n_dims=21 must be even"):
+        rope.make_kernel(2, 2, 64, mode="neox", n_dims=21)
+    with pytest.raises(ValueError, match="sections are for the multi modes"):
+        rope.make_kernel(2, 2, 64, mode="neox", sections=(1, 1, 1, 0))
+    with pytest.raises(ValueError, match="rope rows are one of"):
+        rope.make_kernel(2, 2, 64, dtype="int8")
+    with pytest.raises(ValueError, match="does not fit a view of 1x64"):
+        rope.make_kernel(2, 2, 64, src_rows=(1, 64))
 
 
 def test_rope_frequencies_are_constants_of_the_kernel():
@@ -2219,3 +2398,279 @@ def test_flash_attn_compiles():
 
 if __name__ == "__main__":
     tvm_tirx.testing.main()
+
+
+# bf16 rows (llama.cpp's perf list has bf16 SWIGLU and RMS_NORM): the row loops widen
+# them to f32 and round back to nearest even.
+@pytest.mark.parametrize("halves", [False, True])
+def test_glu_bf16_rows(halves):
+    rows, cols = 5, 300
+    kernel = glu.make_kernel("swiglu", rows, cols, dtype="bfloat16", halves=halves)
+    data = glu.inputs(rows, cols, dtype="bfloat16", halves=halves)
+    report = kernel.check(data, glu.reference("swiglu"), rtol=1e-2, atol=1e-2)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize("weight", [None, "row"])
+def test_rms_norm_bf16_rows(weight):
+    rows, cols = 7, 300
+    kernel = norm.make_kernel(rows, cols, kind="rms_norm", weight=weight, dtype="bfloat16")
+    data = norm.inputs(rows, cols, weight=weight, dtype="bfloat16")
+    report = kernel.check(data, norm.reference("rms_norm"), rtol=1e-2, atol=1e-2)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize(("dtype", "out_dtype"), [("float32", "bfloat16"), ("bfloat16", "float32")])
+def test_cpy_bf16(dtype, out_dtype):
+    rows, cols = 6, 200
+    kernel = cpy.make_kernel(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    data = elementwise.unary_inputs(rows, cols, op="cpy", dtype=dtype, out_dtype=out_dtype)
+    report = kernel.check(data, elementwise.unary_reference("cpy"), rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+# GET_ROWS of an f8 (e4m3) table (an n-gram table of 160 columns) and of a bf16 one,
+# widened to f32 exactly.
+@pytest.mark.parametrize(
+    ("dtype", "cols"), [(get_rows.F8, 160), (get_rows.F8, 300), ("bfloat16", 100)]
+)
+def test_get_rows_f8_and_bf16(dtype, cols):
+    kernel = get_rows.make_kernel(50, 7, cols, dtype=dtype, out_dtype="float32")
+    data = get_rows.inputs(50, 7, cols, dtype=dtype, out_dtype="float32")
+    report = kernel.check(data, get_rows.reference, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+# CONCAT of q8_0 tensors: blocks move whole, so it is a concatenation of halfword rows.
+@pytest.mark.parametrize(
+    ("ne_a", "nb", "dim"), [((512, 1, 2, 16), 5, 2), ((64, 3, 2, 2), 2, 1), ((64, 3, 1, 1), 96, 0)]
+)
+def test_concat_q8_0(ne_a, nb, dim):
+    ne_b = list(ne_a)
+    ne_b[dim] = nb
+    a, b, axis = concat.ggml_view(list(ne_a), ne_b, dim, fmt="q8_0")
+    kernel = concat.make_kernel(a, b, axis, dtype="uint16")
+    rng = np.random.default_rng(dim)
+    data = {
+        "A": quant.block_rows(rng.standard_normal((a[0], a[1] // 17 * 32)), "q8_0"),
+        "B": quant.block_rows(rng.standard_normal((b[0], b[1] // 17 * 32)), "q8_0"),
+        "Y": np.zeros(concat.out_shape(a, b, axis), np.uint16),
+    }
+    report = kernel.check(data, concat.reference, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    # the same values as concatenating the dequantized tensors
+    y = quant.dequantize_rows(kernel.run(data).outputs["Y"], "q8_0")
+    deq = [quant.dequantize_rows(data[s], "q8_0") for s in "AB"]
+    np.testing.assert_array_equal(y, np.concatenate(deq, axis=1))
+    with pytest.raises(ValueError, match="q8_0 rows are blocks of 32 values"):
+        concat.ggml_view([48, 2], [48, 3], 1, fmt="q8_0")
+
+
+# CPY between f32 and q4_0 (llama.cpp's perf list: [8192, 512, 2] both ways) and from q8_0.
+@pytest.mark.parametrize(
+    ("dtype", "out_dtype", "rows", "cols"),
+    [
+        ("float32", "q4_0", 3, 96),
+        ("float32", "q4_0", 5, 1024),
+        ("q4_0", "float32", 4, 256),
+        ("q8_0", "float32", 3, 160),
+    ],
+)
+def test_cpy_quantized(dtype, out_dtype, rows, cols):
+    kernel = cpy.make_kernel(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    data = cpy.quantized_inputs(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    if out_dtype == "float32":
+        reference = cpy.dequantized_reference(dtype)
+    else:
+        reference = lambda X, **_: {"Y": quant.block_rows(X, out_dtype)}  # noqa: E731
+    report = kernel.check(data, reference, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def test_cpy_quantized_options_are_checked():
+    with pytest.raises(ValueError, match=r"cpy float32 -> q8_0: supported are"):
+        cpy.make_kernel(2, 64, out_dtype="q8_0")
+    with pytest.raises(ValueError, match="q4_0 rows are blocks of 32 values, got 48 columns"):
+        cpy.make_kernel(2, 48, out_dtype="q4_0")
+
+
+# -- layouts: batched transposes, row permutes, views, batched matmul --------------------
+
+
+# ggml's cont of a 3-D tensor with its first two axes swapped: every matrix turned.
+@pytest.mark.parametrize(
+    ("rows", "cols", "dtype", "batch", "workers"),
+    [(40, 24, F32, 3, 6), (64, 32, F16, 2, 4), (32, 48, "bfloat16", 2, 6), (5, 3, F32, 4, 2)],
+)
+def test_cpy_transposed_batch(rows, cols, dtype, batch, workers):
+    kernel = cpy.make_transposed(rows, cols, dtype=dtype, batch=batch, workers=workers)
+    data = cpy.inputs(rows, cols, dtype=dtype, transposed=True, batch=batch)
+    assert_clean(kernel.check(data, cpy.transposed_reference, rtol=0, atol=0))
+
+
+@pytest.mark.parametrize(("ne", "dtype"), [((64, 5, 3, 1), F32), ((40, 6, 2, 2), F16)])
+def test_cpy_permuted(ne, dtype):
+    kernel = cpy.make_permuted(ne, [0, 2, 1, 3], dtype=dtype)
+    assert kernel.workers == 1 and kernel.session.vtcm_bytes() == 0
+    rng = np.random.default_rng(1)
+    rows = ne[1] * ne[2] * ne[3]
+    data = {
+        "X": (rng.standard_normal((rows, ne[0])) * 100).astype(dtype),
+        "Y": np.zeros((ne[3] * ne[1], ne[2] * ne[0]), dtype),
+    }
+    report = kernel.check(data, cpy.permuted_reference(ne, [0, 2, 1, 3]), rtol=0, atol=0)
+    assert_clean(report)
+
+
+def test_cpy_permuted_is_one_window_per_matrix():
+    script = cpy.make_permuted((64, 5, 3, 2), [0, 2, 1, 3]).func.script()
+    pushes = re.findall(r"T\.hexagon\.dma_push\((.*)\)\n", script)
+    assert len(pushes) == 1 and "T.hvx." not in script, script  # one push in a loop of 6
+    # 5 rows of 64 elements go to every third row of Y: 3 * 64 elements apart.
+    assert re.fullmatch(
+        r"T\.address_of\(Y\[.*\]\), T\.address_of\(X\[.*\]\), 768, 256, .*", pushes[0]
+    )
+    with pytest.raises(ValueError, match=r"perm \[0, 2, 1, 3\], got \[1, 0, 2, 3\]"):
+        cpy.make_permuted((64, 5, 3, 1), [1, 0, 2, 3])
+
+
+# test-backend-ops' concat views: a and b as corners of larger parents (bits 1, 2, 4, 8),
+# b transposed (bit 16, the GDN conv input), alone or with a view a.
+GGML_CONCAT = [
+    ((3, 40, 1, 1), 24, 0, 16),
+    ((3, 40, 2, 1), 5, 0, 17),
+    ((4, 3, 2, 2), 2, 1, 3),
+    ((4, 3, 2, 2), 3, 2, 12),
+    ((5, 2, 3, 1), 4, 0, 2),
+    ((6, 4, 1, 2), 1, 3, 1),
+]
+
+
+@pytest.mark.parametrize(("ne_a", "nb", "dim", "v"), GGML_CONCAT)
+def test_concat_ggml_views(ne_a, nb, dim, v):
+    ne_b = list(ne_a)
+    ne_b[dim] = nb
+    kernel = concat.make_ggml_kernel(ne_a, ne_b, dim, v=v)
+    assert kernel.workers == (6 if v & 16 else 1)
+    data = concat.ggml_inputs(ne_a, ne_b, dim, v=v)
+    reference = concat.ggml_kernel_reference(ne_a, ne_b, dim, v=v)
+    assert_clean(kernel.check(data, reference, rtol=0, atol=0))
+
+
+def test_concat_ggml_views_are_laid_out_like_test_backend_ops():
+    # test_concat: a view grows its parent along axes 1, 2 (bit 1: [ne0*2, ne1*4, ne2*3, ne3])
+    assert concat.side_layout([3, 8, 2, 1], 1, "a") == ("rows", [6, 32, 6, 1])
+    assert concat.side_layout([3, 8, 2, 1], 16, "b") == ("turned", [8, 3, 2, 1])
+    assert concat.side_layout([3, 8, 2, 1], 16, "a") == ("rows", [3, 8, 2, 1])
+    with pytest.raises(ValueError, match="other axes differ"):
+        concat.make_ggml_kernel([3, 8, 1, 1], [4, 9, 1, 1], 0)
+
+
+# L2_NORM of the q, k or v part of a fused projection: runs of 16 rows, 16 * parts apart.
+@pytest.mark.parametrize(
+    ("rows", "cols", "x_view", "block"),
+    [(32, 64, (64, 16, 32, 16), 2), (24, 100, (72, 4, 12, 8), 4), (6, 32, (6, 6, 6, 0), 3)],
+)
+def test_norm_of_a_strided_view(rows, cols, x_view, block):
+    options = {"kind": "l2_norm", "weight": None, "eps": 1e-12, "x_view": x_view}
+    kernel = norm.make_kernel(rows, cols, block=block, **options)
+    data = norm.inputs(rows, cols, **options)
+    assert data["X"].shape == (x_view[0], cols)
+    assert_clean(kernel.check(data, norm.reference(**options), rtol=1e-5, atol=1e-6))
+
+
+def test_norm_view_options_are_checked():
+    with pytest.raises(ValueError, match=r"x_view \(40, 16, 32, 16\) reads past 40 parent rows"):
+        norm.make_kernel(32, 64, kind="l2_norm", weight=None, x_view=(40, 16, 32, 16))
+    with pytest.raises(ValueError, match="blocks of 3 rows straddle runs of 4 rows"):
+        norm.make_kernel(8, 64, kind="l2_norm", weight=None, block=3, x_view=(16, 4, 8, 0))
+
+
+# Batched mul_mat with broadcast (grouped-query attention, n=1 decode): KQ of a K cache
+# stored token by token (rows a_cols apart, heads a_stride apart), KQV of rows of 2 * k.
+BATCHED = [
+    (40, 1, 32, 4, 2, {}),
+    (20, 1, 32, 4, 2, {"a_cols": 64, "a_stride": 32}),
+    (8, 1, 96, 4, 4, {"a_cols": 192}),
+    (20, 2, 64, 3, 1, {"m_block": 6, "workers": 4}),
+    (33, 1, 48, 2, 1, {"m_block": 8, "workers": 1}),
+]
+
+
+@pytest.mark.parametrize(("m", "n", "k", "batches", "ratio", "options"), BATCHED)
+def test_matmul_batched(m, n, k, batches, ratio, options):
+    kernel = matmul.make_batched(m, n, k, batches=batches, ratio=ratio, **options)
+    layout = {key: options[key] for key in ("a_cols", "a_stride") if key in options}
+    data = matmul.batched_inputs(m, n, k, batches=batches, ratio=ratio, **layout)
+    reference = matmul.batched_reference(m, n, k, batches=batches, ratio=ratio, **layout)
+    assert_clean(kernel.check(data, reference, rtol=1e-4, atol=1e-4))
+
+
+def test_matmul_batched_options_are_checked():
+    assert matmul.a_rows(20, 32, 2, 64, 32) == 20  # two heads side by side in each row
+    assert matmul.a_rows(8, 96, 1, 192, 8 * 192) == 8
+    with pytest.raises(ValueError, match="6 activation matrices do not share 1 weights"):
+        matmul.make_batched(8, 1, 32, batches=6, ratio=4)
+    with pytest.raises(ValueError, match="a row of k=32 from column 16 % 40 leaves the operand"):
+        matmul.make_batched(8, 1, 32, batches=2, a_cols=40, a_stride=16)
+
+
+# test-backend-ops' RMS_NORM_MUL_ROPE graph in one kernel: rms_norm of every head, times a
+# weight of d, rope, and (a K cache) set_rows into f16 rows of a destination.
+NORM_ROPE = [
+    (3, 4, 128, {"mode": "neox", "norm_eps": 1e-6, "norm_weight": True}),
+    (
+        5,
+        2,
+        128,
+        {
+            "mode": "neox",
+            "norm_eps": 1e-6,
+            "norm_weight": True,
+            "dst_rows": 12,
+            "out_dtype": "float16",
+        },
+    ),
+    (4, 2, 64, {"mode": "normal", "norm_eps": 1e-5, "dtype": "float16", "out_dtype": "float32"}),
+    (
+        4,
+        3,
+        64,
+        {
+            "mode": "normal",
+            "n_dims": 32,
+            "norm_eps": 1e-6,
+            "norm_weight": True,
+            "dst_rows": 6,
+            "out_dtype": "bfloat16",
+        },
+    ),
+    (3, 2, 128, {"mode": "imrope", "norm_eps": 1e-6, "norm_weight": True, "src_rows": (4, 128)}),
+    (2, 2, 64, {"mode": "neox", "dtype": "float16", "out_dtype": "float32", "dst_rows": 3}),
+]
+
+
+@pytest.mark.parametrize("n_tokens, n_heads, d, options", NORM_ROPE)
+def test_rope_fused_with_rms_norm_and_set_rows(n_tokens, n_heads, d, options):
+    kernel = rope.make_kernel(n_tokens, n_heads, d, **options)
+    data = rope.inputs(n_tokens, n_heads, d, **options)
+    names = ("mode", "n_dims", "norm_eps")
+    ref = functools.partial(
+        rope.reference, n_heads=n_heads, **{k: v for k, v in options.items() if k in names}
+    )
+    tol = {"float32": 1e-4, "float16": 2e-3, "bfloat16": 2e-2}
+    worst = max(tol[options.get("dtype", F32)], tol[options.get("out_dtype", F32)])
+    assert_clean(kernel.check(data, ref, rtol=worst, atol=worst))
+
+
+def test_rope_fused_operands_and_options():
+    kernel = rope.make_kernel(3, 2, 64, norm_eps=1e-6, norm_weight=True, dst_rows=5)
+    assert [p.name for p in kernel.func.params] == ["X", "Pos", "W", "Idx", "Y"]
+    script = kernel.func.script()
+    assert "Y: T.Tensor((10, 64), T.float32)" in script  # 5 destination rows of 2 heads
+    # a token's heads go to the row its index names, read from VTCM: one descriptor
+    assert re.search(r"dma_push\(T\.address_of\(Y\[v_\d+ \* 2, 0\]\)", script), script
+    with pytest.raises(ValueError, match="norm_weight multiplies the rms_norm: give norm_eps"):
+        rope.make_kernel(3, 2, 64, norm_weight=True)
+    with pytest.raises(ValueError, match=r"rope rows are one of .*, got Y 'int8'"):
+        rope.make_kernel(3, 2, 64, out_dtype="int8")
