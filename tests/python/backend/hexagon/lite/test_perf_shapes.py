@@ -103,7 +103,6 @@ def _rows(ne):
 
 # ---------------------------------------------------------------------------- the cases
 
-_FA_Q = "per-head state: all nq query rows (q_rows, q_tiles, o_acc, mask slots) stay in VTCM"
 _ROW = "a whole row per slot (x and y, per worker): no column chunks for long rows"
 
 
@@ -181,7 +180,6 @@ def _cases():
                         lambda hs=hs, kv=kv, nb=nb: flash_attn.make_kernel(
                             nb, kv, hs, scale=hs**-0.5, mask=True
                         ),
-                        _FA_Q,
                     )
                 )
     for kv in (4096, 16384, 65536, 131072):
@@ -197,7 +195,6 @@ def _cases():
                     lambda kv=kv, nb=nb: flash_attn.make_kernel(
                         nb, kv, 256, scale=256**-0.5, mask=True
                     ),
-                    _FA_Q,
                 )
             )
     add(
@@ -630,16 +627,9 @@ def measure(case: Case) -> Measure:
 
 
 #: The cases over budget, from ``--over-ids``: the to-do list.  2026-12-11, main b32c94f:
-#: 30 cases; the 10 MUL_MAT ones left the list when the matmuls went to activation blocks.
+#: 30 cases; the 10 MUL_MAT ones left the list when the matmuls went to activation blocks,
+#: the 8 FLASH_ATTN_EXT ones (4096 queries) when attention went to query blocks.
 _OVER_IDS = {
-    "FLASH_ATTN_EXT-hs=128kv=4096nb=4096mask-f16kv",
-    "FLASH_ATTN_EXT-hs=128kv=65536nb=4096mask-f16kv",
-    "FLASH_ATTN_EXT-hs=256kv=4096nb=4096mask-f16kv",
-    "FLASH_ATTN_EXT-hs=256kv=65536nb=4096mask-f16kv",
-    "FLASH_ATTN_EXT-hs=512kv=4096nb=4096mask-f16kv",
-    "FLASH_ATTN_EXT-hs=512kv=65536nb=4096mask-f16kv",
-    "FLASH_ATTN_EXT-hs=64kv=4096nb=4096mask-f16kv",
-    "FLASH_ATTN_EXT-hs=64kv=65536nb=4096mask-f16kv",
     "SOFT_MAX-[131072,16]-f32",
     "SOFT_MAX-[131072,1]-f32",
     "SOFT_MAX-[131072,4]-f32",
@@ -700,6 +690,14 @@ def test_mul_mat_vtcm_does_not_grow_with_the_tokens(weights):
         plan = matmul.hmx_layout(tokens, 4096, 14336, weights=weights)
         assert plan.vtcm <= VTCM_BYTES and plan.m_tiles * 32 < tokens
     assert matmul.layout(4096, 4096, 14336).vtcm <= VTCM_BYTES
+
+
+@pytest.mark.parametrize("hs", [64, 128, 256, 512])
+def test_flash_attn_vtcm_does_not_grow_with_the_queries(hs):
+    # The 4096-query cases, and four times their queries: more blocks, not more VTCM.
+    for nq in (4096, 16384):
+        plan = flash_attn.layout(nq, 4096, hs, mask=True)
+        assert plan.vtcm <= VTCM_BYTES and plan.m_tiles * 32 < nq, plan
 
 
 def _mib(n):
