@@ -45,3 +45,29 @@ Classes
    RunResult
    SymcheckResult
    CheckFailed
+
+Rust engine
+-----------
+
+.. automodule:: tvm_tirx.backend.hexagon.harness.native
+   :no-members:
+
+.. currentmodule:: tvm_tirx.backend.hexagon.harness.native
+
+.. autosummary::
+   :toctree: generated/
+
+   run
+   available
+
+.. automodule:: tvm_tirx.backend.hexagon.harness.diff
+   :no-members:
+
+.. currentmodule:: tvm_tirx.backend.hexagon.harness.diff
+
+.. autosummary::
+   :toctree: generated/
+
+   run_both
+   compare
+   summarize

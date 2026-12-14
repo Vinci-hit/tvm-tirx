@@ -201,8 +201,15 @@
    limitations under the License.
 
 ------------------------------------------------------------------------------------
-This product bundles the following third-party component. See licenses/ for its
-license text. External dependencies are distributed under their own licenses.
+This product bundles the following third-party components. See licenses/ for the
+license texts. External dependencies are distributed under their own licenses.
+
+Apache License 2.0
+------------------
+
+rust/tirx-hexagon-harness/src/vendor/sync_partial_order.rs
+rust/tirx-hexagon-harness/src/vendor/transactional_interval_map.rs
+    from mlc-ai/tirx-harness (https://github.com/mlc-ai/tirx-harness)
 
 MIT License
 -----------

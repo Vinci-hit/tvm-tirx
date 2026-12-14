@@ -182,6 +182,8 @@ FMT_MAP = {
 # Files and patterns to skip (3rdparty, generated files, etc.).
 SKIP_LIST: list[str] = [
     "3rdparty/*",
+    # Copied from mlc-ai/tirx-harness (Apache-2.0) with a header naming the source.
+    "rust/tirx-hexagon-harness/src/vendor/*",
     ".github/*",
     "*.json",
     "*.txt",

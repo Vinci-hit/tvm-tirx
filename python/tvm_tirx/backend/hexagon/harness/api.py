@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -73,6 +74,7 @@ def run(
     max_steps: int = 50_000_000,
     fill: int = 0x00,
     check_fill: bool = True,
+    _shadow: bool = True,
 ) -> RunResult:
     """Interpret ``func`` on the CPU with concrete ``inputs``.
 
@@ -138,8 +140,23 @@ def run(
             max_steps=2 * interp.steps + 10_000,
             fill=0xFF if fill != 0xFF else 0x00,
             check_fill=False,
+            _shadow=False,
         )
         _compare_fills(result, other, fill, interp.uninit_reads)
+    if _shadow and os.environ.get("TIRX_HEXAGON_HARNESS_DIFF"):
+        from . import diff  # pylint: disable=import-outside-toplevel
+
+        # Shadow run of the Rust engine for harness/diff.py; the result is unchanged.
+        options = dict(
+            target=target,
+            vtcm_capacity=vtcm_capacity,
+            num_threads=num_threads,
+            queue_capacity=queue_capacity,
+            max_steps=max_steps,
+            fill=fill,
+            check_fill=check_fill,
+        )
+        diff.shadow(result, func, inputs, options)
     return result
 
 
