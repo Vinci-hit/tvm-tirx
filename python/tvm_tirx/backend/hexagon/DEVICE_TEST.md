@@ -241,7 +241,7 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 | 8 | GET_ROWS、SET_ROWS、CONCAT、PAD、REPEAT、ROLL、FILL、TRI | 同名模块的 `make_kernel` | 纯数据搬运、非对齐访问 | 撤回，0 个验收：选的固定形状测试里没有，OK 全是原版算的。正在返工，见下面“第 8 组” |
 | 9 | ROPE | `rope.make_kernel` | sin/cos、奇偶交错 | 未测 |
 | 10 | MUL_MAT（f32） | `matmul.make_kernel` | HVX 乘加 | 未测 |
-| 11 | MUL_MAT（f16、Q4_0、Q8_0） | `matmul.make_hmx_kernel` | HMX 队列；权重 tile 布局要和 llama.cpp 重排后的一致 | 2026-12-11：Q4_0 prefill（4096 x 14336，512 token）起不来，内核要 49,960,960 字节 VTCM。权重 tile 布局和 `-mhmx` 构建已核对无误。内核之后改成激活按块分块（见下面“矩阵乘的分块”），待重测 |
+| 11 | MUL_MAT（f16、Q4_0、Q8_0） | `matmul.make_hmx_kernel` | HMX 队列；权重 tile 布局要和 llama.cpp 重排后的一致 | 2026-12-11：Q4_0 prefill（4096 x 14336，512 token）起不来，内核要 49,960,960 字节 VTCM。权重 tile 布局和 `-mhmx` 构建已核对无误。内核之后改成激活按块分块（见下面“矩阵乘的分块”）。2026-12-14：f16 在 512 x 4096 x 14336 上 OK；Q4_0 / Q8_0 出 NaN，原因是内核按 640 / 1152 字节一行读 DDR 里的权重，而 llama.cpp 重排后是 576 / 1088 字节紧挨着放（见下面“量化权重在 DDR 里的布局”），已修，待重测 |
 | 12 | FLASH_ATTN_EXT | `flash_attn.make_kernel` | HMX 和线程组配合 | 未测。2026-12-14 起 query 按块分块（见下面“flash attention 的 query 分块”），4096 个 query 的 perf 用例才放得下 |
 
 双证合计 13 个算子：ADD、SUB、ABS、NEG、SQR、SQRT、SWIGLU、RMS_NORM、SOFT_MAX、SUM_ROWS、SUM、ARGMAX、CUMSUM。
@@ -310,6 +310,16 @@ SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那�
 - decode（1 到 8 token）的布局没变（1 块，每个 job 2 个列 tile），Q8_0 的 decode 之前也超预算（9.1 MiB），现在 7.6 MiB。
 
 接进 llama.cpp 时内核的参数表没变（`Wt`、`X`、`Y`），形状仍然在生成时定死。重测时除了正确性，要记下原版同用例的 `vtcm` 和 `usec`，块数是我们这边和原版最可能不同的地方。
+
+## 量化权重在 DDR 里的布局（2026-12-14）
+
+Q4_0 / Q8_0 的 HMX 矩阵乘在设备上出 NaN（f16 同形状正常）。原因不在 dequant 指令：我们的指令序列和 llama.cpp 的 `dequantize_q4_0_fp16_tile_step` / `dequantize_q8_0_fp16_tile_step` 一模一样。原因是权重的 tile 间距：
+
+- llama.cpp 重排后的张量里（`repack_to_tiled_grid_32`，`htp_tensor_get_tile_size`），tile 在 DDR 里紧挨着放，Q4_0 每个 576 字节、Q8_0 每个 1088 字节，整个张量正好是 `ggml_nbytes`。
+- 只有搬进 VTCM 时才补到 640 / 1152（`htp_tensor_get_tile_padded_size`），这样 scale 能用对齐的 `vmem` 读；补齐是 DMA 做的：源行 576 字节，目的行间距 640。
+- 之前我们的 `quant.tiles` 和内核都把 DDR 也当成 640 / 1152 一行，所以拿 llama.cpp 的缓冲区当 `Wt` 时，第一个 tile 之后全部错位，scale 读到了别的 tile 的量化字节（会是 inf / NaN）。harness 里喂 llama.cpp 的布局能复现（64 x 64 x 64：q4_0 4096 个输出里 399 个非有限值，q8_0 1370 个）。
+
+现在 `Wt` 是 `(n/32 * k/32, 576)`（Q8_0 是 1088）的 uint8，直接传 llama.cpp 的 `src0->data` 就行；DMA 描述符是 `dst 间距 640, src 间距 576, 宽 576`。FFI 那边 `Wt` 的 DLTensor 形状要跟着改成 576 / 1088。
 
 ## flash attention 的 query 分块（2026-12-14）
 

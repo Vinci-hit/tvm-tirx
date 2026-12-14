@@ -234,7 +234,12 @@ def _hmx_sizes(mct, nc, kct, kt, weights, depth, w16_stages):
     if weights == "f16":
         sizes["w"] = hxl.hmx_tiles_bytes(nc * kt, stages=depth)
     else:
-        sizes["wq"] = hxl.vtcm_bytes((nc * kt, quant.TILE_BYTES[weights]), "uint8", stages=depth)
+        sizes["wq"] = hxl.vtcm_bytes(
+            (nc * kt, quant.TILE_BYTES[weights]),
+            "uint8",
+            stages=depth,
+            pitch=quant.TILE_PITCH[weights],
+        )
         sizes["w16"] = hxl.hmx_tiles_bytes(nc * kt, stages=w16_stages)
     return sizes
 
@@ -317,7 +322,9 @@ def make_hmx_kernel(
 
     ``Wt`` is ``W`` tiled by the host (:func:`hmx_inputs`): ``n/32 x ceil(k/32)``
     tiles, column tile major, either fp16 tiles in HMX layout (``weights="f16"``)
-    or llama.cpp's ``q4_0`` / ``q8_0`` tiles (``hexagon.quant``).  ``n`` must
+    or llama.cpp's ``q4_0`` / ``q8_0`` tiles (``hexagon.quant``) as its repacked
+    tensor holds them: 576 / 1088 bytes each, back to back (the DMA pads each
+    to 640 / 1152 bytes in VTCM, as llama.cpp's does).  ``n`` must
     be a multiple of 32 (of ``32 * nc``).  fp16 weights take any ``k``: the
     host pads ``W`` with zero columns to whole tiles, as llama.cpp pads flat
     weights in VTCM (``HTP_MM_FLAG_PAD_K``), and the last activation tile
@@ -379,8 +386,12 @@ def make_hmx_kernel(
         act = hxl.hmx_tiles(mct * kt, name="act")  # one block's activations, [r][d]
         scales = hxl.vtcm((128,), "float16", name="scales", align=256)
         if quantized:
-            w_slots = hxl.vtcm(
-                (nc * kt, quant.TILE_BYTES[weights]), "uint8", stages=depth, name="wq"
+            w_slots = hxl.vtcm(  # tiles back to back in DDR, a vector apart here
+                (nc * kt, quant.TILE_BYTES[weights]),
+                "uint8",
+                stages=depth,
+                pitch=quant.TILE_PITCH[weights],
+                name="wq",
             )
             w16 = hxl.hmx_tiles(nc * kt, stages=w16_stages, name="w16")  # job t reads w16[t % 2]
         else:
