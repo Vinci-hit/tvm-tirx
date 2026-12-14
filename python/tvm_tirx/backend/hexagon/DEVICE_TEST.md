@@ -323,6 +323,24 @@ SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那�
 
 接进 llama.cpp 时参数表没变（`Q`、`K`、`V`、`Mask`、`Out`），还是一个头、形状生成时定死。
 
+## 真实形状清单做完（2026-12-14）
+
+`test_perf_shapes.py` 现在是 444 个用例全部 fits，没有 xfail（超预算），也没有 skip（表达不了）。最大的是 f32 矩阵乘 512 token（7.84 MiB），其次是 Q8_0 decode（7.62 MiB）。和上面两节一样，只在云端 harness 上验证过，没上设备。这一轮补的内核入口：
+
+| perf 用例 | 内核 | 要注意的 |
+| --- | --- | --- |
+| SOFT_MAX 列数 >= 65536 | `softmax.make_kernel`（自动按列分块） | 两遍：先 max / sum，再归一化；一行由整个线程组分 |
+| MUL_MAT k 不是 32 的倍数，FLASH_ATTN_EXT kv 不是 64 的倍数、head size 40 / 72 / 80 | `matmul.make_hmx_kernel`、`flash_attn.make_kernel` | 补零，或最后一块短 |
+| FLASH_ATTN_EXT MLA（hsk != hsv）、q8_0 / q4_0 / bf16 / f8 KV | `flash_attn.make_kernel(dv=, kv_type=)` | KV 按 ggml 的行布局（`quant.block_rows`） |
+| bf16 GLU / RMS_NORM / CPY，f8 GET_ROWS，q8_0 CONCAT，f32 <-> q4_0 CPY | 各自的 `make_kernel` | q4_0 量化和 ggml 参考实现逐位一致 |
+| ROPE 部分旋转、M-RoPE、imrope、vision、freq factors、backward | `rope.make_kernel(mode=, n_dims=, ...)` | 参考是独立移植的 ggml-cpu 循环 |
+| batched / broadcast MUL_MAT（KQ、KQV，n=1） | `matmul.make_batched` | HVX 路径，A 按 ggml 的步长读（permute 过的 K、2*n_kv 行的 V） |
+| L2_NORM strided、CONCAT 非连续（GDN）、CPY permute [0,2,1,3]、batched transpose | `norm.make_kernel(x_view=)`、`concat.make_ggml_kernel`、`cpy.make_permuted`、`cpy.make_transposed(batch=)` | 视图按父张量传进来 |
+| MEAN | `reduce.make_kernel(kind="mean")` | 原版 HTP 不支持 MEAN，会落回 CPU；拿它比性能比的是 CPU |
+| RMS_NORM_MUL_ROPE | `rope.make_kernel(norm_eps=, norm_weight=, out_dtype=, dst_rows=)`；`rope=0` 的那个就是 `norm.make_kernel` | 我们一个内核做完 norm、乘权重、rope、set_rows；原版是 RMS_NORM_MUL、ROPE、SET_ROWS 三个 op。`Idx` 是 int32，`test-backend-ops` 给的行号是 int64，接的时候要先转 |
+
+上机顺序还是先正确性后性能，每个算子按上面的验收规则单独留记录。
+
 ## 2026-12-11 仓库里改了什么
 
 都只在云端的主机上验证过，没上设备：
