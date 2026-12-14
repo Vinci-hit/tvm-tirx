@@ -36,10 +36,14 @@ of the concatenation, so they must be the axes *above* ggml's ``dim``: for
 ``(11, 1274)`` keeps the element counts but joins the wrong pieces.
 
 Quantized sides (ggml blocks) are rows of halfwords here: blocks move whole.
+:func:`make_ggml_kernel` takes ggml's shapes with non-contiguous sides: views
+whose rows are runs of a parent's rows (a DMA window per run) and a transposed
+side, which the team turns into its window of ``Y`` with gathers (the
+transposing ``cpy``'s tiles).
 
 Not covered: sides of another type than the result (llama.cpp streams those
-through VTCM and converts, like the converting ``cpy``), transposed sides and
-its ``gather_rows`` path for narrow strided rows.
+through VTCM and converts, like the converting ``cpy``) and its ``gather_rows``
+path for narrow strided rows.
 """
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
@@ -120,6 +124,130 @@ def make_kernel(a_shape, b_shape, axis: int, *, dtype: str = "float32", block: i
             hi.copy(hxl.rows(Y, r0, n, cols=(c0, width)), hxl.rows(side, 0, n), block=block)
 
     return concat
+
+
+#: test-backend-ops' view bits of a concat side: the parent's ``ne`` multipliers of a
+#: non-contiguous view (``a``: bits 1 and 4, ``b``: bits 2 and 8); bit 16 turns ``b``.
+_VIEW_GROWTH = {1: (2, 4, 3, 1), 4: (1, 1, 2, 4), 2: (3, 2, 4, 1), 8: (1, 1, 3, 2)}
+
+
+def side_layout(ne, v: int, side: str):
+    """How a side of ``ggml_concat`` lies in memory: ``("rows", parent)`` or ``("turned", mem)``.
+
+    ``"rows"``: the side is the leading ``ne`` corner of a contiguous ``parent``
+    (``parent == ne`` for a contiguous side): row ``(i1, i2, i3)`` of it is
+    parent row ``(i3 * P2 + i2) * P1 + i1``, its first ``ne0`` elements.
+    ``"turned"``: ``ggml_transpose`` of a contiguous ``mem = [ne1, ne0, ne2, ne3]``.
+    """
+    ne = list(ne)
+    bits = (1, 4) if side == "a" else (2, 8)
+    for bit in bits:
+        if v & bit:
+            return "rows", [n * g for n, g in zip(ne, _VIEW_GROWTH[bit])]
+    if side == "b" and v & 16:
+        return "turned", [ne[1], ne[0], ne[2], ne[3]]
+    return "rows", ne
+
+
+def _flat(ne):
+    """A contiguous ggml tensor as 2-D: rows of ``ne0``."""
+    return int(np.prod(ne[1:])), int(ne[0])
+
+
+def make_ggml_kernel(ne_a, ne_b, dim: int, *, dtype: str = "float32", v: int = 0, workers: int = 6):
+    """ggml's ``concat(A, B, dim)`` with test-backend-ops' views ``v`` of the sides.
+
+    A side that is a view (``v`` bits 1, 2, 4, 8) is passed as its whole
+    parent tensor, flattened to rows of the parent's ``ne0``
+    (:func:`side_layout`); each run of its rows that is consecutive in the
+    parent goes to ``Y`` as one DMA window, from one thread.  A transposed
+    ``B`` (bit 16, the GDN conv input: ``[3, channels]`` and the tokens as
+    columns) is turned by the team into its window of ``Y``
+    (:func:`.cpy.transpose_tiles`).  ``Y`` is contiguous, rows of ``Y.ne0``.
+    """
+    from tvm_tirx.backend.hexagon.kernels import cpy  # pylint: disable=import-outside-toplevel
+
+    ne_a = [int(x) for x in ne_a] + [1] * (4 - len(ne_a))
+    ne_b = [int(x) for x in ne_b] + [1] * (4 - len(ne_b))
+    if any(ne_a[i] != ne_b[i] for i in range(4) if i != dim):
+        raise ValueError(f"concat of ne {ne_a} and {ne_b} along {dim}: other axes differ")
+    ne_y = list(ne_a)
+    ne_y[dim] += ne_b[dim]
+    layouts = {"A": side_layout(ne_a, v, "a"), "B": side_layout(ne_b, v, "b")}
+    sides = {"A": (ne_a, [0, 0, 0, 0]), "B": (ne_b, [ne_a[i] if i == dim else 0 for i in range(4)])}
+    abi = {name: hxl.Tensor(_flat(layouts[name][1]), dtype) for name in ("A", "B")}
+    abi["Y"] = hxl.Tensor(_flat(ne_y), dtype)
+    turned = layouts["B"][0] == "turned"
+
+    def y_row(i1, i2, i3):
+        return (i3 * ne_y[2] + i2) * ne_y[1] + i1
+
+    def concat(A, B, Y):
+        hxl.device_entry(workers=workers if turned else 1)
+        tensors = {"A": A, "B": B}
+        for name in ("A", "B"):
+            kind, parent = layouts[name]
+            ne, off = sides[name]
+            if kind == "turned":  # each (i2, i3) matrix of B, turned into Y's rows
+                cpy.transpose_tiles(
+                    tensors[name],
+                    Y,
+                    ne[0],
+                    ne[1],
+                    dtype=dtype,
+                    batch=ne[2] * ne[3],
+                    src_row=lambda b, ne=ne: b * ne[0],
+                    dst_row=lambda b, ne=ne, off=off: y_row(
+                        off[1], b % ne[2] + off[2], b // ne[2] + off[3]
+                    ),
+                    dst_col=off[0],
+                )
+                continue
+            with hxl.leader():  # windows of consecutive rows: DMA only
+                with hxl.serial(ne[2] * ne[3]) as k:
+                    i2, i3 = k % ne[2], k // ne[2]
+                    src = (i3 * parent[2] + i2) * parent[1]
+                    dst = y_row(off[1], i2 + off[2], i3 + off[3])
+                    hi.copy(
+                        hxl.rows(Y, dst, ne[1], cols=(off[0], ne[0])),
+                        hxl.rows(tensors[name], src, ne[1], cols=(0, ne[0])),
+                    )
+
+    return hxl.kernel(operands=abi)(concat)
+
+
+def ggml_inputs(ne_a, ne_b, dim: int, *, dtype: str = "float32", v: int = 0, seed: int = 0):
+    """Operands of :func:`make_ggml_kernel`: the parents (or memory) of the sides, and ``Y``."""
+    rng = np.random.default_rng(seed)
+    ne_a = [int(x) for x in ne_a] + [1] * (4 - len(ne_a))
+    ne_b = [int(x) for x in ne_b] + [1] * (4 - len(ne_b))
+    ne_y = list(ne_a)
+    ne_y[dim] += ne_b[dim]
+    data = {}
+    for name, ne, side in (("A", ne_a, "a"), ("B", ne_b, "b")):
+        _, parent = side_layout(ne, v, side)
+        data[name] = (rng.standard_normal(_flat(parent)) * 100).astype(dtype)
+    data["Y"] = np.zeros(_flat(ne_y), dtype)
+    return data
+
+
+def ggml_kernel_reference(ne_a, ne_b, dim: int, *, v: int = 0):
+    """The reference of :func:`make_ggml_kernel`: the views taken in numpy, then concatenated."""
+    ne_a = [int(x) for x in ne_a] + [1] * (4 - len(ne_a))
+    ne_b = [int(x) for x in ne_b] + [1] * (4 - len(ne_b))
+
+    def side(x, ne, which):
+        kind, parent = side_layout(ne, v, which)
+        full = x.reshape(parent[3], parent[2], parent[1], parent[0])  # numpy: ggml reversed
+        if kind == "turned":  # ggml_transpose swaps ne0 and ne1
+            return full.transpose(0, 1, 3, 2)
+        return full[: ne[3], : ne[2], : ne[1], : ne[0]]
+
+    def ref(A, B, Y, **_):
+        out = np.concatenate([side(A, ne_a, "a"), side(B, ne_b, "b")], axis=3 - dim)
+        return {"Y": out.reshape(Y.shape)}
+
+    return ref
 
 
 def inputs(a_shape, b_shape, axis: int, *, dtype: str = "float32", seed: int = 0):

@@ -145,13 +145,27 @@ def _cases():
                 lambda k=k: matmul.make_hmx_kernel(512, 2048, k),
             )
         )
+    # Grouped-query attention at decode: 8 K/V heads, 32 query heads, 16416 keys.  KQ: K
+    # stored token by token (perm [0,2,1,3]: a row of K is 8 heads of 128); KQV: V^T
+    # rows of k_v = 2 * 16416.
     add(
         Case(
             "MUL_MAT",
             "m=16416 n=1 k=128 bs=[8,1] nr=[4,1] perm",
             "f16 x f32",
-            CANNOT,
-            why="batched and broadcast operands: the kernels are one 2-D product",
+            None,
+            lambda: matmul.make_batched(
+                16416, 1, 128, batches=32, ratio=4, a_cols=8 * 128, a_stride=128
+            ),
+        )
+    )
+    add(
+        Case(
+            "MUL_MAT",
+            "m=128 n=1 k=16416 bs=[8,1] nr=[4,1] k_v=32832",
+            "f16 x f32",
+            None,
+            lambda: matmul.make_batched(128, 1, 16416, batches=32, ratio=4, a_cols=2 * 16416),
         )
     )
 
@@ -342,15 +356,26 @@ def _cases():
                 lambda n=n: norm.make_kernel(256, n, kind="l2_norm", weight=None, eps=1e-12),
             )
         )
-    add(
-        Case(
-            "L2_NORM batch",
-            "[n, 16, 16] x2/x4 strided",
-            "f32",
-            CANNOT,
-            why="strided views: the kernel takes contiguous rows",
-        )
-    )
+    # L2_NORM_BATCH: 2 or 4 norms of views into one [n, 16 * N, 16] qkv buffer (the
+    # last view; every one has the same VTCM).
+    for n in (128, 256):
+        for parts in (2, 4):
+            add(
+                Case(
+                    "L2_NORM batch",
+                    f"[{n}, 16, 16] x{parts} strided",
+                    "f32",
+                    None,
+                    lambda n=n, parts=parts: norm.make_kernel(
+                        256,
+                        n,
+                        kind="l2_norm",
+                        weight=None,
+                        eps=1e-12,
+                        x_view=(256 * parts, 16, 16 * parts, 16 * (parts - 1)),
+                    ),
+                )
+            )
 
     # SOFT_MAX without a mask.
     for ne in (
@@ -553,15 +578,20 @@ def _cases():
                 return concat.make_kernel(a, b, axis, dtype=dt)
 
             add(Case("CONCAT", f"{list(ne_a)} + {nb} dim={dim}", name, None, build))
-    add(
-        Case(
-            "CONCAT",
-            "[3, ch, 1, 1] v=16 (GDN); [3, 8192, 4, 1] v=1",
-            "f32",
-            CANNOT,
-            why="non-contiguous operand views",
+    # GDN conv input: [3, channels] and the tokens as a transposed B (v=16); a view A.
+    gdn = [((3, ch, 1, 1), tok, 16) for ch in (8192, 10240) for tok in (512, 2048, 4096)]
+    gdn += [((3, 8192, 4, 1), 1, 1), ((3, 8192, 1, 1), 61, 16)]
+    for ne_a, nb, v in gdn:
+        ne_b = [nb, *ne_a[1:]]
+        add(
+            Case(
+                "CONCAT",
+                f"{list(ne_a)} + {nb} dim=0 v={v}",
+                "f32",
+                None,
+                lambda ne_a=ne_a, ne_b=ne_b, v=v: concat.make_ggml_kernel(ne_a, ne_b, 0, v=v),
+            )
         )
-    )
 
     def q8_0_concat():  # blocks move whole: a concatenation of halfword rows
         a, b, axis = concat.ggml_view([512, 1, 2, 1024], [512, 1, 5, 1024], 2, fmt="q8_0")
@@ -598,24 +628,27 @@ def _cases():
                 lambda dt=dt: cpy.make_transposed(256, 768 * 1024, dtype=dt),
             )
         )
-    add(
-        Case(
-            "CPY",
-            "[8192|3072, 512, 2] perm=[0,2,1,3]",
-            "f32",
-            CANNOT,
-            why="3-D permutation: the kernels are a 2-D copy or a 2-D transpose",
+    for ne0 in (8192, 3072):
+        add(
+            Case(
+                "CPY",
+                f"[{ne0}, 512, 2] perm=[0,2,1,3]",
+                "f32",
+                None,
+                lambda ne0=ne0: cpy.make_permuted([ne0, 512, 2, 1], [0, 2, 1, 3]),
+            )
         )
-    )
-    add(
-        Case(
-            "CPY transpose",
-            "[768, 1024, 256] perm=[1,0,2,3] / src transposed",
-            "f16, bf16",
-            CANNOT,
-            why="a batch of 256 transposes: make_transposed is one 2-D transpose",
-        )
-    )
+    for dt, name in ((F16, "f16"), (BF16, "bf16")):
+        for how in ("perm=[1,0,2,3]", "src transposed"):
+            add(
+                Case(
+                    "CPY transpose",
+                    f"[768, 1024, 256] {how}",
+                    name,
+                    None,
+                    lambda dt=dt: cpy.make_transposed(1024, 768, dtype=dt, batch=256),
+                )
+            )
     for src, dst in ((F32, "q4_0"), ("q4_0", F32)):
         add(
             Case(

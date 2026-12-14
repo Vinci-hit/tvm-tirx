@@ -2492,3 +2492,124 @@ def test_cpy_quantized_options_are_checked():
         cpy.make_kernel(2, 64, out_dtype="q8_0")
     with pytest.raises(ValueError, match="q4_0 rows are blocks of 32 values, got 48 columns"):
         cpy.make_kernel(2, 48, out_dtype="q4_0")
+
+
+# -- layouts: batched transposes, row permutes, views, batched matmul --------------------
+
+
+# ggml's cont of a 3-D tensor with its first two axes swapped: every matrix turned.
+@pytest.mark.parametrize(
+    ("rows", "cols", "dtype", "batch", "workers"),
+    [(40, 24, F32, 3, 6), (64, 32, F16, 2, 4), (32, 48, "bfloat16", 2, 6), (5, 3, F32, 4, 2)],
+)
+def test_cpy_transposed_batch(rows, cols, dtype, batch, workers):
+    kernel = cpy.make_transposed(rows, cols, dtype=dtype, batch=batch, workers=workers)
+    data = cpy.inputs(rows, cols, dtype=dtype, transposed=True, batch=batch)
+    assert_clean(kernel.check(data, cpy.transposed_reference, rtol=0, atol=0))
+
+
+@pytest.mark.parametrize(("ne", "dtype"), [((64, 5, 3, 1), F32), ((40, 6, 2, 2), F16)])
+def test_cpy_permuted(ne, dtype):
+    kernel = cpy.make_permuted(ne, [0, 2, 1, 3], dtype=dtype)
+    assert kernel.workers == 1 and kernel.session.vtcm_bytes() == 0
+    rng = np.random.default_rng(1)
+    rows = ne[1] * ne[2] * ne[3]
+    data = {
+        "X": (rng.standard_normal((rows, ne[0])) * 100).astype(dtype),
+        "Y": np.zeros((ne[3] * ne[1], ne[2] * ne[0]), dtype),
+    }
+    report = kernel.check(data, cpy.permuted_reference(ne, [0, 2, 1, 3]), rtol=0, atol=0)
+    assert_clean(report)
+
+
+def test_cpy_permuted_is_one_window_per_matrix():
+    script = cpy.make_permuted((64, 5, 3, 2), [0, 2, 1, 3]).func.script()
+    pushes = re.findall(r"T\.hexagon\.dma_push\((.*)\)\n", script)
+    assert len(pushes) == 1 and "T.hvx." not in script, script  # one push in a loop of 6
+    # 5 rows of 64 elements go to every third row of Y: 3 * 64 elements apart.
+    assert re.fullmatch(
+        r"T\.address_of\(Y\[.*\]\), T\.address_of\(X\[.*\]\), 768, 256, .*", pushes[0]
+    )
+    with pytest.raises(ValueError, match=r"perm \[0, 2, 1, 3\], got \[1, 0, 2, 3\]"):
+        cpy.make_permuted((64, 5, 3, 1), [1, 0, 2, 3])
+
+
+# test-backend-ops' concat views: a and b as corners of larger parents (bits 1, 2, 4, 8),
+# b transposed (bit 16, the GDN conv input), alone or with a view a.
+GGML_CONCAT = [
+    ((3, 40, 1, 1), 24, 0, 16),
+    ((3, 40, 2, 1), 5, 0, 17),
+    ((4, 3, 2, 2), 2, 1, 3),
+    ((4, 3, 2, 2), 3, 2, 12),
+    ((5, 2, 3, 1), 4, 0, 2),
+    ((6, 4, 1, 2), 1, 3, 1),
+]
+
+
+@pytest.mark.parametrize(("ne_a", "nb", "dim", "v"), GGML_CONCAT)
+def test_concat_ggml_views(ne_a, nb, dim, v):
+    ne_b = list(ne_a)
+    ne_b[dim] = nb
+    kernel = concat.make_ggml_kernel(ne_a, ne_b, dim, v=v)
+    assert kernel.workers == (6 if v & 16 else 1)
+    data = concat.ggml_inputs(ne_a, ne_b, dim, v=v)
+    reference = concat.ggml_kernel_reference(ne_a, ne_b, dim, v=v)
+    assert_clean(kernel.check(data, reference, rtol=0, atol=0))
+
+
+def test_concat_ggml_views_are_laid_out_like_test_backend_ops():
+    # test_concat: a view grows its parent along axes 1, 2 (bit 1: [ne0*2, ne1*4, ne2*3, ne3])
+    assert concat.side_layout([3, 8, 2, 1], 1, "a") == ("rows", [6, 32, 6, 1])
+    assert concat.side_layout([3, 8, 2, 1], 16, "b") == ("turned", [8, 3, 2, 1])
+    assert concat.side_layout([3, 8, 2, 1], 16, "a") == ("rows", [3, 8, 2, 1])
+    with pytest.raises(ValueError, match="other axes differ"):
+        concat.make_ggml_kernel([3, 8, 1, 1], [4, 9, 1, 1], 0)
+
+
+# L2_NORM of the q, k or v part of a fused projection: runs of 16 rows, 16 * parts apart.
+@pytest.mark.parametrize(
+    ("rows", "cols", "x_view", "block"),
+    [(32, 64, (64, 16, 32, 16), 2), (24, 100, (72, 4, 12, 8), 4), (6, 32, (6, 6, 6, 0), 3)],
+)
+def test_norm_of_a_strided_view(rows, cols, x_view, block):
+    options = {"kind": "l2_norm", "weight": None, "eps": 1e-12, "x_view": x_view}
+    kernel = norm.make_kernel(rows, cols, block=block, **options)
+    data = norm.inputs(rows, cols, **options)
+    assert data["X"].shape == (x_view[0], cols)
+    assert_clean(kernel.check(data, norm.reference(**options), rtol=1e-5, atol=1e-6))
+
+
+def test_norm_view_options_are_checked():
+    with pytest.raises(ValueError, match=r"x_view \(40, 16, 32, 16\) reads past 40 parent rows"):
+        norm.make_kernel(32, 64, kind="l2_norm", weight=None, x_view=(40, 16, 32, 16))
+    with pytest.raises(ValueError, match="blocks of 3 rows straddle runs of 4 rows"):
+        norm.make_kernel(8, 64, kind="l2_norm", weight=None, block=3, x_view=(16, 4, 8, 0))
+
+
+# Batched mul_mat with broadcast (grouped-query attention, n=1 decode): KQ of a K cache
+# stored token by token (rows a_cols apart, heads a_stride apart), KQV of rows of 2 * k.
+BATCHED = [
+    (40, 1, 32, 4, 2, {}),
+    (20, 1, 32, 4, 2, {"a_cols": 64, "a_stride": 32}),
+    (8, 1, 96, 4, 4, {"a_cols": 192}),
+    (20, 2, 64, 3, 1, {"m_block": 6, "workers": 4}),
+    (33, 1, 48, 2, 1, {"m_block": 8, "workers": 1}),
+]
+
+
+@pytest.mark.parametrize(("m", "n", "k", "batches", "ratio", "options"), BATCHED)
+def test_matmul_batched(m, n, k, batches, ratio, options):
+    kernel = matmul.make_batched(m, n, k, batches=batches, ratio=ratio, **options)
+    layout = {key: options[key] for key in ("a_cols", "a_stride") if key in options}
+    data = matmul.batched_inputs(m, n, k, batches=batches, ratio=ratio, **layout)
+    reference = matmul.batched_reference(m, n, k, batches=batches, ratio=ratio, **layout)
+    assert_clean(kernel.check(data, reference, rtol=1e-4, atol=1e-4))
+
+
+def test_matmul_batched_options_are_checked():
+    assert matmul.a_rows(20, 32, 2, 64, 32) == 20  # two heads side by side in each row
+    assert matmul.a_rows(8, 96, 1, 192, 8 * 192) == 8
+    with pytest.raises(ValueError, match="6 activation matrices do not share 1 weights"):
+        matmul.make_batched(8, 1, 32, batches=6, ratio=4)
+    with pytest.raises(ValueError, match="a row of k=32 from column 16 % 40 leaves the operand"):
+        matmul.make_batched(8, 1, 32, batches=2, a_cols=40, a_stride=16)

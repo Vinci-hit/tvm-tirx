@@ -27,7 +27,10 @@ this module:
   element-wise unary kernel, whose row loop converts f16 <-> f32, over blocks
   of a worker's share of the rows, at most what fills a 32 KiB VTCM slot;
 * a transposed source (``cpy_transpose``, what ``ggml_cont`` of a permuted
-  view asks for): :func:`make_transposed`;
+  view asks for): :func:`make_transposed`, also a batch of matrices turned
+  one by one (a 3-D tensor with its first two axes swapped);
+* a permutation that keeps the first axis (``perm=[0,2,1,3]``): whole rows
+  move, DMA windows only (:func:`make_permuted`);
 * f32 to ``q4_0``, or ``q4_0`` / ``q8_0`` to f32 (ggml's ``cpy`` to and from a
   quantized tensor, which llama.cpp's Hexagon backend does not take):
   :func:`make_quantized`, rows of ggml blocks streamed through VTCM like the
@@ -78,7 +81,7 @@ BLOCK_BYTES = 32 * 1024
 TILE_BYTES = 64 * 1024
 
 #: Element types ``vgather`` moves: 4 bytes with word offsets, 2 with halfword offsets.
-TRANSPOSED_DTYPES = ("float32", "float16", "int32", "int16")
+TRANSPOSED_DTYPES = ("float32", "float16", "bfloat16", "int32", "int16", "uint16")
 
 
 def _itemsize(dtype: str) -> int:
@@ -237,19 +240,8 @@ def tile_shape(rows: int, cols: int, dtype: str = "float32") -> tuple[int, int]:
     return tile_rows, min(fit, 1024 if size == 4 else 256, padded(cols, dtype))
 
 
-def make_transposed(
-    rows: int,
-    cols: int,
-    *,
-    dtype: str = "float32",
-    tile: tuple[int, int] | None = None,
-    workers: int = 6,
-):
-    """``Y (cols x rows) = X (rows x cols)`` transposed, both ``dtype``.
-
-    ``tile`` is ``(source rows, source columns)`` per tile, by default
-    :func:`tile_shape`; the rows must be whole vectors.
-    """
+def _tile_layout(rows: int, cols: int, dtype: str, tile):
+    """``(tile_rows, tile_cols, pitch)`` of a transposition, checked."""
     if dtype not in TRANSPOSED_DTYPES:
         raise ValueError(f"a transposing copy moves {TRANSPOSED_DTYPES}, got {dtype!r}")
     size, width = _itemsize(dtype), lanes(dtype)
@@ -268,47 +260,144 @@ def make_transposed(
             f"a tile of 2-byte elements takes at most 256 columns, got {tile_cols}: the "
             "offsets of its gathers are 16 bits"
         )
+    return tile_rows, tile_cols, pitch
+
+
+def transpose_tiles(
+    X,
+    Y,
+    rows: int,
+    cols: int,
+    *,
+    dtype: str,
+    tile=None,
+    batch: int = 1,
+    src_row=None,
+    dst_row=None,
+    dst_col: int = 0,
+):
+    """Inside a kernel, after ``device_entry``: ``batch`` transposes of ``rows x cols``, as a team.
+
+    Matrix ``b`` is the ``rows`` rows of ``X`` from ``src_row(b)`` (default
+    ``b * rows``) and goes, turned, to the ``cols`` rows of ``Y`` from
+    ``dst_row(b)`` (default ``b * cols``), columns ``dst_col ..``: a window of a
+    wider ``Y``, as a ``concat`` with a transposed side needs.  The tiles of all
+    the matrices are one list that the team splits; each is DMA in, gathers,
+    DMA out (see the module).
+    """
+    size, width = _itemsize(dtype), lanes(dtype)
+    tile_rows, tile_cols, pitch = _tile_layout(rows, cols, dtype, tile)
     n_row_tiles, n_col_tiles = -(-rows // tile_rows), -(-cols // tile_cols)
+    per_matrix = n_row_tiles * n_col_tiles
+    src_row = src_row or (lambda b: b * rows)
+    dst_row = dst_row or (lambda b: b * cols)
 
     def clip(block, total, start):
         return block if total % block == 0 else hxl.min(block, total - start)
 
+    begin, count = hi.split(batch * per_matrix)
+    staged = hxl.vtcm((tile_rows, tile_cols), dtype, stages=2, pitch=pitch, name="staged")
+    turned = hxl.vtcm((tile_cols, tile_rows), dtype, stages=2, name="turned")
+    # Lane i of a gather reads row i of the staged tile: offsets one pitch apart.
+    down = hi.const_vec(
+        [i * staged.pitch * size for i in range(width)], f"int{8 * size}", name="down"
+    )
+
+    def tile_of(t):  # matrix, first row, rows, first column, columns of this worker's tile t
+        g = begin + t
+        b, g = (g // per_matrix, g % per_matrix) if batch > 1 else (0, g)
+        r0, c0 = (g // n_col_tiles) * tile_rows, (g % n_col_tiles) * tile_cols
+        return b, r0, clip(tile_rows, rows, r0), c0, clip(tile_cols, cols, c0)
+
+    def src(t):
+        b, r0, nr, c0, nc = tile_of(t)
+        return hxl.rows(X, src_row(b) + r0, nr, cols=(c0, nc))
+
+    def dst(t):
+        b, r0, nr, c0, nc = tile_of(t)
+        return hxl.rows(Y, dst_row(b) + c0, nc, cols=(dst_col + r0, nr))
+
+    def transpose(t, ins, outs):
+        _, _, nr, _, nc = tile_of(t)
+        with hxl.serial((nr + width - 1) // width) as g:  # one vector of source rows
+            first = g * width
+            with hxl.serial(nc) as j:  # a source column is a row of the result
+                column = hxl.rows(ins[0], first, hxl.min(width, nr - first), cols=(j, 1))
+                outs[0].vgather(j, first, column, down)
+        hxl.hexagon.scatter_release(outs[0].ptr(0, 0))  # before DMA reads the tile
+
+    hxl.stream(count, loads=[(staged, src)], stores=[(turned, dst)], compute=transpose)
+
+
+def make_transposed(
+    rows: int,
+    cols: int,
+    *,
+    dtype: str = "float32",
+    tile: tuple[int, int] | None = None,
+    batch: int = 1,
+    workers: int = 6,
+):
+    """``Y (cols x rows) = X (rows x cols)`` transposed, both ``dtype``; ``batch`` such pairs.
+
+    ``tile`` is ``(source rows, source columns)`` per tile, by default
+    :func:`tile_shape`; the rows must be whole vectors.  With ``batch``, ``X``
+    is ``batch * rows x cols`` and ``Y`` ``batch * cols x rows``: ggml's ``cont``
+    of a 3-D tensor with its first two axes swapped (``perm=[1,0,2,3]``, or a
+    transposed source), every matrix turned on its own.
+    """
+    _tile_layout(rows, cols, dtype, tile)
+
     @hxl.kernel()
-    def cpy_transposed(X: hxl.Tensor((rows, cols), dtype), Y: hxl.Tensor((cols, rows), dtype)):
+    def cpy_transposed(
+        X: hxl.Tensor((batch * rows, cols), dtype), Y: hxl.Tensor((batch * cols, rows), dtype)
+    ):
         hxl.device_entry(workers=workers)
-        begin, count = hi.split(n_row_tiles * n_col_tiles)
-        staged = hxl.vtcm((tile_rows, tile_cols), dtype, stages=2, pitch=pitch, name="staged")
-        turned = hxl.vtcm((tile_cols, tile_rows), dtype, stages=2, name="turned")
-        # Lane i of a gather reads row i of the staged tile: offsets one pitch apart.
-        down = hi.const_vec(
-            [i * staged.pitch * size for i in range(width)], f"int{8 * size}", name="down"
-        )
-
-        def tile_of(t):  # first row, rows, first column, columns of this worker's tile t
-            g = begin + t
-            r0, c0 = (g // n_col_tiles) * tile_rows, (g % n_col_tiles) * tile_cols
-            return r0, clip(tile_rows, rows, r0), c0, clip(tile_cols, cols, c0)
-
-        def src(t):
-            r0, nr, c0, nc = tile_of(t)
-            return hxl.rows(X, r0, nr, cols=(c0, nc))
-
-        def dst(t):
-            r0, nr, c0, nc = tile_of(t)
-            return hxl.rows(Y, c0, nc, cols=(r0, nr))
-
-        def transpose(t, ins, outs):
-            _, nr, _, nc = tile_of(t)
-            with hxl.serial((nr + width - 1) // width) as g:  # one vector of source rows
-                first = g * width
-                with hxl.serial(nc) as j:  # a source column is a row of the result
-                    column = hxl.rows(ins[0], first, hxl.min(width, nr - first), cols=(j, 1))
-                    outs[0].vgather(j, first, column, down)
-            hxl.hexagon.scatter_release(outs[0].ptr(0, 0))  # before DMA reads the tile
-
-        hxl.stream(count, loads=[(staged, src)], stores=[(turned, dst)], compute=transpose)
+        transpose_tiles(X, Y, rows, cols, dtype=dtype, tile=tile, batch=batch)
 
     return cpy_transposed
+
+
+def make_permuted(ne, perm, *, dtype: str = "float32"):
+    """ggml's ``cont`` of ``permute(X, perm)`` for ``perm = [0, 2, 1, 3]``: whole rows move.
+
+    ``X`` has ggml shape ``ne = [ne0, ne1, ne2, ne3]`` (contiguous), the result
+    ``[ne0, ne2, ne1, ne3]``.  The first axis stays, so every row of ``ne0``
+    moves whole: per ``(i2, i3)`` the ``ne1`` consecutive rows of ``X`` go to
+    every ``ne2``-th row of ``Y``, one DMA window each (DDR to DDR, one thread,
+    as the same-type copy).  ``Y`` is given as ``ne3 * ne1 x ne2 * ne0``, the
+    same bytes as the contiguous result, so that a window's rows are rows.
+    """
+    ne = [int(x) for x in ne] + [1] * (4 - len(ne))
+    if list(perm) != [0, 2, 1, 3]:
+        raise ValueError(f"make_permuted moves whole rows for perm [0, 2, 1, 3], got {list(perm)}")
+    ne0, ne1, ne2, ne3 = ne
+
+    @hxl.kernel()
+    def cpy_permuted(
+        X: hxl.Tensor((ne3 * ne2 * ne1, ne0), dtype), Y: hxl.Tensor((ne3 * ne1, ne2 * ne0), dtype)
+    ):
+        hxl.device_entry(workers=1)  # nothing to compute: the DMA engine does the work
+        with hxl.serial(ne3 * ne2) as k:  # Y[i3, i1, i2, :] = X[i3, i2, i1, :]
+            i3, i2 = k // ne2, k % ne2
+            hi.copy(
+                hxl.rows(Y, i3 * ne1, ne1, cols=(i2 * ne0, ne0)),
+                hxl.rows(X, (i3 * ne2 + i2) * ne1, ne1),
+            )
+
+    return cpy_permuted
+
+
+def permuted_reference(ne, perm):
+    """The reference of :func:`make_permuted`, in its operand shapes."""
+    ne = [int(x) for x in ne] + [1] * (4 - len(ne))
+
+    def ref(X, Y, **_):
+        x = X.reshape(ne[3], ne[2], ne[1], ne[0])  # numpy axes: ggml's reversed
+        y = np.ascontiguousarray(x.transpose(0, 2, 1, 3))  # [ne3, ne1, ne2, ne0]
+        return {"Y": y.reshape(Y.shape)}
+
+    return ref
 
 
 def inputs(
@@ -318,11 +407,12 @@ def inputs(
     dtype: str = "float32",
     out_dtype: str | None = None,
     transposed: bool = False,
+    batch: int = 1,
     seed: int = 0,
 ):
     rng = np.random.default_rng(seed)
-    x = rng.standard_normal((rows, cols)) * 100
-    shape = (cols, rows) if transposed else (rows, cols)
+    x = rng.standard_normal((batch * rows, cols)) * 100
+    shape = (batch * cols, rows) if transposed else (batch * rows, cols)
     return {"X": x.astype(dtype), "Y": np.zeros(shape, out_dtype or dtype)}
 
 
@@ -330,5 +420,7 @@ def reference(X, Y, **_):
     return {"Y": X.astype(Y.dtype)}
 
 
-def transposed_reference(X, **_):
-    return {"Y": np.ascontiguousarray(X.T)}
+def transposed_reference(X, Y, **_):
+    """Every ``rows x cols`` matrix of ``X`` turned (``rows`` is ``Y``'s width)."""
+    x = X.reshape(-1, Y.shape[1], X.shape[1])
+    return {"Y": np.ascontiguousarray(x.transpose(0, 2, 1)).reshape(Y.shape)}

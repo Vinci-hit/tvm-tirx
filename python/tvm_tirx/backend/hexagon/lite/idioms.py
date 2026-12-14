@@ -1954,6 +1954,24 @@ class RowBlocks:
     def of(self, tensor, cols=None):
         return lambda t: rows(tensor, self.row0(t), self.nrows(t), cols=cols)
 
+    def of_view(self, tensor, group: int, stride: int, offset: int = 0, cols=None):
+        """Like :meth:`of`, for rows that come in runs of ``group`` consecutive rows of ``tensor``.
+
+        Row ``r`` is ``tensor`` row ``(r // group) * stride + offset + r % group``:
+        ggml's view with its own row-group stride (``nb2``), such as one of
+        the ``q``, ``k``, ``v`` parts of a fused projection.  A block stays in
+        one run, so ``block`` must divide ``group``.
+        """
+        if group % self.block:
+            raise ValueError(f"blocks of {self.block} rows straddle runs of {group} rows")
+
+        def window(t):
+            r0 = self.row0(t)
+            first = T.floordiv(r0, group) * stride + offset + T.floormod(r0, group)
+            return rows(tensor, first, self.nrows(t), cols=cols)
+
+        return window
+
     def per_row(self, tensor):
         """``t ->`` the elements of a 1-D ``tensor`` that belong to block ``t``, one per row."""
         return lambda t: rows(tensor, 0, 1, cols=(self.row0(t), self.nrows(t)))

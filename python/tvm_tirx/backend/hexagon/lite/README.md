@@ -621,7 +621,7 @@ that repeat, or a row per row streamed with `X`), `add=True` (`+ B`, a residual)
 `scale=` (a `ggml_scale` behind the norm: one multiply per row, none per vector).
 `norm.make_kernel(rows, cols)` is `rms_norm_mul`; `add=True` and `glu="swiglu"` make
 `rms_norm_mul_add` and `rms_norm_mul_glu`, and the same tails work behind `norm` and
-`l2_norm`. `X`, `W`, `B`, `Z` and `Y` are each f32 or f16. llama.cpp has a row
+`l2_norm`. `X`, `W`, `B`, `Z` and `Y` are each f32, f16 or bf16. llama.cpp has a row
 function per combination of types (4, 8 and 16 for the three RMS ops, and as many
 again for its wide-row mode) and runs the GLU as a second pass over the output; here
 the types are arguments of one loop, the tail is one pass, and the kernel's tensors
@@ -829,7 +829,8 @@ rows too; only what is stored is clamped to the f16 range and narrowed.
 `tvm_tirx.backend.hexagon.kernels` has the operators rewritten so far, each with
 `make_kernel`, `reference` and `inputs`, for rows of any width: `norm`
 (`rms_norm`, `norm` and `l2_norm` with an optional weight, residual, GLU and scale
-behind them; every operand f32 or f16), `tri` (the four triangles of a matrix or a
+behind them; every operand f32, f16 or bf16; `x_view=` reads `X` as a strided view,
+runs of rows a stride apart, as ggml's `q`, `k`, `v` parts of a fused projection), `tri` (the four triangles of a matrix or a
 stack of them, f32 or f16), `hadamard` (the fast transform of each row),
 `elementwise` (the 21 unary ops of the table above, from `cpy` and `neg` to the three
 GELUs, with their parameters and an optional fused scale and bias, for f32 or f16
@@ -841,7 +842,11 @@ pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled for
 that HVX dequantizes chunk by chunk under the previous HMX job; worker 0 drives HMX
 and the DMA, the six HVX threads share every conversion; both cut the activations
 into blocks of rows that fit VTCM and stream all of the weights under each block,
-so 512 tokens of `k = 14336` take the same 8 MiB as one), `flash_attn` (one
+so 512 tokens of `k = 14336` take the same 8 MiB as one; `make_batched`: ggml's
+batched `mul_mat` with broadcast, f16 weights read through ggml's strides (a K cache
+stored token by token, a V cache in rows of `2 * n_kv`), a decode's few activation
+rows resident in shared VTCM and one pass over each weight row for all the query
+heads that share it), `flash_attn` (one
 head on HMX: f32 Q and O, f16 K, V and mask, a three-stage shared stream over the KV
 blocks; worker 0 drives the two HMX jobs of a block, the six HVX threads share the K
 and V tile conversions, the online softmax (a query row pair per loop iteration) and
@@ -875,7 +880,12 @@ sign`), `hi.f32_from_quant_row` its dequantizer, bit for bit. A `concat` of
 quantized tensors moves whole blocks, so it is one of halfword rows
 (`concat.ggml_view(..., fmt=)`). `cpy.make_transposed` (`ggml_cont` of a permuted view) streams
 tiles of llama.cpp's layout (about 64 KiB: up to 256 source rows, f16 at most 256
-columns) and turns each with gathers, as above. Where llama.cpp streams rows through
+columns) and turns each with gathers, as above; `batch=` turns a stack of matrices,
+their tiles one list the team splits. `cpy.make_permuted` (`perm = [0, 2, 1, 3]`)
+keeps the rows whole: one window per matrix, every `ne2`-th row of `Y`.
+`concat.make_ggml_kernel` takes test-backend-ops' views of the sides as their
+parents (a run of consecutive rows is one window) and a transposed side (the GDN
+conv input) through the same tile transposes, into its window of `Y`. Where llama.cpp streams rows through
 VTCM for `pad` and a same-type `set_rows`, these kernels move the same bytes with
 DMA alone; which is faster on the device is not measured.
 

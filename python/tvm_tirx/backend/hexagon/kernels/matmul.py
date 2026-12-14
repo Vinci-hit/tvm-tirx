@@ -513,6 +513,150 @@ def hmx_reference(Wt, X, *, weights: str = "f16", **_):
     return {"Y": (x16 @ w_t.astype(np.float32)).astype(np.float16).astype(np.float32)}
 
 
+#: Bytes of A rows one batched task streams at most (a slot; two are in flight).
+BATCHED_SLOT_BYTES = 64 * 1024
+
+
+def a_rows(m: int, k: int, n_mats: int, a_cols: int, a_stride: int) -> int:
+    """Rows of the ``a_cols``-wide operand that holds ``n_mats`` matrices of ``m x k``."""
+    last = (n_mats - 1) * a_stride + (m - 1) * a_cols + k  # one past the last element
+    return -(-last // a_cols)
+
+
+def make_batched(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    batches: int,
+    ratio: int = 1,
+    a_cols: int | None = None,
+    a_stride: int | None = None,
+    m_block: int | None = None,
+    workers: int = 6,
+):
+    """ggml's batched ``mul_mat`` with broadcast, f16 ``A``: ``Y[b] = X[b] @ A[b // ratio]^T``.
+
+    ``batches`` activation matrices ``X[b]`` (``n x k``, f32) and ``batches /
+    ratio`` weight matrices ``A[q]`` (``m x k``, f16): ggml's ``ne12 = ratio *
+    ne02`` broadcast, as grouped-query attention multiplies one K or V head by
+    ``ratio`` query heads.  ``A`` is an ``a_cols``-wide operand: row ``i`` of
+    matrix ``q`` starts ``q * a_stride + i * a_cols`` elements in (ggml's ``nb2``
+    and ``nb1`` of a permuted or viewed ``src0``: KQ of a K cache stored token
+    by token, ``[0, 2, 1, 3]``; KQV of a V cache with rows of ``2 * n_kv``).
+    Default: contiguous matrices.  ``X`` is ``batches * n x k``, ``Y``
+    ``batches * n x m`` (rows ``b * n + t``).
+
+    All of ``X`` sits in shared VTCM (worker 0 copies it); the team splits
+    ``(q, block of A rows)`` tasks; each block streams in, and one pass over an
+    ``A`` row folds the ``ratio * n`` dot products it takes part in
+    (``row_reduce`` with that many accumulators, f16 widened to f32), each
+    reduced over its lanes and stored into a ``ratio * n x block`` tile that
+    goes to ``Y`` as one DMA window.  This is the HVX path of a matrix-vector
+    product (llama.cpp's ``flat_vec_dot_f16_f32``); HMX takes 32-row tiles of
+    activations, mostly empty here.
+    """
+    if batches % ratio:
+        raise ValueError(
+            f"{batches} activation matrices do not share {batches // ratio or 1} weights"
+        )
+    n_mats, rows_per = batches // ratio, ratio * n
+    a_cols = k if a_cols is None else a_cols
+    a_stride = m * a_cols if a_stride is None else a_stride
+    if any((q * a_stride) % a_cols + k > a_cols for q in range(n_mats)):
+        raise ValueError(f"a row of k={k} from column {a_stride} % {a_cols} leaves the operand")
+    budget = hxl.vtcm_budget()
+    x_bytes = hxl.vtcm_bytes((batches * n, k), "float32")
+
+    def size(mb):
+        return x_bytes + workers * (
+            hxl.vtcm_bytes((mb, k), "float16", stages=2)
+            + hxl.vtcm_bytes((rows_per, mb), "float32", stages=2)
+        )
+
+    most = blocking.largest(m, lambda mb: size(mb) <= budget)
+    slot = max(1, BATCHED_SLOT_BYTES // (hxl.vtcm_bytes((1, k), "float16")))
+    mb = m_block or blocking.balanced(m, max(1, min(most or 1, slot)))
+    n_blocks = -(-m // mb)
+
+    @hxl.kernel()
+    def batched(
+        A: hxl.Tensor((a_rows(m, k, n_mats, a_cols, a_stride), a_cols), "float16"),
+        X: hxl.Tensor((batches * n, k), "float32"),
+        Y: hxl.Tensor((batches * n, m), "float32"),
+    ):
+        x_all = hxl.vtcm((batches * n, k), "float32", name="x")  # shared: every task reads it
+        hxl.device_entry(workers=workers)
+        hi.copy_shared(hxl.rows(x_all, 0, batches * n), hxl.rows(X, 0, batches * n))
+        begin, count = hi.split(n_mats * n_blocks)
+
+        def task(t):  # matrix, first row, rows
+            g = begin + t
+            q, i0 = g // n_blocks, (g % n_blocks) * mb
+            return q, i0, (mb if m % mb == 0 else hxl.min(mb, m - i0))
+
+        def a_src(t):
+            q, i0, nr = task(t)
+            base = q * a_stride
+            return hxl.rows(A, base // a_cols + i0, nr, cols=(base % a_cols, k))
+
+        def y_dst(t):
+            q, i0, nr = task(t)
+            return hxl.rows(Y, q * rows_per, rows_per, cols=(i0, nr))
+
+        def fold(accs, a, *xs):
+            return tuple(hi.add_f32(acc, hi.mul_f32(a, x)) for acc, x in zip(accs, xs))
+
+        def compute(t, ins, outs):
+            q, _, nr = task(t)
+            xs = [x_all[q * rows_per + j] for j in range(rows_per)]
+            with hxl.serial(nr) as r:
+                zeros = tuple(hi.splat_f32(0.0) for _ in range(rows_per))
+                accs = hi.row_reduce(fold, zeros, [ins[0][r], *xs], compute="float32")
+                accs = accs if isinstance(accs, tuple) else (accs,)
+                for j, acc in enumerate(accs):
+                    hi.store_lane(outs[0][j], r, hi.reduce_sum_f32(acc))
+
+        hxl.stream(
+            count,
+            loads=[(hxl.vtcm((mb, k), "float16", stages=2, name="a"), a_src)],
+            stores=[(hxl.vtcm((rows_per, mb), "float32", stages=2, name="y"), y_dst)],
+            compute=compute,
+        )
+
+    return batched
+
+
+def batched_inputs(m, n, k, *, batches, ratio=1, a_cols=None, a_stride=None, seed=0):
+    rng = np.random.default_rng(seed)
+    a_cols = k if a_cols is None else a_cols
+    a_stride = m * a_cols if a_stride is None else a_stride
+    rows = a_rows(m, k, batches // ratio, a_cols, a_stride)
+    return {
+        "A": rng.standard_normal((rows, a_cols)).astype(np.float16),
+        "X": rng.standard_normal((batches * n, k)).astype(np.float32),
+        "Y": np.zeros((batches * n, m), np.float32),
+    }
+
+
+def batched_reference(m, n, k, *, batches, ratio=1, a_cols=None, a_stride=None):
+    """The matrices taken out of ``A`` element by element, then multiplied in float64."""
+    a_cols = k if a_cols is None else a_cols
+    a_stride = m * a_cols if a_stride is None else a_stride
+
+    def ref(A, X, Y, **_):
+        flat = A.reshape(-1).astype(np.float64)
+        x = X.astype(np.float64).reshape(batches, n, k)
+        out = np.empty((batches, n, m))
+        i, j = np.arange(m)[:, None], np.arange(k)[None, :]
+        for b in range(batches):
+            a = flat[(b // ratio) * a_stride + i * a_cols + j]  # m x k
+            out[b] = x[b] @ a.T
+        return {"Y": out.reshape(Y.shape).astype(np.float32)}
+
+    return ref
+
+
 def reference(W, X, **_):
     return {"Y": (X.astype(np.float64) @ W.astype(np.float64).T).astype(np.float32)}
 
