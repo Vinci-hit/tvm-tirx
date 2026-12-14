@@ -21,13 +21,21 @@ A weight ``W`` (``n x k``, a row per output column) quantized with ggml's
 ``d`` per 32 consecutive ``k``.  For the HMX matmul llama.cpp's host repack
 (``htp-repack.cpp``, ``repack_to_tiled_grid_32``) regroups the blocks into
 *tiles*: tile ``(c, b)`` holds the blocks ``b`` of rows ``32c .. 32c+31``, tiles
-in ``[c][b]`` order, each padded to a multiple of 128 bytes:
+in ``[c][b]`` order:
 
-* ``q4_0`` (576 bytes, padded to 640): four 128-byte planes, then the 32 row
-  scales (fp16) at byte 512.  Plane ``p`` byte ``4 * row + j`` holds the 4-bit
-  values of ``k = 8p + j`` (low nibble) and ``k = 8p + 4 + j`` (high nibble).
-* ``q8_0`` (1088 bytes, padded to 1152): eight planes, plane ``p`` byte
-  ``4 * row + j`` holding ``k = 4p + j``; scales at byte 1024.
+* ``q4_0`` (576 bytes): four 128-byte planes, then the 32 row scales (fp16)
+  at byte 512.  Plane ``p`` byte ``4 * row + j`` holds the 4-bit values of
+  ``k = 8p + j`` (low nibble) and ``k = 8p + 4 + j`` (high nibble).
+* ``q8_0`` (1088 bytes): eight planes, plane ``p`` byte ``4 * row + j``
+  holding ``k = 4p + j``; scales at byte 1024.
+
+In DDR the tiles lie back to back (:data:`TILE_BYTES`, llama.cpp's
+``htp_tensor_get_tile_size``), so the repacked tensor takes exactly the
+bytes of the ggml tensor (32 blocks of 18 or 34 bytes per tile).  In VTCM
+each tile starts on a vector (:data:`TILE_PITCH`, ``htp_tensor_get_tile_padded_size``:
+640 and 1152), so that the scales load with an aligned ``vmem``; the DMA
+that brings the tiles in does the padding (source rows of 576 bytes,
+destination rows 640 apart).
 
 Four consecutive ``k`` of a row sit in one 32-bit word, so a plane unpacks
 into HMX tile row pairs with a widening ``vunpack`` and a ``vdeal`` of words
@@ -44,8 +52,11 @@ so the kernels hold such rows as ``uint16`` (:func:`block_rows`).
 import numpy as np
 
 QK = 32
-#: Bytes per tile in DDR and VTCM, as ``htp_tensor_get_tile_padded_size``.
-TILE_BYTES = {"q4_0": 640, "q8_0": 1152}
+#: Bytes of a tile, and from one tile to the next in DDR (``htp_tensor_get_tile_size``;
+#: ``repack_to_tiled_grid_32`` places tile ``(c, b)`` at ``(c * k/32 + b) * TILE_BYTES``).
+TILE_BYTES = {"q4_0": 576, "q8_0": 1088}
+#: From one tile to the next in VTCM: whole vectors (``htp_tensor_get_tile_padded_size``).
+TILE_PITCH = {"q4_0": 640, "q8_0": 1152}
 #: Byte offset of the 32 fp16 row scales inside a tile.
 SCALES_AT = {"q4_0": 512, "q8_0": 1024}
 FORMATS = tuple(TILE_BYTES)

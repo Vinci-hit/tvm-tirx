@@ -57,12 +57,19 @@ def repack_4bit_wb_row(qs, tile, row):
         tile[3 * 128 + row * 4 + j] = (qs[12 + j] & 0xF0) | (qs[8 + j] >> 4)
 
 
+# htp-tensor.h HTP_TENSOR_TILE_SIZE_{Q4_0,Q8_0}: repack_to_tiled_grid_32 puts tile (ct, kt) at
+# (ct * n_k_tiles + kt) * tile_size, unpadded, so the tensor is exactly ggml_nbytes.
+C_TILE_SIZE = {"q4_0": 576, "q8_0": 1088}
+
+
 def c_tiles(w, fmt):
     n, k = w.shape
-    out = np.zeros((n // 32, k // 32, quant.TILE_BYTES[fmt]), np.uint8)
+    size = C_TILE_SIZE[fmt]
+    matrix = np.zeros((n // 32) * (k // 32) * size, np.uint8)
     for c in range(n // 32):
         for b in range(k // 32):
-            tile, scales = out[c, b], np.zeros(32, np.float16)
+            at = (c * (k // 32) + b) * size
+            tile, scales = matrix[at : at + size], np.zeros(32, np.float16)
             for row in range(32):
                 x = w[32 * c + row, 32 * b : 32 * b + 32]
                 if fmt == "q4_0":
@@ -75,7 +82,7 @@ def c_tiles(w, fmt):
                         tile[at : at + 4] = qs[4 * p : 4 * p + 4].view(np.uint8)
             at = quant.SCALES_AT[fmt]
             tile[at : at + 64] = scales.view(np.uint8)
-    return out.reshape(-1, quant.TILE_BYTES[fmt])
+    return matrix
 
 
 @pytest.mark.parametrize("fmt", quant.FORMATS)
@@ -84,7 +91,9 @@ def test_tiles_are_byte_identical_to_llama_cpp(fmt):
     w[3, :32] = 0  # an all-zero block: d = 0, every value 0
     d, q = quant.quantize(w, fmt)
     tiles = quant.tiles(d, q, fmt)
-    np.testing.assert_array_equal(tiles, c_tiles(w, fmt))
+    np.testing.assert_array_equal(tiles.reshape(-1), c_tiles(w, fmt))
+    # the bytes of the ggml tensor: 32 blocks of 18 (q4_0) or 34 (q8_0) bytes per tile
+    assert tiles.nbytes == w.size // 32 * {"q4_0": 18, "q8_0": 34}[fmt]
     d2, q2 = quant.untile(tiles, fmt, *w.shape)
     np.testing.assert_array_equal(d2, d)
     np.testing.assert_array_equal(q2, q)

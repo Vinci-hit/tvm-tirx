@@ -389,6 +389,21 @@ def test_matmul_hmx_quantized(weights, m, n, k, nc, workers):
     assert_clean(kernel.check(data, ref, rtol=2e-3, atol=1e-3))
 
 
+# llama.cpp's repacked tensor holds the tiles back to back (576 / 1088 bytes, exactly the
+# ggml tensor's bytes); only VTCM pads them to whole vectors.  The kernel once read DDR
+# as rows of 640 / 1152 bytes: every tile after the first was shifted, its scales read
+# from another tile's values, and the device returned NaN (2026-12-14).
+@pytest.mark.parametrize(("weights", "size", "pitch"), [("q4_0", 576, 640), ("q8_0", 1088, 1152)])
+def test_matmul_hmx_reads_the_tiles_as_llama_cpp_packs_them(weights, size, pitch):
+    script = matmul.make_hmx_kernel(64, 64, 64, weights=weights).func.script()
+    assert f"Wt: T.Tensor((4, {size}), T.uint8)" in script
+    # one descriptor per chunk: rows of `size` bytes in, `pitch` apart in VTCM
+    loads = re.findall(r"dma_push\(T\.address_of\(wq\[.*?\]\), T\.address_of\(Wt\[.*", script)
+    assert loads and all(f", {pitch}, {size}, {size}, 4)" in load for load in loads), loads
+    data = matmul.hmx_inputs(64, 64, 64, weights=weights)
+    assert data["Wt"].nbytes == 64 * 64 // 32 * {"q4_0": 18, "q8_0": 34}[weights]
+
+
 @pytest.mark.parametrize("workers", [1, 6])
 def test_matmul_hmx_with_one_dequant_buffer_is_a_race(workers):
     kernel = matmul.make_hmx_kernel(5, 128, 64, weights="q4_0", w16_stages=1, workers=workers)
