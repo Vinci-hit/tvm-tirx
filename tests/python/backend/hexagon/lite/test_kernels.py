@@ -183,6 +183,48 @@ def test_softmax_any_width(cols, mask_dtype):
     assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-6))
 
 
+# Rows in column chunks shared by the team: shares of 2, 1 and 0 chunks plus the
+# columns past the chunks (1000 = 7 x 128 + 104); whole chunks only; one thread
+# with an f16 mask; the causal mask leaves whole chunks masked; a row narrower
+# than the chunk.
+@pytest.mark.parametrize(
+    "rows, cols, chunk, mask_dtype, workers",
+    [
+        (3, 1000, 128, F32, 6),
+        (2, 512, 64, None, 6),
+        (5, 300, 64, F16, 1),
+        (4, 4096, 256, F16, 6),
+        (2, 100, 128, None, 6),
+    ],
+)
+def test_softmax_in_column_chunks(rows, cols, chunk, mask_dtype, workers):
+    mask = mask_dtype is not None
+    options = dict(mask=mask, mask_dtype=mask_dtype or F32, chunk=chunk, workers=workers)
+    kernel = softmax.make_kernel(rows, cols, scale=0.5, **options)
+    assert kernel.session.vtcm_bytes() == softmax.layout(rows, cols, **options).vtcm
+    data = softmax.inputs(rows, cols, mask=mask, mask_dtype=mask_dtype or F32)
+    ref = functools.partial(softmax.reference, scale=0.5)
+    assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-6))
+
+
+def test_softmax_layout_fits_the_budget():
+    # Whole rows while two (then one) per slot fit, chunks past that: llama.cpp's
+    # widest perf rows take 0.75 MiB.
+    assert softmax.layout(16, 32768).block == 2
+    assert softmax.layout(16, 65536).block == 1
+    for cols in (131072, 524288):
+        plan = softmax.layout(16, cols, mask=True, mask_dtype=F16)
+        assert plan.chunk == softmax.CHUNK and plan.vtcm < 2**20, plan
+    # A small budget sends 2 x 600 columns to chunks; the kernel is still exact.
+    plan = softmax.layout(2, 600, budget=40 * 1024)
+    assert plan.chunk is not None, plan
+    kernel = softmax.make_kernel(2, 600, budget=40 * 1024, chunk=128)
+    ref = functools.partial(softmax.reference, scale=1.0)
+    assert_clean(kernel.check(softmax.inputs(2, 600), ref, rtol=1e-4, atol=1e-6))
+    with pytest.raises(ValueError, match="not both"):
+        softmax.layout(2, 600, block=1, chunk=128)
+
+
 @pytest.mark.parametrize("m, n, k", [(1, 48, 64), (2, 16, 32), (4, 40, 96)])
 def test_matmul(m, n, k):
     kernel = matmul.make_kernel(m, n, k)

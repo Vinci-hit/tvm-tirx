@@ -103,8 +103,6 @@ def _rows(ne):
 
 # ---------------------------------------------------------------------------- the cases
 
-_ROW = "a whole row per slot (x and y, per worker): no column chunks for long rows"
-
 
 def _cases():
     cases = []
@@ -240,7 +238,6 @@ def _cases():
                     name,
                     None,
                     lambda dt=dt, n=n: glu.make_kernel("swiglu", n, 17408, dtype=dt, halves=True),
-                    _ROW,
                 )
             )
             add(
@@ -250,7 +247,6 @@ def _cases():
                     name,
                     None,
                     lambda dt=dt, n=n: glu.make_kernel("swiglu", n, 17408, dtype=dt),
-                    _ROW,
                 )
             )
     add(Case("GLU swiglu", "[2*17408, n]", "bf16", CANNOT, why="no bf16"))
@@ -264,7 +260,6 @@ def _cases():
                 "f32",
                 None,
                 lambda n=n: elementwise.make_unary("leaky_relu", n, 17408, params=(0.1,)),
-                _ROW,
             )
         )
 
@@ -298,7 +293,6 @@ def _cases():
                     "f32",
                     None,
                     lambda ne=ne: norm.make_kernel(ne[1], ne[0], kind="rms_norm", weight=None),
-                    _ROW,
                 )
             )
     add(Case("RMS_NORM", "[4096, n]", "bf16", CANNOT, why="no bf16"))
@@ -350,7 +344,6 @@ def _cases():
                 "f32",
                 None,
                 lambda ne=ne: softmax.make_kernel(_rows(ne), ne[0]),
-                _ROW,
             )
         )
     for col in (8192, 16384, 32768, 65536, 131072, 262144, 524288):
@@ -362,7 +355,6 @@ def _cases():
                     "f32",
                     None,
                     lambda col=col, rows=rows: softmax.make_kernel(rows, col),
-                    _ROW,
                 )
             )
 
@@ -628,21 +620,9 @@ def measure(case: Case) -> Measure:
 
 #: The cases over budget, from ``--over-ids``: the to-do list.  2026-12-11, main b32c94f:
 #: 30 cases; the 10 MUL_MAT ones left the list when the matmuls went to activation blocks,
-#: the 8 FLASH_ATTN_EXT ones (4096 queries) when attention went to query blocks.
-_OVER_IDS = {
-    "SOFT_MAX-[131072,16]-f32",
-    "SOFT_MAX-[131072,1]-f32",
-    "SOFT_MAX-[131072,4]-f32",
-    "SOFT_MAX-[262144,16]-f32",
-    "SOFT_MAX-[262144,1]-f32",
-    "SOFT_MAX-[262144,4]-f32",
-    "SOFT_MAX-[524288,16]-f32",
-    "SOFT_MAX-[524288,1]-f32",
-    "SOFT_MAX-[524288,4]-f32",
-    "SOFT_MAX-[65536,16]-f32",
-    "SOFT_MAX-[65536,1]-f32",
-    "SOFT_MAX-[65536,4]-f32",
-}
+#: the 8 FLASH_ATTN_EXT ones (4096 queries) when attention went to query blocks, the
+#: 12 SOFT_MAX ones (rows of 65536 columns and more) when long rows went to chunks.
+_OVER_IDS: set[str] = set()
 
 CASES = _cases()
 for _case in CASES:
@@ -677,7 +657,7 @@ def test_case_ids_are_unique():
 
 def test_overflow_names_the_largest_buffer():
     with pytest.raises(hxl.VTCMOverflowError, match=r"largest: x \(x6\) \d+") as err:
-        softmax.make_kernel(1, 524288)
+        softmax.make_kernel(1, 524288, block=2)  # whole rows, two per slot
     session = err.value.session
     assert session.vtcm_bytes() > VTCM_BYTES
     assert [name for name, _ in session.vtcm_report()] == ["x (x6)", "y (x6)"]

@@ -832,7 +832,8 @@ stack of them, f32 or f16), `hadamard` (the fast transform of each row),
 GELUs, with their parameters and an optional fused scale and bias, for f32 or f16
 rows and a change of type; binary add/sub/mul/div with broadcast), `glu` (the eight
 gated units, from two tensors or the halves of one), `softmax`
-(scale, optional f32 or f16 mask), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
+(scale, optional f32 or f16 mask; a row too long for VTCM goes in column chunks that
+the team shares, a pass for the max and the sum and a pass for the result), `matmul` (f32 on HVX; `make_hmx_kernel`: f32 activations x tiled weights on HMX,
 pipelined, with fp16 weights or `q4_0` / `q8_0` weights in llama.cpp's tiled format
 that HVX dequantizes chunk by chunk under the previous HMX job; worker 0 drives HMX
 and the DMA, the six HVX threads share every conversion; both cut the activations
