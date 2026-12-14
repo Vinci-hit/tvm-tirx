@@ -841,7 +841,8 @@ so 512 tokens of `k = 14336` take the same 8 MiB as one), `flash_attn` (one
 head on HMX: f32 Q and O, f16 K, V and mask, a three-stage shared stream over the KV
 blocks; worker 0 drives the two HMX jobs of a block, the six HVX threads share the K
 and V tile conversions, the online softmax (a query row pair per loop iteration) and
-the f32 accumulation). `tvm_tirx.backend.hexagon.quant` is the host side of the
+the f32 accumulation; the query rows go in blocks of row tiles that fit VTCM, with
+all of K and V streamed under each block, so 4096 queries fit as 512 do). `tvm_tirx.backend.hexagon.quant` is the host side of the
 quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
 byte-identical to `htp-repack.cpp`. `get_rows` (`Y = W[Idx]`: same type as
 DDR -> DDR copies, f16 -> f32 through HVX) and `rope` (normal and neox, f32: a

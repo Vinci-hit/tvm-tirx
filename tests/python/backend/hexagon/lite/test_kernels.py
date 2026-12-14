@@ -372,6 +372,54 @@ def test_flash_attn_needs_whole_blocks():
         flash_attn.make_kernel(8, 100, 64, scale=0.125)
 
 
+# Query blocks: whole blocks in a run-time loop and a short last block with padding
+# rows (70 = 2 x 32 + 6, 100 = 64 + 36), whole blocks only (64, 96), d = 128, one thread.
+@pytest.mark.parametrize(
+    "nq, nkv, d, mask, m_block, workers",
+    [
+        (70, 192, 64, True, 32, 6),
+        (96, 192, 64, True, 32, 6),
+        (64, 128, 128, False, 32, 6),
+        (100, 256, 64, True, 64, 1),
+    ],
+)
+def test_flash_attn_in_query_blocks(nq, nkv, d, mask, m_block, workers):
+    scale = 1 / np.sqrt(d)
+    kernel = flash_attn.make_kernel(
+        nq, nkv, d, scale=scale, mask=mask, m_block=m_block, workers=workers
+    )
+    plan = flash_attn.layout(nq, nkv, d, mask=mask, m_block=m_block)
+    assert plan.blocks == -(-nq // m_block) and kernel.session.vtcm_bytes() == plan.vtcm
+    ref = functools.partial(flash_attn.reference, scale=scale)
+    assert_clean(kernel.check(flash_attn.inputs(nq, nkv, d, mask=mask), ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_layout_fits_the_budget():
+    budget = hxl.vtcm_budget()
+    # llama.cpp's prefill head (4096 queries, hs = 512) in four blocks of 32 row
+    # tiles; decode and 512 queries in one.
+    assert flash_attn.layout(4096, 4096, 512, mask=True).m_tiles == 32
+    assert flash_attn.layout(4096, 4096, 512, mask=True).blocks == 4
+    assert flash_attn.layout(512, 4096, 512, mask=True).blocks == 1
+    assert flash_attn.layout(1, 65536, 512, mask=True).blocks == 1
+    for hs in (64, 128, 256, 512):
+        plan = flash_attn.layout(4096, 65536, hs, mask=True)
+        assert plan.vtcm <= budget and plan.m_tiles * plan.blocks >= 128, plan
+    # A budget too small for 100 queries at once: the solver splits them, evenly.
+    plan = flash_attn.layout(100, 256, 64, mask=True, budget=256 * 1024)
+    assert (plan.m_tiles, plan.blocks) == (2, 2) and plan.vtcm <= 256 * 1024, plan
+    kernel = flash_attn.make_kernel(100, 256, 64, scale=0.125, mask=True, budget=256 * 1024)
+    ref = functools.partial(flash_attn.reference, scale=0.125)
+    assert_clean(
+        kernel.check(flash_attn.inputs(100, 256, 64, mask=True), ref, rtol=1e-2, atol=2e-3)
+    )
+
+
+def test_flash_attn_options_are_checked():
+    with pytest.raises(ValueError, match="whole 32-row tiles"):
+        flash_attn.make_kernel(64, 128, 64, scale=0.125, m_block=48)
+
+
 class OneBuffer:
     """A per-block buffer whose two stages are the same memory."""
 

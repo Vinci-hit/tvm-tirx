@@ -242,7 +242,7 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 | 9 | ROPE | `rope.make_kernel` | sin/cos、奇偶交错 | 未测 |
 | 10 | MUL_MAT（f32） | `matmul.make_kernel` | HVX 乘加 | 未测 |
 | 11 | MUL_MAT（f16、Q4_0、Q8_0） | `matmul.make_hmx_kernel` | HMX 队列；权重 tile 布局要和 llama.cpp 重排后的一致 | 2026-12-11：Q4_0 prefill（4096 x 14336，512 token）起不来，内核要 49,960,960 字节 VTCM。权重 tile 布局和 `-mhmx` 构建已核对无误。内核之后改成激活按块分块（见下面“矩阵乘的分块”），待重测 |
-| 12 | FLASH_ATTN_EXT | `flash_attn.make_kernel` | HMX 和线程组配合 | 未测 |
+| 12 | FLASH_ATTN_EXT | `flash_attn.make_kernel` | HMX 和线程组配合 | 未测。2026-12-14 起 query 按块分块（见下面“flash attention 的 query 分块”），4096 个 query 的 perf 用例才放得下 |
 
 双证合计 13 个算子：ADD、SUB、ABS、NEG、SQR、SQRT、SWIGLU、RMS_NORM、SOFT_MAX、SUM_ROWS、SUM、ARGMAX、CUMSUM。
 
@@ -310,6 +310,18 @@ SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那�
 - decode（1 到 8 token）的布局没变（1 块，每个 job 2 个列 tile），Q8_0 的 decode 之前也超预算（9.1 MiB），现在 7.6 MiB。
 
 接进 llama.cpp 时内核的参数表没变（`Wt`、`X`、`Y`），形状仍然在生成时定死。重测时除了正确性，要记下原版同用例的 `vtcm` 和 `usec`，块数是我们这边和原版最可能不同的地方。
+
+## flash attention 的 query 分块（2026-12-14）
+
+之前的内核把一个头的全部 query 行常驻 VTCM（f32 Q 行、fp16 Q tile、f32 累加器、mask 槽、S/P/PV tile 都按 query 行数分配），4096 个 query 的 8 个 perf 用例要 9.6 到 34.8 MiB。现在按原版 `hmx_fa_find_chunk_size` 的 Br 思路分块，只在云端 harness 上验证过，没上设备：
+
+- query 行按 32 行的 tile 分块，VTCM 里同一时刻只有一块；每一块下面把全部 K、V（和 mask 的对应行）流一遍。块大小由 `flash_attn.layout` 按预算解出来，块数最少优先，再把行平均分到各块。
+- 4096 个 query、mask、kv 4096 或 65536：hs=64 和 128 是 2 块（每块 64 个行 tile），约 4.4 / 5.7 MiB；hs=256 是 3 块（每块 43 个行 tile），约 5.8 MiB；hs=512 是 4 块（每块 32 个行 tile），约 7.3 MiB。query 再多只是块数变多。
+- 不再单独常驻 f32 Q 行：一块的 Q 先 DMA 进 f32 累加器，转成 fp16 tile 后累加器清零再用。
+- 每块之间 KV 流水线排空一次（DMA 和 HMX 都收尾），块内的三级流水和以前一样。
+- KV 块宽 `bc` 仍然固定 64；原版会按代价模型把 Bc 放大到 kv/3。这是重测时我们和原版最可能不同的地方，记下原版同用例的 `vtcm`、`Br`、`Bc`。
+
+接进 llama.cpp 时参数表没变（`Q`、`K`、`V`、`Mask`、`Out`），还是一个头、形状生成时定死。
 
 ## 2026-12-11 仓库里改了什么
 

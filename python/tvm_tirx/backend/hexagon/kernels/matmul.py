@@ -71,6 +71,7 @@ import numpy as np
 
 import tvm_tirx.backend.hexagon.lite as hxl
 from tvm_tirx.backend.hexagon import quant
+from tvm_tirx.backend.hexagon.kernels import blocking
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 #: Weight rows per stream task that :func:`layout` tries, widest first.
@@ -89,33 +90,6 @@ class Layout:
     blocks: int
     #: VTCM bytes of the kernel.
     vtcm: int
-
-
-def _first_fit(most: int, fits) -> int:
-    """The largest ``x`` in ``most .. 1`` with ``fits(x)``, or 0."""
-    for x in range(most, 0, -1):
-        if fits(x):
-            return x
-    return 0
-
-
-def _largest(most: int, fits) -> int:
-    """:func:`_first_fit` for a ``fits`` that holds up to some ``x`` and not above it."""
-    lo, hi_ = 0, most  # fits(lo) or lo == 0; nothing above hi_ is a candidate
-    while lo < hi_:
-        mid = (lo + hi_ + 1) // 2
-        if fits(mid):
-            lo = mid
-        else:
-            hi_ = mid - 1
-    return lo
-
-
-def _balanced(total: int, most: int) -> int:
-    """``total`` items in the fewest blocks of at most ``most``: the block size that
-    spreads them evenly (llama.cpp's ``mc_tight``)."""
-    blocks = -(-total // most)
-    return -(-total // blocks)
 
 
 def layout(
@@ -156,10 +130,10 @@ def layout(
         if m_block is not None:
             mb = min(m, m_block)
         else:
-            most = _largest(m, lambda mb, c=c: size(mb, c) <= budget)  # size grows with mb
+            most = blocking.largest(m, lambda mb, c=c: size(mb, c) <= budget)  # size grows with mb
             if not most:
                 continue
-            mb = _balanced(m, most)
+            mb = blocking.balanced(m, most)
         cand = plan(mb, c)
         if best is None or (cand.blocks, -cand.nb) < (best.blocks, -best.nb):
             best = cand
@@ -217,26 +191,9 @@ def make_kernel(
             if more:  # every worker is done with these rows before worker 0 replaces them
                 hxl.barrier()
 
-        _for_blocks(m, mb, block)
+        blocking.for_blocks(m, mb, block)
 
     return matmul
-
-
-def _for_blocks(m: int, mb: int, block):
-    """``block(row0, nrows, more)`` for ``m`` rows in blocks of ``mb``.
-
-    The whole blocks are one run-time loop, a short last block is traced on
-    its own (its row count is static), and ``more`` says whether another
-    block may follow.
-    """
-    full, tail = divmod(m, mb)
-    if full == 1:
-        block(0, mb, bool(tail))
-    elif full:
-        with hxl.serial(full) as b:
-            block(hi.let(b * mb, name="row0"), mb, True)
-    if tail:
-        block(full * mb, tail, False)
 
 
 TILE = 32
@@ -328,10 +285,10 @@ def hmx_layout(
         if m_block is not None:
             mct = min(mt, m_block // TILE)
         else:
-            most = _first_fit(mt, lambda mct, c=c: plan(mct, c).vtcm <= budget)
+            most = blocking.first_fit(mt, lambda mct, c=c: plan(mct, c).vtcm <= budget)
             if not most:
                 continue
-            mct = _balanced(mt, most)
+            mct = blocking.balanced(mt, most)
             if plan(mct, c).vtcm > budget:  # the slice width steps with the block
                 mct = most
         cand = plan(mct, c)
@@ -494,7 +451,7 @@ def make_hmx_kernel(
                 shared=True,
             )
 
-        _for_blocks(m, rows, block)
+        blocking.for_blocks(m, rows, block)
 
     return matmul_hmx
 
