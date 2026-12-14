@@ -42,8 +42,25 @@ from tvm_tirx.tirx.script import ir_builder as I
 #: SM8750 (Snapdragon 8 Elite): six HVX contexts, 8 MiB of VTCM.
 DEFAULT_TARGET = "qcom/sm8750"
 
+#: Bytes ggml-hexagon keeps free at the end of VTCM (``HTP_VTCM_GUARD_SIZE``).
+VTCM_GUARD = 128
+
 _TLS = threading.local()
 _LITE_ROOT = Path(__file__).resolve().parent
+
+
+def vtcm_budget(target: str = DEFAULT_TARGET) -> int:
+    """The VTCM bytes a kernel may plan with on ``target``.
+
+    The target's ``vtcm-capacity`` less the guard llama.cpp leaves at the end
+    (``htp_vtcm_usable_size``), so a kernel sized to it also fits the arena
+    ggml-hexagon hands out.  A kernel whose buffers grow with a tensor
+    dimension sizes its blocks to this number with ``hxl.vtcm_bytes``.
+    """
+    capacity = int(tvm_tirx.target.Target(target).attrs.get("vtcm-capacity", 0) or 0)
+    if not capacity:
+        raise ValueError(f"target {target!r} does not say how much VTCM it has")
+    return capacity - VTCM_GUARD
 
 
 def current(required: bool = True) -> Session | None:

@@ -189,6 +189,46 @@ def test_matmul(m, n, k):
     assert_clean(kernel.check(matmul.inputs(m, n, k), matmul.reference, rtol=1e-4, atol=1e-4))
 
 
+# The activations in blocks of rows, all of the weights under each block: whole blocks
+# and a short last one, whole blocks only, one row per block; a weight block that is
+# not the default; the team of six and one thread.
+@pytest.mark.parametrize(
+    "m, n, k, m_block, nb, workers",
+    [
+        (5, 16, 64, 2, None, 6),
+        (4, 40, 96, 2, None, 6),
+        (3, 16, 32, 1, 4, 6),
+        (7, 24, 64, 3, 2, 1),
+    ],
+)
+def test_matmul_in_activation_blocks(m, n, k, m_block, nb, workers):
+    kernel = matmul.make_kernel(m, n, k, m_block=m_block, nb=nb, workers=workers)
+    plan = matmul.layout(m, n, k, m_block=m_block, nb=nb, workers=workers)
+    assert plan.blocks == -(-m // m_block) and plan.vtcm == kernel.session.vtcm_bytes()
+    assert_clean(kernel.check(matmul.inputs(m, n, k), matmul.reference, rtol=1e-4, atol=1e-4))
+
+
+def test_matmul_layout_fits_the_budget():
+    # One block while everything fits: the widest weight block that divides n.
+    assert matmul.layout(4, 40, 96) == matmul.Layout(4, 8, 1, matmul.layout(4, 40, 96).vtcm)
+    assert matmul.layout(4, 36, 96).nb == 4 and matmul.layout(4, 35, 96).nb == 1
+    # 512 tokens of k = 14336 are 28 MiB of activations: blocks of rows, and one weight
+    # row per task so that the blocks are few.
+    plan = matmul.layout(512, 4096, 14336)
+    assert (plan.m_block, plan.nb, plan.blocks) == (128, 1, 4)
+    assert plan.vtcm <= hxl.vtcm_budget()
+    # The resident bytes do not grow with the tokens.
+    assert matmul.layout(4096, 4096, 14336).vtcm <= hxl.vtcm_budget()
+    # A smaller budget is more blocks, and the layout is what the kernel allocates.
+    small = matmul.layout(9, 16, 64, budget=12 * 1024)
+    assert small.blocks > 1 and small.vtcm <= 12 * 1024
+    kernel = matmul.make_kernel(9, 16, 64, budget=12 * 1024)
+    assert kernel.session.vtcm_bytes() == small.vtcm
+    assert_clean(kernel.check(matmul.inputs(9, 16, 64), matmul.reference, rtol=1e-4, atol=1e-4))
+    with pytest.raises(ValueError, match="multiple of the weight block"):
+        matmul.make_kernel(4, 40, 96, nb=16)
+
+
 # m: one partial row tile, exact tiles, a partial second tile; one chunk (fewer tasks
 # than stages) and one-tile chunks; depth 3 (a chunk's DMA runs under the chunk before
 # it) and 4; the team of six and one HVX thread alone.
@@ -210,9 +250,67 @@ def test_matmul_hmx(m, n, k, nc, depth, workers):
     assert_clean(kernel.check(data, matmul.hmx_reference, rtol=2e-3, atol=1e-3))
 
 
+# The activations in blocks of row tiles, all of the weights under each block.  Whole
+# blocks and a short last one whose tile is padded (70 = 32 + 32 + 6); whole blocks
+# only, with activation slices of two dot tiles and one left over; a last block of
+# two tiles, the second padded (100 = 64 + 36); quantized weights; one thread.
+@pytest.mark.parametrize(
+    "m, n, k, weights, options",
+    [
+        (70, 128, 64, "f16", dict(m_block=32)),
+        (64, 64, 96, "f16", dict(m_block=32, act_cols=64)),
+        (100, 64, 64, "f16", dict(m_block=64, nc=1)),
+        (70, 128, 64, "q4_0", dict(m_block=32)),
+        (40, 64, 64, "q8_0", dict(m_block=32, workers=1)),
+    ],
+)
+def test_matmul_hmx_in_activation_blocks(m, n, k, weights, options):
+    kernel = matmul.make_hmx_kernel(m, n, k, weights=weights, **options)
+    layout_options = {name: value for name, value in options.items() if name != "workers"}
+    plan = matmul.hmx_layout(m, n, k, weights=weights, **layout_options)
+    assert plan.blocks == -(-m // options["m_block"])
+    assert plan.vtcm == kernel.session.vtcm_bytes()
+    data = matmul.hmx_inputs(m, n, k, weights=weights)
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    assert_clean(kernel.check(data, ref, rtol=2e-3, atol=1e-3))
+
+
+def test_matmul_hmx_layout_fits_the_budget():
+    budget = hxl.vtcm_budget()
+    # Decode: one block, two column tiles per job, for every weight format.
+    for weights in matmul.WEIGHTS:
+        plan = matmul.hmx_layout(1, 4096, 14336, weights=weights)
+        assert (plan.m_tiles, plan.nc, plan.blocks) == (1, 2, 1), weights
+        assert plan.vtcm <= budget, weights
+    # Prefill, 512 tokens: four blocks of four row tiles; one column tile per job
+    # leaves the room for them (two would make it eight blocks or more).
+    for weights in matmul.WEIGHTS:
+        plan = matmul.hmx_layout(512, 4096, 14336, weights=weights)
+        assert (plan.m_tiles, plan.nc, plan.blocks) == (4, 1, 4), weights
+        assert plan.vtcm <= budget, weights
+        assert matmul.hmx_layout(512, 4096, 14336, weights=weights, nc=2).blocks >= 8
+    # The resident bytes do not grow with the tokens.
+    assert matmul.hmx_layout(4096, 4096, 14336, weights="q8_0").vtcm <= budget
+    # A smaller budget is more blocks; the solver's choice runs.
+    m, n, k = 100, 128, 128
+    small = matmul.hmx_layout(m, n, k, budget=96 * 1024)
+    assert small.blocks > 1 and small.vtcm <= 96 * 1024
+    kernel = matmul.make_hmx_kernel(m, n, k, budget=96 * 1024)
+    assert kernel.session.vtcm_bytes() == small.vtcm
+    assert_clean(
+        kernel.check(matmul.hmx_inputs(m, n, k), matmul.hmx_reference, rtol=2e-3, atol=1e-3)
+    )
+
+
 def test_matmul_hmx_options_are_checked():
     with pytest.raises(ValueError, match="multiple of 32"):
         matmul.make_hmx_kernel(4, 64, 48)
+    with pytest.raises(ValueError, match="n=96 of 64"):
+        matmul.make_hmx_kernel(4, 96, 64, nc=2)
+    with pytest.raises(ValueError, match="whole 32-row tiles"):
+        matmul.make_hmx_kernel(70, 64, 64, m_block=48)
+    with pytest.raises(ValueError, match="whole 32-column tiles"):
+        matmul.make_hmx_kernel(4, 64, 64, act_cols=96)
     with pytest.raises(ValueError, match="unknown weights"):
         matmul.make_hmx_kernel(4, 64, 64, weights="q4_k")
     # Two stages on a team: a chunk's stores wait for the barrier after its last stage.

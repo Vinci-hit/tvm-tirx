@@ -40,7 +40,9 @@ traced PTX-level DSL TIRx kernels are written in.  Same three layers::
        ``view.take(...)``, ``hxl.dma(dst, src)`` and
        ``buf.vgather(idx, region, offsets)``: VTCM placement, the aligned and
        the unaligned vector access, and the fields of a DMA descriptor or a
-       gather computed from shapes.
+       gather computed from shapes.  ``hxl.vtcm_budget()`` and
+       ``hxl.vtcm_bytes(shape, dtype, stages=)`` size a kernel's blocks to the
+       8 MiB before it allocates them.
    pipeline
        ``hxl.stream(n, loads=..., stores=..., compute= | stages=...)``: the
        FIFO DMA ring (llama.cpp's ``dma_pipe_*_run``), which owns every
@@ -74,9 +76,20 @@ from .entry import (
     leader,
     num_workers,
     parallel,
+    vtcm_budget,
     worker_id,
 )
-from .memory import Rows, VBuf, dma, hmx_tiles, local, rows, vtcm
+from .memory import (
+    Rows,
+    VBuf,
+    dma,
+    hmx_tiles,
+    hmx_tiles_bytes,
+    local,
+    rows,
+    vtcm,
+    vtcm_bytes,
+)
 from .pipeline import Stage, copies, stage, stream
 
 hvx = _T.hvx
@@ -103,6 +116,7 @@ __all__ = [
     "dma",
     "hexagon",
     "hmx_tiles",
+    "hmx_tiles_bytes",
     "hvx",
     "idioms",
     "inspect_contract",
@@ -115,5 +129,7 @@ __all__ = [
     "stage",
     "stream",
     "vtcm",
+    "vtcm_budget",
+    "vtcm_bytes",
     "worker_id",
 ]
