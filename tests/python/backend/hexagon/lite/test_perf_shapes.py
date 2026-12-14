@@ -447,33 +447,58 @@ def _cases():
         )
     )
 
-    # ROPE, forward, f32, no freq factors.  ne = [d, heads, tokens].
-    for ne, mode in (
-        ((128, 32, 512), "normal"),
-        ((128, 64, 512), "normal"),
-        ((64, 8, 512), "neox"),
-        ((256, 8, 512), "neox"),
-    ):
+    # ROPE: test_rope(type, ne = [d, heads, tokens], n_dims, mode, ..., ff, v, fw) for
+    # forward and backward, f32 / f16 / bf16, with and without freq factors, contiguous
+    # and as a view (v=1: ne0 x2, ne1 x4, ne2 x3 parent).  test-backend-ops' n_dims of
+    # the vision case is the pair count times 2: ggml_rope_multi gets n_dims / 2.
+    rope_shapes = [
+        ((128, 32, 512), 128, "normal"),
+        ((128, 64, 512), 128, "normal"),
+        ((80, 32, 512), 20, "neox"),
+        ((64, 8, 512), 64, "neox"),
+        ((128, 12, 512), 128, "mrope"),
+        ((128, 12, 512), 128, "imrope"),
+        ((80, 16, 2), 40, "vision"),
+    ]
+
+    def rope_case(ne, n_dims, mode, dt, ff, v, fw):
+        d, heads, tokens = ne
+        name = {F32: "f32", F16: "f16", BF16: "bf16"}[dt] + ("" if fw else " back")
         add(
             Case(
                 f"ROPE {mode}",
-                str(list(ne)),
-                "f32",
+                f"{list(ne)} n_dims={n_dims} ff={int(ff)} v={v}",
+                name,
                 None,
-                lambda ne=ne, mode=mode: rope.make_kernel(ne[2], ne[1], ne[0], mode=mode),
+                lambda: rope.make_kernel(
+                    tokens,
+                    heads,
+                    d,
+                    mode=mode,
+                    n_dims=n_dims,
+                    freq_factors=ff,
+                    backward=not fw,
+                    dtype=dt,
+                    src_rows=(4 * heads, 2 * d) if v else None,
+                ),
             )
         )
-    add(
-        Case(
-            "ROPE",
-            "[80, 32, 512] n_dims=20; [512, 8, 512] n_dims=128",
-            "f32",
-            CANNOT,
-            why="partial rotation (n_dims < head size)",
-        )
-    )
-    add(Case("ROPE", "mrope / imrope / vision", "f32", CANNOT, why="normal and neox only"))
-    add(Case("ROPE", "f16 / bf16; backward", "-", CANNOT, why="f32 forward only"))
+
+    for fw in (True, False):
+        for dt in (F32, F16, BF16):
+            for ff in (False, True):
+                for v in (0, 1):
+                    for ne, n_dims, mode in rope_shapes:
+                        rope_case(ne, n_dims, mode, dt, ff, v, fw)
+    # Real models, forward, 512-token prefill: Qwen3.5 (imrope of 64 of 256), Gemma 4.
+    for dt in (F32, F16):
+        for ne, n_dims, mode, ff in (
+            ((256, 8, 512), 64, "imrope", False),
+            ((256, 16, 512), 64, "imrope", False),
+            ((256, 8, 512), 256, "neox", False),
+            ((512, 8, 512), 128, "neox", True),
+        ):
+            rope_case(ne, n_dims, mode, dt, ff, 0, True)
 
     # GET_ROWS: embedding lookups.
     for r in (1, 2048):

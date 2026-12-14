@@ -1555,7 +1555,66 @@ def test_rope(mode, n_tokens, n_heads, d):
     kernel = rope.make_kernel(n_tokens, n_heads, d, mode=mode)
     ref = functools.partial(rope.reference, mode=mode)
     # Positions up to 512: sincos loses ~|theta| * 2^-24 in its range reduction.
-    assert_clean(kernel.check(rope.inputs(n_tokens, n_heads, d), ref, rtol=1e-4, atol=1e-4))
+    data = rope.inputs(n_tokens, n_heads, d, mode=mode)
+    assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-4))
+
+
+# The rope variants of llama.cpp's perf list against a port of ggml-cpu's loops (not of
+# the kernel's pair plan): partial rotation (20 of 80, neox; 40 of 96, normal), M-RoPE and
+# interleaved M-RoPE (all of a head, and 64 of 256), vision (pairs half a head apart, each
+# section counting from 0), freq factors, backward, f16 / bf16 rows, a strided source.
+@pytest.mark.parametrize(
+    "n_tokens, n_heads, d, options",
+    [
+        (5, 3, 80, {"mode": "neox", "n_dims": 20}),
+        (4, 2, 96, {"mode": "normal", "n_dims": 40}),
+        (4, 2, 128, {"mode": "mrope"}),
+        (4, 2, 128, {"mode": "imrope"}),
+        (4, 2, 256, {"mode": "imrope", "n_dims": 64}),
+        (3, 2, 80, {"mode": "vision"}),
+        (4, 2, 128, {"mode": "neox", "freq_factors": True, "backward": True}),
+        (4, 2, 80, {"mode": "vision", "freq_factors": True}),
+        (4, 2, 128, {"mode": "normal", "dtype": "float16"}),
+        (4, 2, 80, {"mode": "neox", "n_dims": 20, "dtype": "bfloat16", "backward": True}),
+        (4, 2, 64, {"mode": "normal", "src_rows": (8, 128)}),
+        (3, 2, 128, {"mode": "imrope", "dtype": "float16", "src_rows": (8, 256)}),
+    ],
+)
+def test_rope_variants(n_tokens, n_heads, d, options):
+    kernel = rope.make_kernel(n_tokens, n_heads, d, **options)
+    names = ("mode", "n_dims", "freq_factors", "dtype", "src_rows")
+    data = rope.inputs(n_tokens, n_heads, d, **{k: v for k, v in options.items() if k in names})
+    names = ("mode", "n_dims", "backward")
+    ref = functools.partial(rope.reference, **{k: v for k, v in options.items() if k in names})
+    tol = {"float32": 1e-4, "float16": 2e-3, "bfloat16": 2e-2}[options.get("dtype", "float32")]
+    assert_clean(kernel.check(data, ref, rtol=tol, atol=tol))
+
+
+def test_rope_pair_plan_follows_ggml():
+    # M-RoPE: runs of 42 pairs per position kind; imrope: t h w t h w ...; vision: two
+    # sections of 20 pairs, the second counting its exponent from 0 again.
+    comps, exps = rope.pair_plan("mrope", 128, (42, 42, 42, 0))
+    assert comps == [0] * 42 + [1] * 22 and exps == list(range(64))
+    comps, _ = rope.pair_plan("imrope", 128, (42, 42, 42, 0))
+    assert comps[:7] == [0, 1, 2, 0, 1, 2, 0]
+    comps, exps = rope.pair_plan("vision", 40, (20, 20, 0, 0))
+    assert comps == [0] * 20 + [1] * 20 and exps == list(range(20)) * 2
+    assert rope.pair_plan("neox", 20) == ([0] * 10, list(range(10)))
+
+
+def test_rope_options_are_checked():
+    with pytest.raises(ValueError, match="unknown rope mode 'yarn'"):
+        rope.make_kernel(2, 2, 64, mode="yarn")
+    with pytest.raises(ValueError, match="vision rope turns the whole head: n_dims must be d/2=40"):
+        rope.make_kernel(2, 2, 80, mode="vision", n_dims=20)
+    with pytest.raises(ValueError, match="n_dims=21 must be even"):
+        rope.make_kernel(2, 2, 64, mode="neox", n_dims=21)
+    with pytest.raises(ValueError, match="sections are for the multi modes"):
+        rope.make_kernel(2, 2, 64, mode="neox", sections=(1, 1, 1, 0))
+    with pytest.raises(ValueError, match="rope rows are one of"):
+        rope.make_kernel(2, 2, 64, dtype="int8")
+    with pytest.raises(ValueError, match="does not fit a view of 1x64"):
+        rope.make_kernel(2, 2, 64, src_rows=(1, 64))
 
 
 def test_rope_frequencies_are_constants_of_the_kernel():

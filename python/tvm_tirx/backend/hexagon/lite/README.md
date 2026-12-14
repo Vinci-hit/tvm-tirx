@@ -850,9 +850,12 @@ all of K and V streamed under each block, so 4096 queries fit as 512 do). `tvm_t
 quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
 byte-identical to `htp-repack.cpp`, and ggml's row layout of the blocks (a KV cache,
 a quantized `cpy` or `concat`). `get_rows` (`Y = W[Idx]`: same type as
-DDR -> DDR copies, f16, bf16 or f8 e4m3 -> f32 through HVX) and `rope` (normal and neox, f32: a
+DDR -> DDR copies, f16, bf16 or f8 e4m3 -> f32 through HVX) and `rope` (normal, neox, M-RoPE, interleaved M-RoPE and vision, partial
+rotation, freq factors, backward, f32 / f16 / bf16 rows, a strided source: a
 per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it;
-the frequencies are vector literals) take their row or position from data.
+the frequencies and, for the multi modes, which position each pair takes are
+vector literals worked out from the mode and sections when the kernel is made)
+take their row or position from data.
 `reduce` has the reductions of the table above, `make_kernel` for one number per
 row (`sum_rows`, `argmax`) and `make_flat` for one number of a whole tensor (`sum`,
 `argmax` of one row), from f32 or f16; `cumsum` is the running sum along each row,
@@ -891,7 +894,7 @@ models scatters; the library has no primitive for them yet), what the operators 
 move data leave out (`set_rows` into Q8_0 rows, `repeat` of rows too long for VTCM,
 `fill` of a tensor whose rows are not contiguous, the VTCM path that llama.cpp's
 `roll` takes on several devices, `concat` and transposing `cpy` with a type change),
-rope's YaRN scaling, partial rotation and M-RoPE, f16 rope, matmul outputs that are
+rope's YaRN scaling, matmul outputs that are
 not whole tiles (`n` must be a multiple of 32; `k` and attention's head size and key
 count may be anything: they are padded with zeros, or end in a short last block),
 the f16 sum-of-squares fast path
