@@ -210,20 +210,49 @@ def _cases():
                 lambda hs=hs, kv=kv: flash_attn.make_kernel(kv, kv, hs, scale=hs**-0.5),
             )
         )
-    add(
-        Case(
-            "FLASH_ATTN_EXT",
-            "hsk=576 hsv=512 (MLA)",
-            "f16 kv",
-            CANNOT,
-            why="one head size for K and V",
+    # MLA (DeepSeek, GLM): K rows of 576, V rows of 512.
+    for kv, nb, kvt in (
+        (4096, 1, "f16"),
+        (16384, 1, "f16"),
+        (32768, 1, "f16"),
+        (49152, 1, "f16"),
+        (8192, 32, "f16"),
+        (8192, 512, "f16"),
+        (32768, 512, "q8_0"),
+    ):
+        add(
+            Case(
+                "FLASH_ATTN_EXT",
+                f"hsk=576 hsv=512 kv={kv} nb={nb} mask",
+                f"{kvt} kv",
+                None,
+                lambda kv=kv, nb=nb, kvt=kvt: flash_attn.make_kernel(
+                    nb, kv, 576, dv=512, scale=576**-0.5, mask=True, kv_type=kvt
+                ),
+            )
         )
-    )
-    add(
-        Case(
-            "FLASH_ATTN_EXT", "q8_0 / q4_0 / bf16 / f8 K,V", "-", CANNOT, why="K and V are f16 only"
+    # K and V stored as a KV cache: bf16, f8_e4m3, q8_0 and q4_0 rows.
+    typed = [(256, kv, 1, t) for kv in (4096, 16384, 32768) for t in ("q8_0", "q4_0", "bf16")]
+    typed += [(256, kv, 1, "f8_e4m3") for kv in (4096, 16384, 32768)]
+    typed += [(64, 7680, nb, t) for nb in (1, 512) for t in ("q4_0", "q8_0")]
+    typed += [(96, 8192, 128, "q8_0")]
+    typed += [(192, kv, nq, "q8_0") for kv in (8192, 32768) for nq in (128, 256, 512, 1024)]
+    typed += [(256, 32768, nq, "q8_0") for nq in (256, 512, 1024, 2048)]
+    typed += [(128, 4096, nq, "q8_0") for nq in (512, 1024)]
+    typed += [(256, kv, 1, "q8_0") for kv in (128, 512, 1024, 2048, 10000, 20000)]
+    typed += [(256, kv, 512, "q8_0") for kv in (10000, 20000)]
+    for hs, kv, nb, kvt in typed:
+        add(
+            Case(
+                "FLASH_ATTN_EXT",
+                f"hs={hs} kv={kv} nb={nb} mask",
+                f"{kvt} kv",
+                None,
+                lambda hs=hs, kv=kv, nb=nb, kvt=kvt: flash_attn.make_kernel(
+                    nb, kv, hs, scale=hs**-0.5, mask=True, kv_type=kvt
+                ),
+            )
         )
-    )
 
     # GLU: SWIGLU at a 27B FFN width, fused [gate|up] and split.
     for dt, name in ((F32, "f32"), (F16, "f16")):

@@ -780,6 +780,52 @@ def test_deinterleave_splits_even_and_odd_elements():
     assert report.verdict == "clean", report.format()
 
 
+def _convert_rows(kind, raw, d, dp, pitch=None):
+    """Run one of the K/V row converters over every row of ``raw`` into ``dp`` f16 columns."""
+    from tvm_tirx.backend.hexagon.kernels import flash_attn  # pylint: disable=import-outside-toplevel
+
+    rows, width = raw.shape
+    dtype = {np.dtype(np.uint16): "uint16", np.dtype(np.uint8): "uint8"}[raw.dtype]
+
+    @hxl.kernel()
+    def convert(K: hxl.Tensor((rows, width), dtype), Y: hxl.Tensor((rows, dp), "float16")):
+        hxl.device_entry(workers=1)
+        src = hxl.vtcm((rows, width), dtype, pitch=pitch, name="src")
+        out = hxl.vtcm((rows, dp), "float16", name="out")
+        with hxl.serial(rows) as i:  # the room behind a quantized row: zeros
+            hi.row_map(lambda: hxl.hvx.V_vzero(), src[i], [], n=pitch or width)
+        hi.copy(hxl.rows(src, 0, rows), hxl.rows(K, 0, rows))
+        with hxl.serial(rows) as i:
+            flash_attn._to_f16_row(out[i], src[i], kind, d)  # pylint: disable=protected-access
+        hi.copy(hxl.rows(Y, 0, rows), hxl.rows(out, 0, rows))
+
+    result = convert.run({"K": raw, "Y": np.zeros((rows, dp), np.float16)})
+    assert result.report.verdict == "clean", result.report.format()
+    return result.outputs["Y"]
+
+
+# KV-cache rows to fp16 rows, bit for bit: ggml's q8_0 / q4_0 blocks (a head size of 96
+# leaves an odd block and a padding pair), bf16 (the high half of an f32) and f8_e4m3
+# (every code but NaN, subnormals included).
+@pytest.mark.parametrize("kind", ["q8_0", "q4_0", "bf16", "f8_e4m3"])
+@pytest.mark.parametrize("d", [64, 96, 256])
+def test_kv_rows_convert_to_f16_exactly(kind, d):
+    from tvm_tirx.backend.hexagon.kernels import flash_attn  # pylint: disable=import-outside-toplevel
+
+    rng = np.random.default_rng(d)
+    if kind == "f8_e4m3":
+        codes = np.arange(256, dtype=np.uint8)
+        raw = rng.choice(codes[(codes & 0x7F) != 0x7F], (3, d)).astype(np.uint8)
+    else:
+        raw = flash_attn.encode_kv(rng.standard_normal((3, d)) * 3, kind)
+    row = flash_attn.kv_row(kind, d)
+    dp = flash_attn.padded(d)
+    got = _convert_rows(kind, raw, d, dp, pitch=row.pitch)
+    want = np.zeros((3, dp), np.float16)
+    want[:, :d] = flash_attn.decode_kv(raw, kind, d)
+    np.testing.assert_array_equal(got, want)
+
+
 def test_f16_round_trip_and_widening_order():
     n = 64
 

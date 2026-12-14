@@ -477,6 +477,43 @@ def test_flash_attn_in_query_blocks(nq, nkv, d, mask, m_block, workers):
     assert_clean(kernel.check(flash_attn.inputs(nq, nkv, d, mask=mask), ref, rtol=1e-2, atol=2e-3))
 
 
+# K and V stored as a KV cache (q8_0 / q4_0 blocks, bf16, f8_e4m3) behind a fourth
+# stage that converts them; K and V of different head sizes (MLA-like); with a short
+# last block, a padded head size, query blocks and one thread.
+@pytest.mark.parametrize(
+    "nq, nkv, d, dv, kv_type, options",
+    [
+        (40, 192, 64, None, "q8_0", {}),
+        (40, 200, 64, None, "q4_0", {}),
+        (33, 192, 96, None, "q8_0", {}),
+        (20, 256, 128, None, "bf16", {}),
+        (20, 230, 64, None, "f8_e4m3", {}),
+        (16, 192, 96, 64, "f16", {}),
+        (70, 192, 64, 128, "q8_0", {"m_block": 32}),
+        (16, 130, 64, None, "q4_0", {"workers": 1}),
+    ],
+)
+def test_flash_attn_kv_cache_types_and_head_sizes(nq, nkv, d, dv, kv_type, options):
+    scale = 1 / np.sqrt(d)
+    kernel = flash_attn.make_kernel(
+        nq, nkv, d, dv=dv, scale=scale, mask=True, kv_type=kv_type, **options
+    )
+    plan = flash_attn.layout(
+        nq, nkv, d, dv=dv, mask=True, kv_type=kv_type, m_block=options.get("m_block")
+    )
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    data = flash_attn.inputs(nq, nkv, d, dv=dv, mask=True, kv_type=kv_type)
+    ref = functools.partial(flash_attn.reference, scale=scale, kv_type=kv_type)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_kv_types_are_checked():
+    with pytest.raises(ValueError, match="unknown K/V type"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, kv_type="q5_0")
+    with pytest.raises(ValueError, match="blocks of 32"):
+        flash_attn.make_kernel(8, 128, 72, scale=0.125, kv_type="q8_0")
+
+
 def test_flash_attn_layout_fits_the_budget():
     budget = hxl.vtcm_budget()
     # llama.cpp's prefill head (4096 queries, hs = 512) in four blocks of 32 row

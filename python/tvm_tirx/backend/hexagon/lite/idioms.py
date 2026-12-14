@@ -580,6 +580,81 @@ def dequant_tile(dst: VBuf, i, src: VBuf, r, fmt: str):
             dst.vstore(i, 64 * (2 * p + h), value)
 
 
+#: Halfwords per block of 32 values in a ggml row of these formats: the fp16
+#: scale ``d``, then the values (``block_q8_0``: 32 int8; ``block_q4_0``: 16
+#: bytes, value ``j`` in the low nibble of byte ``j``, value ``j + 16`` in its
+#: high nibble, both biased by 8).
+QUANT_BLOCK_HALFWORDS = {"q8_0": 17, "q4_0": 9}
+
+
+def f16_from_quant_row(row: VBuf, pair: int, n_blocks: int, fmt: str):
+    """Values ``64 * pair ..`` of a row of ggml ``q8_0`` / ``q4_0`` blocks as one f16 vector.
+
+    ``row`` is the row as ``uint16`` (blocks are 34 or 18 bytes, so every block
+    starts on a halfword).  Blocks ``2 * pair`` and ``2 * pair + 1``: two
+    unaligned loads put the values of the first in bytes 0-31 (0-15 for q4_0)
+    and of the second behind them, a ``V_vmux_QVV`` joins them; q4_0 splits
+    the nibbles (``V_vand_VV`` / ``Vub_vlsr_VubR``) and interleaves the halves
+    16 bytes at a time (``W_vshuff_VVR``), less 8; ``Wh_vunpack_Vb`` widens,
+    ``Vhf_equals_Vh`` converts, and one ``Vqf16_vmpy_VhfVhf`` applies the two
+    scales (scalar loads, ``Vh_vsplat_R`` each, joined at byte 64).  A block
+    past ``n_blocks`` reads as zeros (the padding of a head size).  The row
+    needs room behind its last block for the loads (``hxl.vtcm(..., pitch=)``).
+    """
+    hw = QUANT_BLOCK_HALFWORDS[fmt]
+    a, b = 2 * pair, 2 * pair + 1
+    if a >= n_blocks:
+        return let(T.reinterpret(H.V_vzero(), ty="float16x64"))
+    second = b < n_blocks
+    span = 32 if fmt == "q8_0" else 16  # bytes of values per block
+    first_values = row.vloadu(hw * a + 1)
+    if second:
+        values = H.V_vmux_QVV(H.Q_vsetq_R(span), first_values, row.vloadu(hw * b + 1 - span // 2))
+    else:
+        values = first_values
+    if fmt == "q4_0":
+        low = H.V_vand_VV(values, H.Vb_vsplat_R(0x0F))
+        high = H.Vub_vlsr_VubR(values, 4)
+        values = H.Vb_vsub_VbVb(H.V_lo_W(H.W_vshuff_VVR(high, low, -16)), H.Vb_vsplat_R(8))
+    numbers = H.Vhf_equals_Vh(H.V_lo_W(H.Wh_vunpack_Vb(values)))
+    scale_a = H.Vh_vsplat_R(T.cast(row.load(hw * a), "int32"))
+    scale_b = H.Vh_vsplat_R(T.cast(row.load(hw * b), "int32")) if second else H.V_vzero()
+    scale = H.V_vmux_QVV(H.Q_vsetq_R(64), scale_a, scale_b)
+    return let(H.Vhf_equals_Vqf16(H.Vqf16_vmpy_VhfVhf(numbers, scale)))
+
+
+def f16_from_bf16(v):
+    """64 bf16 values (``uint16`` lanes) -> one f16 vector.
+
+    A bf16 is the high half of an f32: ``W_vshuff_VVR(v, 0, -2)`` puts each
+    under a zero halfword, giving the f32 values 0-31 and 32-63, and
+    :func:`f32_to_f16` narrows them (values beyond the f16 range saturate).
+    """
+    words = H.W_vshuff_VVR(v, H.V_vzero(), -2)
+    lo = T.reinterpret(H.V_lo_W(words), ty="float32x32")
+    hi = T.reinterpret(H.V_hi_W(words), ty="float32x32")
+    return f32_to_f16(lo, hi)
+
+
+def f16_from_f8_e4m3(v):
+    """128 ``f8_e4m3`` values (bytes) -> two f16 vectors (values 0-63, 64-127).
+
+    ``Wuh_vunpack_Vub`` widens the bytes; per halfword the sign moves to bit 15
+    and exponent and mantissa to bits 7-14 (``(h & 0x80) << 8 | (h & 0x7f) << 7``):
+    that fp16 is the value times ``2^-8`` for normal and subnormal inputs alike
+    (e4m3's exponent bias is 7, fp16's 15), so one exact multiply by 256 ends
+    it.  e4m3's NaN (``0x7f``) comes out as 480.
+    """
+    wide = H.Wuh_vunpack_Vub(v)
+    out = []
+    for half in (H.V_lo_W(wide), H.V_hi_W(wide)):
+        sign = H.Vh_vasl_VhR(H.V_vand_VV(half, H.Vh_vsplat_R(0x80)), 8)
+        rest = H.Vh_vasl_VhR(H.V_vand_VV(half, H.Vh_vsplat_R(0x7F)), 7)
+        bits = T.reinterpret(H.V_vor_VV(sign, rest), ty="float16x64")
+        out.append(mul_f16(bits, splat_f16(256.0)))
+    return tuple(out)
+
+
 def hmx_scales(buf, scale: float = 1.0, bias: float = 0.0):
     """Fill the 256-byte HMX column-scale area ``buf`` (128 fp16, 256-byte aligned).
 
@@ -1924,6 +1999,7 @@ def copy_shared(dst, src):
 __all__ = [
     "F16_LANES",
     "F32_LANES",
+    "QUANT_BLOCK_HALFWORDS",
     "abs_f16",
     "abs_f32",
     "add_f16",
@@ -1942,6 +2018,9 @@ __all__ = [
     "erf_f32",
     "exp_f32",
     "f16_bits",
+    "f16_from_bf16",
+    "f16_from_f8_e4m3",
+    "f16_from_quant_row",
     "f16_to_f32",
     "f16_to_f32_shuff",
     "f32_bits",
