@@ -696,7 +696,7 @@ and the result is f32.
 
 ## Reductions and scans
 
-`sum_rows`, `sum` and `argmax` turn many elements into one number, and `cumsum`
+`sum_rows`, `sum`, `mean` and `argmax` turn many elements into one number, and `cumsum`
 hands a number from each vector to the next. None of them needed a primitive: the
 row loops do the work, and a few idioms say what the instruction set has no word for.
 
@@ -717,6 +717,7 @@ def _argmax_fold(state, v):            # 32 more elements
 
 REDUCTIONS = {
     "sum": Reduction(_sum_init, _sum_fold, _sum_merge, _sum_finish, ref=...),
+    "mean": Reduction(_sum_init, _sum_fold, _sum_merge, _sum_finish, ref=..., mean=True),
     "argmax": Reduction(_argmax_init, _argmax_fold, _argmax_merge, _argmax_finish, ref=...,
                         accs=3, out="int32", ordered=True),
 }
@@ -729,7 +730,9 @@ follow each other, and `finish` combines the 32 lanes into the result, in every 
 value and, among equal ones, the smallest index. So `argmax` is the first of the
 largest elements, as `numpy.argmax` has it; a NaN is never greater than anything and
 is passed over. (llama.cpp's lane reduction calls two values equal when their bits
-are, so `0.0` and `-0.0` are two maxima there.)
+are, so `0.0` and `-0.0` are two maxima there.) `mean=True` multiplies the result
+by the f32 `1/n` of the elements reduced: ggml's `mean` is the sum's row, and one
+multiply per result.
 
 | Kind | Per f32 vector | Per 64 f16 elements | Per result |
 | --- | --- | --- | --- |
@@ -859,11 +862,14 @@ DDR -> DDR copies, f16, bf16 or f8 e4m3 -> f32 through HVX) and `rope` (normal, 
 rotation, freq factors, backward, f32 / f16 / bf16 rows, a strided source: a
 per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it;
 the frequencies and, for the multi modes, which position each pair takes are
-vector literals worked out from the mode and sections when the kernel is made)
-take their row or position from data.
+vector literals worked out from the mode and sections when the kernel is made;
+with `norm_eps=` the same kernel is test-backend-ops' `RMS_NORM_MUL_ROPE` graph in
+one pass: `rms_norm` and the weight into the f32 row the rotation reads, and with
+`dst_rows=` each token's heads to the destination row its index names, narrowed to
+f16, as a K cache's `set_rows`) take their row or position from data.
 `reduce` has the reductions of the table above, `make_kernel` for one number per
-row (`sum_rows`, `argmax`) and `make_flat` for one number of a whole tensor (`sum`,
-`argmax` of one row), from f32 or f16; `cumsum` is the running sum along each row,
+row (`sum_rows`, `mean`, `argmax`) and `make_flat` for one number of a whole tensor
+(`sum`, `argmax` of one row), from f32 or f16; `cumsum` is the running sum along each row,
 f32 or f16 on either side.
 
 The operators that only move data need little or no compute. `cpy` of one type,

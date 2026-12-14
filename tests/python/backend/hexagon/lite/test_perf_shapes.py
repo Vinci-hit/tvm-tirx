@@ -39,6 +39,7 @@ script for the table: ``python tests/python/backend/hexagon/lite/test_perf_shape
 """
 
 import dataclasses
+import math
 import re
 import sys
 from collections.abc import Callable
@@ -337,15 +338,48 @@ def _cases():
                         ),
                     )
                 )
-    add(
-        Case(
-            "RMS_NORM_MUL_ROPE",
-            "fused",
-            "f32",
-            CANNOT,
-            why="no fused norm + rope kernel (norm and rope are separate)",
+    # RMS_NORM_MUL_ROPE (a whole graph): rms_norm * w of [4096, n] alone (rope=false) is
+    # rms_norm_mul; of heads of 128, then neox rope; the K heads then set_rows into f16
+    # rows of a destination twice the tokens (dst [1024, 2n]).
+    for n in (1, 512):
+        add(
+            Case(
+                "RMS_NORM_MUL_ROPE",
+                f"[4096, {n}] rope=0",
+                "f32",
+                None,
+                lambda n=n: norm.make_kernel(n, 4096, eps=1e-6),
+            )
         )
-    )
+        add(
+            Case(
+                "RMS_NORM_MUL_ROPE",
+                f"[128, 32, {n}] neox",
+                "f32",
+                None,
+                lambda n=n: rope.make_kernel(
+                    n, 32, 128, mode="neox", norm_eps=1e-6, norm_weight=True
+                ),
+            )
+        )
+        add(
+            Case(
+                "RMS_NORM_MUL_ROPE",
+                f"[128, 8, {n}] neox set_rows",
+                "f32 -> f16",
+                None,
+                lambda n=n: rope.make_kernel(
+                    n,
+                    8,
+                    128,
+                    mode="neox",
+                    norm_eps=1e-6,
+                    norm_weight=True,
+                    out_dtype=F16,
+                    dst_rows=2 * n,
+                ),
+            )
+        )
     for n in (128, 256):
         add(
             Case(
@@ -440,7 +474,17 @@ def _cases():
                 lambda ne=ne: reduce.make_flat(ne[0] * ne[1], kind="sum"),
             )
         )
-    add(Case("MEAN", "[256, 256, 3] ...", "f32", CANNOT, why="no mean in the reduction table"))
+    # MEAN: one mean per row of ne0 (ggml_mean), the sum's kernel times 1/ne0.
+    for ne in ((256, 256, 3), (512, 1), (281, 1536), (8192, 1), (8192, 8192), (128, 8192)):
+        add(
+            Case(
+                "MEAN",
+                str(list(ne)),
+                "f32",
+                None,
+                lambda ne=ne: reduce.make_kernel(math.prod(ne[1:]), ne[0], kind="mean"),
+            )
+        )
     for ne in ((128, 128, 4, 4), (2048, 16, 5, 4), (20000, 10, 4, 1)):
         add(
             Case(

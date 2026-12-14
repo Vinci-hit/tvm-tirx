@@ -54,6 +54,15 @@ non-contiguous ``rope`` source).  Pairs that do not fill whole vectors (a
 rotation of 20 elements, a vision half of 40) are stored masked, the second
 half of a neox row with ``vmemu`` over the row as it stands.  YaRN scaling is
 not covered.
+
+The same kernel is test-backend-ops' ``RMS_NORM_MUL_ROPE`` graph in one pass
+(llama.cpp's HTP backend fuses only the norm and the multiply, and runs the
+rope and the ``set_rows`` as two more ops): ``norm_eps`` puts ggml's
+``rms_norm`` of every head row (and with ``norm_weight`` its ``mul`` by a
+``W`` of ``d``) in front of the rotation, into the f32 row the rotation reads;
+``out_dtype`` narrows the result; ``dst_rows`` writes token ``t``'s heads to
+row ``Idx[t]`` of a ``dst_rows x n_heads * d`` tensor (``set_rows`` of a K
+cache), the DMA destination read from VTCM as in ``set_rows``.
 """
 
 # No `from __future__ import annotations`: @hxl.kernel reads live annotations.
@@ -61,6 +70,7 @@ not covered.
 import numpy as np
 
 import tvm_tirx.backend.hexagon.lite as hxl
+from tvm_tirx.backend.hexagon.kernels import norm
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 MODES = ("normal", "neox", "mrope", "imrope", "vision")
@@ -191,6 +201,10 @@ def make_kernel(
     src_rows: int | None = None,
     workers: int = 6,
     shared_cache: bool = False,
+    norm_eps: float | None = None,
+    norm_weight: bool = False,
+    out_dtype: str | None = None,
+    dst_rows: int | None = None,
 ):
     """``Y = rope(X, Pos)`` for ``n_tokens`` tokens of ``n_heads`` heads of size ``d``.
 
@@ -206,35 +220,60 @@ def make_kernel(
     is ``n_tokens * rows x cols``.  ``shared_cache=True`` plants a bug: one
     cos/sin cache for the whole team (allocated before ``device_entry``),
     which the harness reports as a race.
+
+    The fused graph (see the module): ``norm_eps`` normalizes every head row
+    first (``rms_norm``), ``norm_weight`` adds the ``W`` operand (``d`` f32)
+    that multiplies it, ``out_dtype`` is ``Y``'s type (default ``dtype``), and
+    ``dst_rows`` adds ``Idx`` (``n_tokens`` int32, no row twice) and makes
+    ``Y`` the ``dst_rows * n_heads x d`` rows of the destination.
     """
     plan = Plan(mode, d, n_dims, sections, freq, freq_base)
-    if dtype not in DTYPES:
-        raise ValueError(f"rope rows are one of {DTYPES}, got {dtype!r}")
+    out_dtype = out_dtype or dtype
+    for name, kind in (("X", dtype), ("Y", out_dtype)):
+        if kind not in DTYPES:
+            raise ValueError(f"rope rows are one of {DTYPES}, got {name} {kind!r}")
+    if norm_weight and norm_eps is None:
+        raise ValueError("norm_weight multiplies the rms_norm: give norm_eps")
     view_rows, view_cols = (n_heads, d) if src_rows is None else _view(src_rows, n_heads, d)
     blocks, n_pairs, pitch = plan.blocks, plan.n_pairs, plan.pitch()
     n_pos = 4 * n_tokens if plan.multi else n_tokens
-    convert = dtype != F32
+    # f32 rows to rotate from (a widened or normalized X) and into (a Y to narrow)
+    x_work_rows, y_work_rows = dtype != F32 or norm_eps is not None, out_dtype != F32
     abi = {
         "X": hxl.Tensor((n_tokens * view_rows, view_cols), dtype),
         "Pos": hxl.Tensor((n_pos,), "int32"),
     }
     if freq_factors:
         abi["FF"] = hxl.Tensor((n_pairs,), F32)
-    abi["Y"] = hxl.Tensor((n_tokens * n_heads, d), dtype)
+    if norm_weight:
+        abi["W"] = hxl.Tensor((d,), F32)
+    if dst_rows is not None:
+        abi["Idx"] = hxl.Tensor((n_tokens,), "int32")
+    abi["Y"] = hxl.Tensor(((n_tokens if dst_rows is None else dst_rows) * n_heads, d), out_dtype)
     # per vector of pairs, the position kinds it uses and their lanes
     kinds = [sorted(set(plan.comps[PAIRS * b : PAIRS * (b + 1)])) for b in range(blocks)]
 
-    def rope(X, Pos, Y, FF=None):
+    def rope(X, Pos, Y, FF=None, W=None, Idx=None):
         pos = hxl.vtcm((n_pos,), "int32", name="pos")  # shared by the team
+        if norm_weight:
+            w = hxl.vtcm((d,), F32, name="w")
+        if dst_rows is not None:
+            idx = hxl.vtcm((n_tokens,), "int32", name="idx")
         if shared_cache:
             cache = hxl.vtcm((blocks, 64), F32, name="cache")
         hxl.device_entry(workers=workers)
         hi.copy_shared(hxl.rows(pos), hxl.rows(Pos))
-        row_pitch = None if convert else pitch
-        x_slots = hxl.vtcm((n_heads, d), dtype, stages=2, pitch=row_pitch, name="x")
-        y_slots = hxl.vtcm((n_heads, d), dtype, stages=2, pitch=row_pitch, name="y")
-        if convert:  # f32 rows to rotate
+        if norm_weight:
+            hi.copy_shared(hxl.rows(w), hxl.rows(W))
+        if dst_rows is not None:
+            hi.copy_shared(hxl.rows(idx), hxl.rows(Idx))
+        x_pitch = None if x_work_rows else pitch
+        y_pitch = None if y_work_rows else pitch
+        x_slots = hxl.vtcm((n_heads, d), dtype, stages=2, pitch=x_pitch, name="x")
+        y_slots = hxl.vtcm((n_heads, d), out_dtype, stages=2, pitch=y_pitch, name="y")
+        if x_work_rows:  # f32 rows to rotate
             x_work = hxl.vtcm((n_heads, d), F32, pitch=pitch, name="x_f32")
+        if y_work_rows:
             y_work = hxl.vtcm((n_heads, d), F32, pitch=pitch, name="y_f32")
         if not shared_cache:
             cache = hxl.vtcm((blocks, 64), F32, name="cache")  # per block [cos | sin]
@@ -277,23 +316,33 @@ def make_kernel(
                 cache.vstore(b, 0, c)
                 cache.vstore(b, 32, hi.neg_f32(s) if backward else s)
             with hxl.serial(n_heads) as h:
-                if convert:
+                source, result = x[h], y[h]
+                if norm_eps is not None:  # rms_norm (and mul) of the head, into f32
+                    row_scale, _ = norm.NORMS["rms_norm"].stat(x[h], d, norm_eps)
+
+                    def scaled(v, *weight):
+                        v = hi.mul_f32(v, row_scale)
+                        return hi.mul_f32(v, weight[0]) if weight else v
+
+                    weights = [w] if norm_weight else []
+                    hi.row_map(scaled, x_work[h], [x[h], *weights], n=d, compute=F32)
+                    source = x_work[h]
+                elif x_work_rows:
                     hi.row_map(lambda v: v, x_work[h], [x[h]], n=d, compute=F32)
-                    rotate_row(plan, y_work[h], x_work[h], cache)
-                    hi.row_map(lambda v: v, y[h], [y_work[h]], n=d, compute=F32)
-                else:
-                    rotate_row(plan, y[h], x[h], cache)
+                    source = x_work[h]
+                rotate_row(plan, y_work[h] if y_work_rows else result, source, cache)
+                if y_work_rows:
+                    hi.row_map(lambda v: v, result, [y_work[h]], n=d, compute=F32)
 
         def src(t):
             window = None if view_cols == d else (0, d)
             return hxl.rows(X, (begin + t) * view_rows, n_heads, cols=window)
 
-        hxl.stream(
-            count,
-            loads=[(x_slots, src)],
-            stores=[(y_slots, lambda t: hxl.rows(Y, (begin + t) * n_heads, n_heads))],
-            compute=compute,
-        )
+        def dst(t):  # the token's rows, or its row of the destination (set_rows)
+            row = begin + t if dst_rows is None else idx.load(begin + t)
+            return hxl.rows(Y, row * n_heads, n_heads)
+
+        hxl.stream(count, loads=[(x_slots, src)], stores=[(y_slots, dst)], compute=compute)
 
     return hxl.kernel(operands=abi)(rope)
 
@@ -362,6 +411,10 @@ def inputs(
     freq_factors: bool = False,
     dtype: str = "float32",
     src_rows=None,
+    norm_weight: bool = False,
+    out_dtype: str | None = None,
+    dst_rows: int | None = None,
+    **_,
 ):
     """Operands for ``make_kernel`` with the same options (factors in [0.9, 1.1] as in ggml)."""
     rng = np.random.default_rng(seed)
@@ -374,7 +427,12 @@ def inputs(
     if freq_factors:
         n_pairs = Plan(mode, d, n_dims, None, None, 10000.0).n_pairs
         data["FF"] = rng.uniform(0.9, 1.1, n_pairs).astype(np.float32)
-    data["Y"] = np.zeros((n_tokens * n_heads, d), dtype)
+    if norm_weight:
+        data["W"] = rng.uniform(0.5, 1.5, d).astype(np.float32)
+    if dst_rows is not None:
+        data["Idx"] = rng.permutation(dst_rows)[:n_tokens].astype(np.int32)
+    out_rows = (n_tokens if dst_rows is None else dst_rows) * n_heads
+    data["Y"] = np.zeros((out_rows, d), out_dtype or dtype)
     return data
 
 
@@ -433,6 +491,8 @@ def reference(
     Pos,
     Y=None,
     FF=None,
+    W=None,
+    Idx=None,
     *,
     mode: str,
     freq=None,
@@ -440,18 +500,30 @@ def reference(
     sections=None,
     freq_base: float = 10000.0,
     backward: bool = False,
+    norm_eps: float | None = None,
+    n_heads: int | None = None,
     **_,
 ):
     """ggml-cpu's ``rope`` in float64, written after its loops (not after :func:`pair_plan`).
 
     ``freq`` (a kernel's own frequencies) replaces the cache's angles by ``pos *
-    freq`` for the plain modes.
+    freq`` for the plain modes.  The fused graph: ``norm_eps`` normalizes each
+    head row first (times ``W`` when given), and ``Idx`` scatters the tokens
+    into the rows of ``Y`` (the rest keep what ``Y`` holds); ``n_heads`` is
+    needed then only for a strided source.
     """
     multi = mode in MULTI_MODES
     n_tokens = Pos.shape[0] // (4 if multi else 1)
     d = Y.shape[1]
-    n_heads = Y.shape[0] // n_tokens
+    if Idx is None:
+        n_heads = Y.shape[0] // n_tokens
+    elif n_heads is None:  # a contiguous source: its rows are the tokens' heads
+        n_heads = X.shape[0] // n_tokens
     x = X.reshape(n_tokens, -1, X.shape[1])[:, :n_heads, :d].astype(np.float64)
+    if norm_eps is not None:  # ggml's rms_norm, then mul by W
+        x = x / np.sqrt((x * x).mean(axis=2, keepdims=True) + norm_eps)
+        if W is not None:
+            x = x * W.astype(np.float64)
     n_dims = default_n_dims(mode, d) if n_dims is None else n_dims
     if multi and sections is None:
         sections = default_sections(mode, n_dims)
@@ -483,4 +555,8 @@ def reference(
             x0, x1 = x[t, :, ic], x[t, :, ic + n_offset]
             out[t, :, ic] = x0 * c - x1 * s
             out[t, :, ic + n_offset] = x0 * s + x1 * c
-    return {"Y": out.reshape(n_tokens * n_heads, d).astype(Y.dtype)}
+    if Idx is None:
+        return {"Y": out.reshape(n_tokens * n_heads, d).astype(Y.dtype)}
+    y = Y.copy().reshape(-1, n_heads, d)
+    y[Idx] = out.astype(Y.dtype)  # set_rows: the f32 result rounded once
+    return {"Y": y.reshape(Y.shape)}

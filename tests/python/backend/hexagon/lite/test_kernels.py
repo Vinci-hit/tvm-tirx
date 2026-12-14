@@ -2613,3 +2613,64 @@ def test_matmul_batched_options_are_checked():
         matmul.make_batched(8, 1, 32, batches=6, ratio=4)
     with pytest.raises(ValueError, match="a row of k=32 from column 16 % 40 leaves the operand"):
         matmul.make_batched(8, 1, 32, batches=2, a_cols=40, a_stride=16)
+
+
+# test-backend-ops' RMS_NORM_MUL_ROPE graph in one kernel: rms_norm of every head, times a
+# weight of d, rope, and (a K cache) set_rows into f16 rows of a destination.
+NORM_ROPE = [
+    (3, 4, 128, {"mode": "neox", "norm_eps": 1e-6, "norm_weight": True}),
+    (
+        5,
+        2,
+        128,
+        {
+            "mode": "neox",
+            "norm_eps": 1e-6,
+            "norm_weight": True,
+            "dst_rows": 12,
+            "out_dtype": "float16",
+        },
+    ),
+    (4, 2, 64, {"mode": "normal", "norm_eps": 1e-5, "dtype": "float16", "out_dtype": "float32"}),
+    (
+        4,
+        3,
+        64,
+        {
+            "mode": "normal",
+            "n_dims": 32,
+            "norm_eps": 1e-6,
+            "norm_weight": True,
+            "dst_rows": 6,
+            "out_dtype": "bfloat16",
+        },
+    ),
+    (3, 2, 128, {"mode": "imrope", "norm_eps": 1e-6, "norm_weight": True, "src_rows": (4, 128)}),
+    (2, 2, 64, {"mode": "neox", "dtype": "float16", "out_dtype": "float32", "dst_rows": 3}),
+]
+
+
+@pytest.mark.parametrize("n_tokens, n_heads, d, options", NORM_ROPE)
+def test_rope_fused_with_rms_norm_and_set_rows(n_tokens, n_heads, d, options):
+    kernel = rope.make_kernel(n_tokens, n_heads, d, **options)
+    data = rope.inputs(n_tokens, n_heads, d, **options)
+    names = ("mode", "n_dims", "norm_eps")
+    ref = functools.partial(
+        rope.reference, n_heads=n_heads, **{k: v for k, v in options.items() if k in names}
+    )
+    tol = {"float32": 1e-4, "float16": 2e-3, "bfloat16": 2e-2}
+    worst = max(tol[options.get("dtype", F32)], tol[options.get("out_dtype", F32)])
+    assert_clean(kernel.check(data, ref, rtol=worst, atol=worst))
+
+
+def test_rope_fused_operands_and_options():
+    kernel = rope.make_kernel(3, 2, 64, norm_eps=1e-6, norm_weight=True, dst_rows=5)
+    assert [p.name for p in kernel.func.params] == ["X", "Pos", "W", "Idx", "Y"]
+    script = kernel.func.script()
+    assert "Y: T.Tensor((10, 64), T.float32)" in script  # 5 destination rows of 2 heads
+    # a token's heads go to the row its index names, read from VTCM: one descriptor
+    assert re.search(r"dma_push\(T\.address_of\(Y\[v_\d+ \* 2, 0\]\)", script), script
+    with pytest.raises(ValueError, match="norm_weight multiplies the rms_norm: give norm_eps"):
+        rope.make_kernel(3, 2, 64, norm_weight=True)
+    with pytest.raises(ValueError, match=r"rope rows are one of .*, got Y 'int8'"):
+        rope.make_kernel(3, 2, 64, out_dtype="int8")
