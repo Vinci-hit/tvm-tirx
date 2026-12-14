@@ -70,6 +70,12 @@ For all shapes at once, :func:`symcheck` proves with Z3 that accesses and
 DMA rows stay in bounds, VTCM suffices, and no DMA job's bytes are touched
 while it is in flight, or returns a counterexample shape; see :mod:`.symcheck`.
 
+A Rust port of the interpreter (``rust/tirx-hexagon-harness``) is being built
+in stages: :mod:`.native` runs it with the arguments of :func:`run`, and
+:mod:`.diff` compares the two engines, one kernel at a time or over the whole
+test suite (``$TIRX_HEXAGON_HARNESS_DIFF``).  Stage 1 covers scalar kernels on
+one thread; anything else stops its run as ``incomplete``.
+
 Verdicts are ``clean``, ``review``, ``incomplete`` and ``error``, as in
 Racecheck.  A run that executes something the harness cannot model (an HVX
 instruction without semantics, a nested parallel loop) is ``incomplete``, never

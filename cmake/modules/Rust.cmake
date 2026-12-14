@@ -131,3 +131,21 @@ add_custom_target(tvm_tirx_rust ALL
   USES_TERMINAL VERBATIM)
 add_dependencies(tvm_tirx_rust tvm_tirx_compiler tvm_ffi_shared ${_rust_tools})
 install(FILES "${_rust_lib}" DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT tvm_tirx)
+
+# The Rust engine of the Hexagon correctness harness (rust/tirx-hexagon-harness), which
+# python/tvm_tirx/backend/hexagon/harness/native.py loads next to the TIRx libraries.
+set(_harness_manifest "${CMAKE_CURRENT_SOURCE_DIR}/rust/tirx-hexagon-harness/Cargo.toml")
+set(_harness_name "${CMAKE_SHARED_LIBRARY_PREFIX}tirx_hexagon_harness${CMAKE_SHARED_LIBRARY_SUFFIX}")
+set(_harness_built "${_rust_dir}/target/${_rust_profile}/${_harness_name}")
+set(_harness_lib "$<TARGET_FILE_DIR:tvm_tirx_compiler>/${_harness_name}")
+add_custom_target(tirx_hexagon_harness ALL
+  COMMAND "${CMAKE_COMMAND}" -E env --modify "PATH=path_list_prepend:${_rust_dir}/bin"
+    "CARGO_TARGET_DIR=${_rust_dir}/target"
+    "${TVM_TIRX_CARGO}" build --lib ${_rust_profile_args}
+    --manifest-path "${_harness_manifest}"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_harness_built}" "${_harness_lib}"
+  COMMENT "Building libtirx_hexagon_harness with cargo"
+  USES_TERMINAL VERBATIM)
+# After libtvm_tirx_rust: both builds share the cargo target directory and its lock.
+add_dependencies(tirx_hexagon_harness tvm_tirx_rust)
+install(FILES "${_harness_lib}" DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT tvm_tirx)

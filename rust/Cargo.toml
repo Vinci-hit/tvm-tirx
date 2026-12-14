@@ -16,6 +16,6 @@
 # under the License.
 
 [workspace]
-members = ["tvm-tirx"]
+members = ["tvm-tirx", "tirx-hexagon-harness"]
 
 resolver = "2"
