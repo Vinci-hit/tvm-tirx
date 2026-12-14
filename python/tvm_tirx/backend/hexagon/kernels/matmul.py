@@ -262,12 +262,14 @@ def hmx_layout(
     """
     if weights not in WEIGHTS:
         raise ValueError(f"unknown weights {weights!r}; expected one of {WEIGHTS}")
-    if k % TILE or n % TILE or (nc is not None and (nc < 1 or n % (TILE * nc))):
-        raise ValueError(f"k={k} must be a multiple of 32 and n={n} of {TILE * (nc or 1)}")
+    if n % TILE or (nc is not None and (nc < 1 or n % (TILE * nc))):
+        raise ValueError(f"n={n} must be a multiple of {TILE * (nc or 1)}")
+    if k % TILE and weights != "f16":
+        raise ValueError(f"k={k}: {weights} weights come in blocks of 32, k must be a multiple")
     if m_block is not None and (m_block < TILE or m_block % TILE):
         raise ValueError(f"m_block={m_block} must be whole 32-row tiles")
-    mt, kt = -(-m // TILE), k // TILE
-    if act_cols is not None and (act_cols < TILE or act_cols % TILE or act_cols > k):
+    mt, kt = -(-m // TILE), -(-k // TILE)
+    if act_cols is not None and (act_cols < TILE or act_cols % TILE or act_cols > kt * TILE):
         raise ValueError(f"act_cols={act_cols} must be whole 32-column tiles of k={k}")
     budget = hxl.vtcm_budget() if budget is None else budget
 
@@ -313,10 +315,13 @@ def make_hmx_kernel(
 ):
     """``Y (m x n) = X (m x k) @ W (n x k)^T`` on HMX: f32 activations, fp16 or quantized weights.
 
-    ``Wt`` is ``W`` tiled by the host (:func:`hmx_inputs`): ``n/32 x k/32``
+    ``Wt`` is ``W`` tiled by the host (:func:`hmx_inputs`): ``n/32 x ceil(k/32)``
     tiles, column tile major, either fp16 tiles in HMX layout (``weights="f16"``)
-    or llama.cpp's ``q4_0`` / ``q8_0`` tiles (``hexagon.quant``).  ``k`` and
-    ``n`` must be multiples of 32 (``n`` of ``32 * nc``).
+    or llama.cpp's ``q4_0`` / ``q8_0`` tiles (``hexagon.quant``).  ``n`` must
+    be a multiple of 32 (of ``32 * nc``).  fp16 weights take any ``k``: the
+    host pads ``W`` with zero columns to whole tiles, as llama.cpp pads flat
+    weights in VTCM (``HTP_MM_FLAG_PAD_K``), and the last activation tile
+    gets zeros past ``k``; quantized weights come in blocks of 32 along ``k``.
 
     The activations go in blocks of whole 32-row tiles (the last tile padded
     with zero rows), :func:`hmx_layout`'s choice for ``budget`` bytes of VTCM
@@ -358,7 +363,8 @@ def make_hmx_kernel(
         budget=budget,
     )
     mct, nc, kct = plan.m_tiles, plan.nc, plan.act_tiles
-    kt, n_chunks = k // TILE, n // (TILE * nc)
+    kt, n_chunks = -(-k // TILE), n // (TILE * nc)
+    full, tail = divmod(k, TILE)  # whole dot tiles; columns of the padded last one
     rows = mct * TILE  # activation rows of a block, with the padding of its last tile
     quantized = weights != "f16"
     if quantized:
@@ -386,9 +392,10 @@ def make_hmx_kernel(
         with hxl.leader():
             hi.hmx_scales(scales)
 
-        def tiles_of(row0, nrows, mt, first, width, count):
+        def tiles_of(row0, nrows, mt, first, width, count, columns=None):
             """Dot tiles ``first ..`` of the block, ``count`` slices of ``width`` tiles:
-            DDR -> an f32 slot -> fp16 tiles ``act[r][d]``."""
+            DDR -> an f32 slot -> fp16 tiles ``act[r][d]``.  ``columns`` moves
+            fewer columns than the slice is wide (the padded last tile)."""
 
             def convert(t, ins, outs):
                 hi.tiles_from_rows(
@@ -401,7 +408,8 @@ def make_hmx_kernel(
                 )
 
             def cols(t):
-                return hxl.rows(X, row0, nrows, cols=((first + t * width) * TILE, width * TILE))
+                wide = width * TILE if columns is None else columns
+                return hxl.rows(X, row0, nrows, cols=((first + t * width) * TILE, wide))
 
             hxl.stream(count, loads=[(x_slots, cols)], compute=convert, shared=True)
 
@@ -413,11 +421,16 @@ def make_hmx_kernel(
                     with hxl.serial(2) as s, hxl.serial(nrows, mt * TILE) as i:
                         with hxl.serial(kct) as d:
                             x_slots[s].vstore(i, d * TILE, hi.splat_f32(0.0))
-            whole, rest = divmod(kt, kct)
+            whole, rest = divmod(full, kct)
             if whole:
                 tiles_of(row0, nrows, mt, 0, kct, whole)
             if rest:  # the columns that do not fill a slice
                 tiles_of(row0, nrows, mt, whole * kct, rest, 1)
+            if tail:  # k columns end inside a tile: zeros past k, as in the weights
+                with hxl.leader():
+                    with hxl.serial(2) as s, hxl.serial(mt * TILE) as i:
+                        x_slots[s].vstore(i, 0, hi.splat_f32(0.0))
+                tiles_of(row0, nrows, mt, full, 1, 1, columns=tail)
 
             def dequantize(t, ins, outs):  # the team: chunk t's weights -> fp16 tiles
                 with hxl.parallel(nc * kt) as i:
@@ -466,8 +479,10 @@ def hmx_inputs(m: int, n: int, k: int, seed: int = 0, *, weights: str = "f16"):
 
     rng = np.random.default_rng(seed)
     w = rng.standard_normal((n, k))
-    if weights == "f16":
-        wt = hmx.tiles_from_matrix(w.astype(np.float16).T, transpose=True)
+    if weights == "f16":  # k padded with zeros to whole tiles, as llama.cpp pads it
+        padded = np.zeros((n, -(-k // TILE) * TILE))
+        padded[:, :k] = w
+        wt = hmx.tiles_from_matrix(padded.astype(np.float16).T, transpose=True)
     else:
         wt = quant.tiles(*quant.quantize(w, weights), weights)
     return {
@@ -485,12 +500,12 @@ def hmx_reference(Wt, X, *, weights: str = "f16", **_):
     from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
 
     k = X.shape[1]
-    kt = k // TILE
+    kt = -(-k // TILE)
     if weights == "f16":
         # Tile c * kt + d is block (d, c) of W^T, i.e. W^T[32d:32d+32, 32c:32c+32].
         w_t = np.block(
             [[hmx.from_tile(Wt[c * kt + d]) for c in range(Wt.shape[0] // kt)] for d in range(kt)]
-        )
+        )[:k]
     else:
         n = Wt.shape[0] // kt * TILE
         w_t = quant.dequantize(*quant.untile(Wt, weights, n, k)).T

@@ -133,28 +133,18 @@ def _cases():
                     lambda bs=bs, w=w: matmul.make_hmx_kernel(bs, 4096, 14336, weights=w),
                 )
             )
-    # LoRA at prefill: test_mul_mat(F16, F32, 2048, 512, k).
+    # LoRA at prefill: test_mul_mat(F16, F32, 2048, 512, k); k = 16 and 48 are padded
+    # to whole tiles with zeros.
     for k in (16, 32, 48, 64):
-        if k % 32:
-            add(
-                Case(
-                    "MUL_MAT",
-                    f"m=2048 n=512 k={k}",
-                    "f16 x f32 (hmx)",
-                    CANNOT,
-                    why="k must be a multiple of 32 (no k padding)",
-                )
+        add(
+            Case(
+                "MUL_MAT",
+                f"m=2048 n=512 k={k}",
+                "f16 x f32 (hmx)",
+                None,
+                lambda k=k: matmul.make_hmx_kernel(512, 2048, k),
             )
-        else:
-            add(
-                Case(
-                    "MUL_MAT",
-                    f"m=2048 n=512 k={k}",
-                    "f16 x f32 (hmx)",
-                    None,
-                    lambda k=k: matmul.make_hmx_kernel(512, 2048, k),
-                )
-            )
+        )
     add(
         Case(
             "MUL_MAT",
@@ -195,24 +185,31 @@ def _cases():
                     ),
                 )
             )
-    add(
-        Case(
-            "FLASH_ATTN_EXT",
-            "hs=256 kv=20000 nb=512",
-            "f16 kv",
-            CANNOT,
-            why="kv must be a multiple of the 64-row block (no tail block)",
+    # Long context with keys that fill no whole KV block (10000 = 156 x 64 + 16).
+    for kv in (10000, 20000):
+        for nb in (1, 512):
+            add(
+                Case(
+                    "FLASH_ATTN_EXT",
+                    f"hs=256 kv={kv} nb={nb} mask",
+                    "f16 kv",
+                    None,
+                    lambda kv=kv, nb=nb: flash_attn.make_kernel(
+                        nb, kv, 256, scale=256**-0.5, mask=True
+                    ),
+                )
+            )
+    # Vision encoders, no mask: head sizes padded to 64 (Qwen3-VL 72, 40; Qwen2.5-VL 80).
+    for hs, kv in ((72, 5776), (40, 5776), (80, 4096)):
+        add(
+            Case(
+                "FLASH_ATTN_EXT",
+                f"hs={hs} kv={kv} nb={kv}",
+                "f16 kv",
+                None,
+                lambda hs=hs, kv=kv: flash_attn.make_kernel(kv, kv, hs, scale=hs**-0.5),
+            )
         )
-    )
-    add(
-        Case(
-            "FLASH_ATTN_EXT",
-            "hs=72/40/80 kv=5776/4096 (vision)",
-            "f16 kv",
-            CANNOT,
-            why="head size must be a multiple of 64",
-        )
-    )
     add(
         Case(
             "FLASH_ATTN_EXT",

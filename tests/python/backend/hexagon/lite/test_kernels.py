@@ -344,10 +344,27 @@ def test_matmul_hmx_layout_fits_the_budget():
     )
 
 
+# k that ends inside a tile: the weights padded with zero columns on the host, the
+# last activation tile with zeros past k (alone, after whole slices, in a block loop).
+@pytest.mark.parametrize(
+    "m, n, k, options",
+    [
+        (70, 64, 16, {}),
+        (40, 128, 48, {}),
+        (100, 64, 80, {"m_block": 64, "act_cols": 32}),
+        (33, 64, 48, {"workers": 1}),
+    ],
+)
+def test_matmul_hmx_k_padded_to_whole_tiles(m, n, k, options):
+    kernel = matmul.make_hmx_kernel(m, n, k, **options)
+    data = matmul.hmx_inputs(m, n, k)
+    assert_clean(kernel.check(data, matmul.hmx_reference, rtol=2e-3, atol=1e-3))
+
+
 def test_matmul_hmx_options_are_checked():
-    with pytest.raises(ValueError, match="multiple of 32"):
-        matmul.make_hmx_kernel(4, 64, 48)
-    with pytest.raises(ValueError, match="n=96 of 64"):
+    with pytest.raises(ValueError, match="q4_0 weights come in blocks of 32"):
+        matmul.make_hmx_kernel(4, 64, 48, weights="q4_0")
+    with pytest.raises(ValueError, match="n=96 must be a multiple of 64"):
         matmul.make_hmx_kernel(4, 96, 64, nc=2)
     with pytest.raises(ValueError, match="whole 32-row tiles"):
         matmul.make_hmx_kernel(70, 64, 64, m_block=48)
@@ -409,9 +426,33 @@ def test_flash_attn_with_fewer_blocks_than_stages():
     assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
-def test_flash_attn_needs_whole_blocks():
-    with pytest.raises(ValueError, match="multiples of 64"):
-        flash_attn.make_kernel(8, 100, 64, scale=0.125)
+def test_flash_attn_kv_blocks_are_multiples_of_64():
+    with pytest.raises(ValueError, match="multiple of 64"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, bc=96)
+
+
+# Keys that fill no whole KV block (tails of 8, 40 and 44 keys, only a short block)
+# and head sizes padded to 64 (72, 40, 80), with query blocks and one thread.
+@pytest.mark.parametrize(
+    "nq, nkv, d, mask, options",
+    [
+        (40, 200, 64, True, {}),
+        (40, 232, 64, True, {}),
+        (8, 50, 64, False, {}),
+        (33, 230, 72, True, {}),
+        (20, 192, 40, False, {}),
+        (70, 300, 80, True, {"m_block": 32}),
+        (16, 130, 80, True, {"workers": 1}),
+    ],
+)
+def test_flash_attn_any_head_size_and_keys(nq, nkv, d, mask, options):
+    scale = 1 / np.sqrt(d)
+    kernel = flash_attn.make_kernel(nq, nkv, d, scale=scale, mask=mask, **options)
+    plan = flash_attn.layout(nq, nkv, d, mask=mask, m_block=options.get("m_block"))
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    ref = functools.partial(flash_attn.reference, scale=scale)
+    data = flash_attn.inputs(nq, nkv, d, mask=mask)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
 # Query blocks: whole blocks in a run-time loop and a short last block with padding

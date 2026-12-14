@@ -882,9 +882,10 @@ models scatters; the library has no primitive for them yet), what the operators 
 move data leave out (`set_rows` into Q8_0 rows, `repeat` of rows too long for VTCM,
 `fill` of a tensor whose rows are not contiguous, the VTCM path that llama.cpp's
 `roll` takes on several devices, `concat` and transposing `cpy` with a type change),
-rope's YaRN scaling, partial rotation and M-RoPE, f16 rope
-and flash attention rows that are not whole tiles (matmul and attention still need
-`k`, `n` and head sizes that are multiples of 32), the f16 sum-of-squares fast path
+rope's YaRN scaling, partial rotation and M-RoPE, f16 rope, matmul outputs that are
+not whole tiles (`n` must be a multiple of 32; `k` and attention's head size and key
+count may be anything: they are padded with zeros, or end in a short last block),
+the f16 sum-of-squares fast path
 (`Wsf_vmpyacc_WsfVhfVhf`; the row loops widen first), and constant tables larger
 than a few vectors (llama.cpp's lookup tables: `const_vec` is one vector).
 

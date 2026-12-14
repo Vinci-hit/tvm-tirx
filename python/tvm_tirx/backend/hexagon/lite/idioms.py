@@ -714,6 +714,14 @@ def _mux_f32(pred, a, b):
     return let(T.reinterpret(H.V_vmux_QVV(pred, a, b), ty="float32x32"))
 
 
+def select_f32(pred, a, b):
+    """Lane ``j`` of ``a`` where lane ``j`` of ``pred`` is set, else of ``b``: ``V_vmux_QVV``.
+
+    ``pred`` is a predicate of 4-byte lanes, such as :func:`leading_lanes`.
+    """
+    return _mux_f32(pred, a, b)
+
+
 def truncate_f32(v):
     """Round toward zero, as int32 lanes (``hvx_vec_truncate_f32``, 12 instructions)."""
     zero_v = H.V_vzero()
@@ -1983,6 +1991,7 @@ __all__ = [
     "rows_from_tiles",
     "rsqrt_f32",
     "scale_offset_f32",
+    "select_f32",
     "sgn_f32",
     "sigmoid_f32",
     "silu_f32",
