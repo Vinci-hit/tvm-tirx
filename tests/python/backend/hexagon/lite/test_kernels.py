@@ -28,7 +28,7 @@ import tvm_ffi
 import tvm_tirx
 import tvm_tirx.backend.hexagon.lite as hxl
 import tvm_tirx.testing
-from tvm_tirx.backend.hexagon import harness
+from tvm_tirx.backend.hexagon import harness, quant
 from tvm_tirx.backend.hexagon.kernels import (
     concat,
     cpy,
@@ -720,7 +720,7 @@ def test_unary_parameters_are_checked():
         elementwise.make_unary("relu", 4, 32, params=(1.0, 2.0))
     with pytest.raises(ValueError, match=r"scale takes \(scale, bias\), got 0 value"):
         elementwise.make_unary("scale", 4, 32)
-    with pytest.raises(ValueError, match="float32 or float16"):
+    with pytest.raises(ValueError, match="float32, float16 or bfloat16"):
         elementwise.make_unary("relu", 4, 32, dtype="int32")
 
 
@@ -829,7 +829,7 @@ def test_glu_options_are_checked():
         glu.make_kernel("swiglu", 4, 32, swapped=True)
     with pytest.raises(ValueError, match=r"swiglu_oai takes \(alpha, limit\), got 1 value"):
         glu.make_kernel("swiglu_oai", 4, 32, params=(7.0,))
-    with pytest.raises(ValueError, match="float32 or float16"):
+    with pytest.raises(ValueError, match="float32, float16 or bfloat16"):
         glu.make_kernel("swiglu", 4, 32, dtype="int8")
     with pytest.raises(KeyError):
         glu.make_kernel("selu", 4, 32)
@@ -958,7 +958,7 @@ def test_norm_options_are_checked():
         norm.make_kernel(12, 32, weight=5)
     with pytest.raises(ValueError, match="weight is None, 'row', 'rows' or a number of weight"):
         norm.make_kernel(12, 32, weight="cols")
-    with pytest.raises(ValueError, match="B is float32 or float16, got 'int8'"):
+    with pytest.raises(ValueError, match="B is float32, float16 or bfloat16, got 'int8'"):
         norm.make_kernel(4, 32, add=True, b_dtype="int8")
     with pytest.raises(ValueError, match="squared is not a normal float32"):
         norm.make_kernel(4, 32, kind="l2_norm", weight=None, eps=1e-25)
@@ -2339,3 +2339,97 @@ def test_flash_attn_compiles():
 
 if __name__ == "__main__":
     tvm_tirx.testing.main()
+
+
+# bf16 rows (llama.cpp's perf list has bf16 SWIGLU and RMS_NORM): the row loops widen
+# them to f32 and round back to nearest even.
+@pytest.mark.parametrize("halves", [False, True])
+def test_glu_bf16_rows(halves):
+    rows, cols = 5, 300
+    kernel = glu.make_kernel("swiglu", rows, cols, dtype="bfloat16", halves=halves)
+    data = glu.inputs(rows, cols, dtype="bfloat16", halves=halves)
+    report = kernel.check(data, glu.reference("swiglu"), rtol=1e-2, atol=1e-2)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize("weight", [None, "row"])
+def test_rms_norm_bf16_rows(weight):
+    rows, cols = 7, 300
+    kernel = norm.make_kernel(rows, cols, kind="rms_norm", weight=weight, dtype="bfloat16")
+    data = norm.inputs(rows, cols, weight=weight, dtype="bfloat16")
+    report = kernel.check(data, norm.reference("rms_norm"), rtol=1e-2, atol=1e-2)
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize(("dtype", "out_dtype"), [("float32", "bfloat16"), ("bfloat16", "float32")])
+def test_cpy_bf16(dtype, out_dtype):
+    rows, cols = 6, 200
+    kernel = cpy.make_kernel(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    data = elementwise.unary_inputs(rows, cols, op="cpy", dtype=dtype, out_dtype=out_dtype)
+    report = kernel.check(data, elementwise.unary_reference("cpy"), rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+# GET_ROWS of an f8 (e4m3) table (an n-gram table of 160 columns) and of a bf16 one,
+# widened to f32 exactly.
+@pytest.mark.parametrize(
+    ("dtype", "cols"), [(get_rows.F8, 160), (get_rows.F8, 300), ("bfloat16", 100)]
+)
+def test_get_rows_f8_and_bf16(dtype, cols):
+    kernel = get_rows.make_kernel(50, 7, cols, dtype=dtype, out_dtype="float32")
+    data = get_rows.inputs(50, 7, cols, dtype=dtype, out_dtype="float32")
+    report = kernel.check(data, get_rows.reference, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+# CONCAT of q8_0 tensors: blocks move whole, so it is a concatenation of halfword rows.
+@pytest.mark.parametrize(
+    ("ne_a", "nb", "dim"), [((512, 1, 2, 16), 5, 2), ((64, 3, 2, 2), 2, 1), ((64, 3, 1, 1), 96, 0)]
+)
+def test_concat_q8_0(ne_a, nb, dim):
+    ne_b = list(ne_a)
+    ne_b[dim] = nb
+    a, b, axis = concat.ggml_view(list(ne_a), ne_b, dim, fmt="q8_0")
+    kernel = concat.make_kernel(a, b, axis, dtype="uint16")
+    rng = np.random.default_rng(dim)
+    data = {
+        "A": quant.block_rows(rng.standard_normal((a[0], a[1] // 17 * 32)), "q8_0"),
+        "B": quant.block_rows(rng.standard_normal((b[0], b[1] // 17 * 32)), "q8_0"),
+        "Y": np.zeros(concat.out_shape(a, b, axis), np.uint16),
+    }
+    report = kernel.check(data, concat.reference, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    # the same values as concatenating the dequantized tensors
+    y = quant.dequantize_rows(kernel.run(data).outputs["Y"], "q8_0")
+    deq = [quant.dequantize_rows(data[s], "q8_0") for s in "AB"]
+    np.testing.assert_array_equal(y, np.concatenate(deq, axis=1))
+    with pytest.raises(ValueError, match="q8_0 rows are blocks of 32 values"):
+        concat.ggml_view([48, 2], [48, 3], 1, fmt="q8_0")
+
+
+# CPY between f32 and q4_0 (llama.cpp's perf list: [8192, 512, 2] both ways) and from q8_0.
+@pytest.mark.parametrize(
+    ("dtype", "out_dtype", "rows", "cols"),
+    [
+        ("float32", "q4_0", 3, 96),
+        ("float32", "q4_0", 5, 1024),
+        ("q4_0", "float32", 4, 256),
+        ("q8_0", "float32", 3, 160),
+    ],
+)
+def test_cpy_quantized(dtype, out_dtype, rows, cols):
+    kernel = cpy.make_kernel(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    data = cpy.quantized_inputs(rows, cols, dtype=dtype, out_dtype=out_dtype)
+    if out_dtype == "float32":
+        reference = cpy.dequantized_reference(dtype)
+    else:
+        reference = lambda X, **_: {"Y": quant.block_rows(X, out_dtype)}  # noqa: E731
+    report = kernel.check(data, reference, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def test_cpy_quantized_options_are_checked():
+    with pytest.raises(ValueError, match=r"cpy float32 -> q8_0: supported are"):
+        cpy.make_kernel(2, 64, out_dtype="q8_0")
+    with pytest.raises(ValueError, match="q4_0 rows are blocks of 32 values, got 48 columns"):
+        cpy.make_kernel(2, 48, out_dtype="q4_0")

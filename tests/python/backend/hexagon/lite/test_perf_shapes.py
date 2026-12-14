@@ -71,7 +71,7 @@ LLAMA_CPP_COMMIT = "0a78c1a33c0ad28446f8ae33df7dde43aa2d6901"
 #: 128-byte guard at the end (``htp_vtcm_usable_size``), so a kernel gets this much.
 VTCM_BYTES = 8 * 1024 * 1024 - 128
 
-F32, F16 = "float32", "float16"
+F32, F16, BF16 = "float32", "float16", "bfloat16"
 
 FITS, OVER, CANNOT = "fits", "over", "cannot"
 
@@ -255,7 +255,7 @@ def _cases():
         )
 
     # GLU: SWIGLU at a 27B FFN width, fused [gate|up] and split.
-    for dt, name in ((F32, "f32"), (F16, "f16")):
+    for dt, name in ((F32, "f32"), (F16, "f16"), (BF16, "bf16")):
         for n in (512, 2048):
             add(
                 Case(
@@ -275,7 +275,6 @@ def _cases():
                     lambda dt=dt, n=n: glu.make_kernel("swiglu", n, 17408, dtype=dt),
                 )
             )
-    add(Case("GLU swiglu", "[2*17408, n]", "bf16", CANNOT, why="no bf16"))
 
     # UNARY: LEAKY_RELU at FFN width.
     for n in (512, 2048):
@@ -312,16 +311,18 @@ def _cases():
     # RMS_NORM (no weight) and L2_NORM.
     for n in (1, 512):
         for ne in ((4096, n), (128, 32 * n)):
-            add(
-                Case(
-                    "RMS_NORM",
-                    f"[{ne[0]}, {ne[1]}]",
-                    "f32",
-                    None,
-                    lambda ne=ne: norm.make_kernel(ne[1], ne[0], kind="rms_norm", weight=None),
+            for dt, name in ((F32, "f32"), (BF16, "bf16")):
+                add(
+                    Case(
+                        "RMS_NORM",
+                        f"[{ne[0]}, {ne[1]}]",
+                        name,
+                        None,
+                        lambda ne=ne, dt=dt: norm.make_kernel(
+                            ne[1], ne[0], kind="rms_norm", weight=None, dtype=dt
+                        ),
+                    )
                 )
-            )
-    add(Case("RMS_NORM", "[4096, n]", "bf16", CANNOT, why="no bf16"))
     add(
         Case(
             "RMS_NORM_MUL_ROPE",
@@ -485,7 +486,17 @@ def _cases():
                 lambda r=r: get_rows.make_kernel(65536, r, 2560, dtype=F16, out_dtype=F32),
             )
         )
-    add(Case("GET_ROWS", "[160, 2000000] r=16/32768", "f8_e4m3", CANNOT, why="no f8"))
+    # The n-gram table of an f8 model: 2,000,000 rows of 160 e4m3 values.
+    for r in (16, 32768):
+        add(
+            Case(
+                "GET_ROWS",
+                f"[160, 2000000] r={r}",
+                "f8_e4m3 -> f32",
+                None,
+                lambda r=r: get_rows.make_kernel(2000000, r, 160, dtype=get_rows.F8, out_dtype=F32),
+            )
+        )
 
     # ROLL.
     for ne in ((42, 512, 1, 1), (380, 512, 1, 1)):
@@ -526,7 +537,12 @@ def _cases():
             why="non-contiguous operand views",
         )
     )
-    add(Case("CONCAT", "[512, 1, 2, 1024] + 5 dim=2", "q8_0", CANNOT, why="no q8_0"))
+
+    def q8_0_concat():  # blocks move whole: a concatenation of halfword rows
+        a, b, axis = concat.ggml_view([512, 1, 2, 1024], [512, 1, 5, 1024], 2, fmt="q8_0")
+        return concat.make_kernel(a, b, axis, dtype="uint16")
+
+    add(Case("CONCAT", "[512, 1, 2, 1024] + 5 dim=2", "q8_0", None, q8_0_concat))
 
     # CPY.
     add(
@@ -570,12 +586,21 @@ def _cases():
         Case(
             "CPY transpose",
             "[768, 1024, 256] perm=[1,0,2,3] / src transposed",
-            "f16",
+            "f16, bf16",
             CANNOT,
             why="a batch of 256 transposes: make_transposed is one 2-D transpose",
         )
     )
-    add(Case("CPY", "bf16; f32 <-> q4_0", "-", CANNOT, why="no bf16, no q4_0 conversion"))
+    for src, dst in ((F32, "q4_0"), ("q4_0", F32)):
+        add(
+            Case(
+                "CPY",
+                "[8192, 512, 2]",
+                f"{src.replace('float', 'f')} -> {dst.replace('float', 'f')}",
+                None,
+                lambda src=src, dst=dst: cpy.make_kernel(1024, 8192, dtype=src, out_dtype=dst),
+            )
+        )
 
     # HADAMARD (MUL_MAT with the hadamard hint): rows = n, size = k.
     for dt, name in ((F32, "f32"), (F16, "f16")):

@@ -35,6 +35,8 @@ of the concatenation, so they must be the axes *above* ggml's ``dim``: for
 ``A = (182, 132)``, ``B = (182, 77)``; flattening to ``(11, 2184)`` and
 ``(11, 1274)`` keeps the element counts but joins the wrong pieces.
 
+Quantized sides (ggml blocks) are rows of halfwords here: blocks move whole.
+
 Not covered: sides of another type than the result (llama.cpp streams those
 through VTCM and converts, like the converting ``cpy``), transposed sides and
 its ``gather_rows`` path for narrow strided rows.
@@ -45,6 +47,7 @@ its ``gather_rows`` path for narrow strided rows.
 import numpy as np
 
 import tvm_tirx.backend.hexagon.lite as hxl
+from tvm_tirx.backend.hexagon import quant
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 from tvm_tirx.backend.hexagon.lite.memory import MAX_DMA_ROWS
 
@@ -62,18 +65,31 @@ def out_shape(a_shape, b_shape, axis: int) -> tuple[int, int]:
     )
 
 
-def ggml_view(ne_a, ne_b, dim: int) -> tuple[tuple[int, int], tuple[int, int], int]:
+def ggml_view(
+    ne_a, ne_b, dim: int, *, fmt: str | None = None
+) -> tuple[tuple[int, int], tuple[int, int], int]:
     """``(a_shape, b_shape, axis)`` of ``make_kernel`` for ggml's ``concat(A, B, dim)``.
 
     ``ne_a``, ``ne_b`` are ggml's ``ne`` (innermost axis first) of contiguous
     sides; they agree on every axis but ``dim``.  Each row is one batch (one
     index of the axes above ``dim``), A's part of it and then B's.
+
+    ``fmt`` (``"q4_0"``, ``"q8_0"``): the sides are ggml blocks of 32 values,
+    which a concatenation moves whole, so it is one of ``uint16`` rows (a
+    block is 9 or 17 halfwords; :func:`make_kernel` with ``dtype="uint16"``).
     """
     ne_a, ne_b = list(ne_a) + [1] * (4 - len(ne_a)), list(ne_b) + [1] * (4 - len(ne_b))
     if not 0 <= dim < 4:
         raise ValueError(f"concat dim {dim}: ggml has axes 0..3")
     if any(ne_a[i] != ne_b[i] for i in range(4) if i != dim):
         raise ValueError(f"concat of ne {ne_a} and {ne_b} along {dim}: other axes differ")
+    if fmt is not None:
+        if ne_a[0] % quant.QK or ne_b[0] % quant.QK:
+            raise ValueError(
+                f"{fmt} rows are blocks of {quant.QK} values: ne0 {ne_a[0]}, {ne_b[0]}"
+            )
+        hw = quant.BLOCK_BYTES[fmt] // 2
+        ne_a[0], ne_b[0] = ne_a[0] // quant.QK * hw, ne_b[0] // quant.QK * hw
     rows = int(np.prod(ne_a[dim + 1 :]))
     return (rows, int(np.prod(ne_a[: dim + 1]))), (rows, int(np.prod(ne_b[: dim + 1]))), 1
 

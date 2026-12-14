@@ -312,8 +312,11 @@ between race on it. The harness reports each of these mistakes:
   (its lanes past the row hold padding) and stored masked; in a reduction those lanes
   keep the old accumulator (`V_vmux_QVV` with `Q_vsetq_R`), so any lane-wise `fn` is
   exact, whatever its neutral element. `compute="float32"` lets `fn` see f32 vectors
-  for f16 rows: with only f16 rows the halves are the even and odd elements (no
-  shuffle), next to f32 rows they are elements 0-31 and 32-63.
+  for f16 and bf16 rows: with only 16-bit rows the halves are the even and odd
+  elements (no shuffle; a bf16 is the high half of an f32, so its even elements are
+  a shift and its odd ones a mask, and it goes back rounded to nearest even with
+  integer operations, ggml's `ggml_compute_fp32_to_bf16` to the bit), next to f32
+  rows they are elements 0-31 and 32-63.
   `row_map(..., index=True)` calls `fn(i, *vectors)` with the row element that is in
   lane 0, for a function of the position; `row_reduce` with a tuple for `init` folds
   several accumulators in one pass (`fn` gets the tuple and returns one), and with
@@ -523,8 +526,8 @@ UNARY["hardswish"] = Op(
 The rest follows from the row:
 
 - Row types. The `f32` function runs whatever the rows hold (`compute="float32"`:
-  f16 rows are widened and narrowed around it), also when `X` and `Y` differ in
-  type. If the op has an `f16` function and every row is f16, that one runs instead,
+  f16 and bf16 rows are widened and narrowed around it), also when `X` and `Y`
+  differ in type. If the op has an `f16` function and every row is f16, that one runs instead,
   on 64 elements per instruction and with no conversion: `abs neg relu step clamp sqr
   cpy`, and `add sub mul`.
 - A fused scale and bias, `make_unary(op, ..., pre=(s, b), post=(s, b))`: `post_s *
@@ -845,8 +848,9 @@ and V tile conversions, the online softmax (a query row pair per loop iteration)
 the f32 accumulation; the query rows go in blocks of row tiles that fit VTCM, with
 all of K and V streamed under each block, so 4096 queries fit as 512 do). `tvm_tirx.backend.hexagon.quant` is the host side of the
 quantized formats: ggml's reference quantizers and llama.cpp's tile repack,
-byte-identical to `htp-repack.cpp`. `get_rows` (`Y = W[Idx]`: same type as
-DDR -> DDR copies, f16 -> f32 through HVX) and `rope` (normal and neox, f32: a
+byte-identical to `htp-repack.cpp`, and ggml's row layout of the blocks (a KV cache,
+a quantized `cpy` or `concat`). `get_rows` (`Y = W[Idx]`: same type as
+DDR -> DDR copies, f16, bf16 or f8 e4m3 -> f32 through HVX) and `rope` (normal and neox, f32: a
 per-token `[cos | sin]` cache from `sincos_f32`, then every head rotated with it;
 the frequencies are vector literals) take their row or position from data.
 `reduce` has the reductions of the table above, `make_kernel` for one number per
@@ -861,7 +865,12 @@ streams the rows of `X` through VTCM and builds each result row there with
 `hi.repeat_row`. `set_rows` (`Y[Idx[i]] = X[i]`) mirrors `get_rows`: the destination
 row of each descriptor is read from VTCM, rows of one type are DDR -> DDR copies and
 f32 <-> f16 rows stream through HVX. `cpy` to another float type is the identity of
-the unary kernel. `cpy.make_transposed` (`ggml_cont` of a permuted view) streams
+the unary kernel; `cpy` between f32 and ggml's `q4_0` (and from `q8_0`) streams rows
+of blocks: `hi.q4_0_block_from_f32` is ggml's reference quantizer on one f32 vector
+(the first value of largest magnitude by `reduce_argmax_f32` on keys `2 * lane +
+sign`), `hi.f32_from_quant_row` its dequantizer, bit for bit. A `concat` of
+quantized tensors moves whole blocks, so it is one of halfword rows
+(`concat.ggml_view(..., fmt=)`). `cpy.make_transposed` (`ggml_cont` of a permuted view) streams
 tiles of llama.cpp's layout (about 64 KiB: up to 256 source rows, f16 at most 256
 columns) and turns each with gathers, as above. Where llama.cpp streams rows through
 VTCM for `pad` and a same-type `set_rows`, these kernels move the same bytes with

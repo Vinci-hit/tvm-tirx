@@ -83,7 +83,7 @@ from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 H = hxl.hvx
 
-_FLOATS = ("float32", "float16")
+_FLOATS = ("float32", "float16", "bfloat16")
 
 
 class Norm(NamedTuple):
@@ -222,7 +222,7 @@ def operands(
     table["Y"] = (row, out_dtype or dtype)
     for name, (_, kind) in table.items():
         if kind not in _FLOATS:
-            raise ValueError(f"{name} is float32 or float16, got {kind!r}")
+            raise ValueError(f"{name} is float32, float16 or bfloat16, got {kind!r}")
     return table
 
 

@@ -27,7 +27,15 @@ this module:
   element-wise unary kernel, whose row loop converts f16 <-> f32, over blocks
   of a worker's share of the rows, at most what fills a 32 KiB VTCM slot;
 * a transposed source (``cpy_transpose``, what ``ggml_cont`` of a permuted
-  view asks for): :func:`make_transposed`.
+  view asks for): :func:`make_transposed`;
+* f32 to ``q4_0``, or ``q4_0`` / ``q8_0`` to f32 (ggml's ``cpy`` to and from a
+  quantized tensor, which llama.cpp's Hexagon backend does not take):
+  :func:`make_quantized`, rows of ggml blocks streamed through VTCM like the
+  float conversions.  Each ``q4_0`` block is one f32 vector in and 18 bytes
+  out (:func:`~tvm_tirx.backend.hexagon.lite.idioms.q4_0_block_from_f32`,
+  stored with ``vmemu`` in rising order); two blocks come back as two f32
+  vectors (:func:`~tvm_tirx.backend.hexagon.lite.idioms.f32_from_quant_row`,
+  ggml's values to the bit).
 
 The transposition is where the hardware's gather comes in.  One ``vgather``
 fills one HVX vector with 32 (f32) or 64 (f16) elements from anywhere in a
@@ -57,6 +65,7 @@ copies.
 import numpy as np
 
 import tvm_tirx.backend.hexagon.lite as hxl
+from tvm_tirx.backend.hexagon import quant
 from tvm_tirx.backend.hexagon.kernels import elementwise
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 from tvm_tirx.backend.hexagon.lite.memory import HALFWORD_REGION, MAX_DMA_ROWS, lanes, padded
@@ -94,6 +103,10 @@ def make_kernel(
     one thread, as llama.cpp does it.
     """
     out_dtype = out_dtype or dtype
+    if dtype in quant.FORMATS or out_dtype in quant.FORMATS:
+        return make_quantized(
+            rows, cols, dtype=dtype, out_dtype=out_dtype, block=block, workers=workers
+        )
     if out_dtype != dtype:
         row_bytes = max(padded(cols, t) * _itemsize(t) for t in (dtype, out_dtype))
         block = block or max(1, min(-(-rows // workers), BLOCK_BYTES // row_bytes))
@@ -108,6 +121,103 @@ def make_kernel(
         hi.copy(hxl.rows(Y, 0, rows), hxl.rows(X, 0, rows), block=block)
 
     return cpy
+
+
+#: (from, to) of :func:`make_quantized`.
+QUANT_CONVERSIONS = (("float32", "q4_0"), ("q4_0", "float32"), ("q8_0", "float32"))
+
+
+def quant_row(cols: int, fmt: str) -> tuple[int, int]:
+    """``(width, pitch)`` in halfwords of a VTCM row of ``cols`` values in ggml ``fmt`` blocks.
+
+    The pitch leaves a vector's room behind the last block: the loads and
+    stores of a block are whole unaligned vectors.
+    """
+    if cols % quant.QK:
+        raise ValueError(f"{fmt} rows are blocks of {quant.QK} values, got {cols} columns")
+    width = cols // quant.QK * hi.QUANT_BLOCK_HALFWORDS[fmt]
+    return width, padded(width + lanes("uint16"), "uint16")
+
+
+def make_quantized(
+    rows: int,
+    cols: int,
+    *,
+    dtype: str = "float32",
+    out_dtype: str = "q4_0",
+    block: int | None = None,
+    workers: int = 6,
+):
+    """``Y = X``, ``rows x cols`` values, one side in ggml's ``q4_0`` / ``q8_0`` blocks.
+
+    A quantized side is a ``uint16`` tensor of ``rows x cols/32 * 9`` (``q4_0``)
+    or ``* 17`` (``q8_0``) halfwords: ggml's row layout
+    (:func:`~tvm_tirx.backend.hexagon.quant.block_rows`).  ``block`` and
+    ``workers`` are as for the float conversions of :func:`make_kernel`.
+    """
+    if (dtype, out_dtype) not in QUANT_CONVERSIONS:
+        raise ValueError(f"cpy {dtype} -> {out_dtype}: supported are {QUANT_CONVERSIONS}")
+    quantize = out_dtype in quant.FORMATS
+    fmt = out_dtype if quantize else dtype
+    width, pitch = quant_row(cols, fmt)
+    n_blocks, hw = cols // quant.QK, hi.QUANT_BLOCK_HALFWORDS[fmt]
+    row_bytes = max(padded(cols, "float32") * 4, pitch * 2)
+    block = block or max(1, min(-(-rows // workers), BLOCK_BYTES // row_bytes))
+    f_side, q_side = ((rows, cols), "float32"), ((rows, width), "uint16")
+    (x_shape, x_dtype), (y_shape, y_dtype) = (f_side, q_side) if quantize else (q_side, f_side)
+
+    def convert(src, dst):
+        if quantize:  # one block per f32 vector, stored over the scrap of the one before
+            with hxl.serial(n_blocks) as b:
+                dst.vstoreu(b * hw, hi.q4_0_block_from_f32(src.vload(b * quant.QK)))
+            return
+        pairs, odd = divmod(n_blocks, 2)
+        if pairs:
+            with hxl.serial(pairs) as p:
+                lo, high = hi.f32_from_quant_row(src, p, n_blocks, fmt)
+                dst.vstore(2 * quant.QK * p, lo)
+                dst.vstore(2 * quant.QK * p + quant.QK, high)
+        if odd:
+            lo, _ = hi.f32_from_quant_row(src, pairs, n_blocks, fmt)
+            dst.vstore(2 * quant.QK * pairs, lo)
+
+    @hxl.kernel()
+    def cpy_quant(X: hxl.Tensor(x_shape, x_dtype), Y: hxl.Tensor(y_shape, y_dtype)):
+        hxl.device_entry(workers=workers)
+        blocks = hi.row_blocks(rows, block)
+
+        def slots(shape, dtype, name):
+            q = dtype == "uint16"
+            return hxl.vtcm(
+                (block, shape[1]), dtype, stages=2, pitch=pitch if q else None, name=name
+            )
+
+        def compute(t, ins, outs):
+            with hxl.serial(blocks.nrows(t)) as r:
+                convert(ins[0][r], outs[0][r])
+
+        hxl.stream(
+            blocks.count,
+            loads=[(slots(x_shape, x_dtype, "x"), blocks.of(X))],
+            stores=[(slots(y_shape, y_dtype, "y"), blocks.of(Y))],
+            compute=compute,
+        )
+
+    return cpy_quant
+
+
+def quantized_inputs(rows: int, cols: int, *, dtype="float32", out_dtype="q4_0", seed: int = 0):
+    """Operands of :func:`make_quantized`: normal values, quantized on the quantized side."""
+    rng = np.random.default_rng(seed)
+    x = (rng.standard_normal((rows, cols)) * 4).astype(np.float32)
+    if out_dtype in quant.FORMATS:
+        return {"X": x, "Y": np.zeros((rows, quant_row(cols, out_dtype)[0]), np.uint16)}
+    return {"X": quant.block_rows(x, dtype), "Y": np.zeros((rows, cols), np.float32)}
+
+
+def dequantized_reference(fmt: str):
+    """The reference of ``make_quantized(..., dtype=fmt, out_dtype="float32")``: exact."""
+    return lambda X, Y, **_: {"Y": quant.dequantize_rows(X, fmt)}
 
 
 def tile_shape(rows: int, cols: int, dtype: str = "float32") -> tuple[int, int]:

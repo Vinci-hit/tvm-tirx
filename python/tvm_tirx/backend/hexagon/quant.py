@@ -32,6 +32,13 @@ in ``[c][b]`` order, each padded to a multiple of 128 bytes:
 Four consecutive ``k`` of a row sit in one 32-bit word, so a plane unpacks
 into HMX tile row pairs with a widening ``vunpack`` and a ``vdeal`` of words
 (``hxl.idioms.tile_pairs_from_i8``), no table and no gather.
+
+Everywhere else (a KV cache, a ``cpy`` to or from a quantized tensor, a
+``concat``) the blocks stay in ggml's row layout: per row ``k / 32`` blocks of
+the fp16 scale and then the values (``q4_0``: 16 bytes, value ``j`` in the
+low nibble of byte ``j``, value ``j + 16`` in its high nibble, both biased by
+8; ``q8_0``: 32 signed bytes).  Blocks are 18 and 34 bytes, whole halfwords,
+so the kernels hold such rows as ``uint16`` (:func:`block_rows`).
 """
 
 import numpy as np
@@ -77,6 +84,49 @@ def quantize(w, fmt: str):
     else:
         q = (np.sign(v) * np.floor(np.abs(v) + np.float32(0.5))).astype(np.int8)  # roundf
     return d.astype(np.float16), q.astype(np.int8)
+
+
+#: Bytes per block of 32 values in ggml's row layout.
+BLOCK_BYTES = {"q4_0": 18, "q8_0": 34}
+
+
+def block_rows(w, fmt: str) -> np.ndarray:
+    """The rows of ``w`` quantized in ggml's row layout, as ``uint16`` (``n x k/32 * bytes/2``)."""
+    d, q = quantize(w, fmt)
+    return pack_blocks(d, q, fmt)
+
+
+def pack_blocks(d, q, fmt: str) -> np.ndarray:
+    """``quantize``'s ``(d, q)`` laid out as ggml's blocks, as ``uint16`` rows."""
+    n, nb, _ = q.shape
+    out = np.zeros((n, nb, BLOCK_BYTES[fmt]), np.uint8)
+    out[:, :, :2] = np.asarray(d, np.float16).view(np.uint8).reshape(n, nb, 2)
+    if fmt == "q8_0":
+        out[:, :, 2:] = q.astype(np.int8).view(np.uint8)
+    else:
+        u = (q + 8).astype(np.uint8)
+        out[:, :, 2:] = u[:, :, :16] | (u[:, :, 16:] << 4)
+    return out.reshape(n, -1).view(np.uint16)
+
+
+def unpack_blocks(rows, fmt: str):
+    """Inverse of :func:`pack_blocks`: ``(d, q)``, fp16 ``[n, nb]`` and int8 ``[n, nb, 32]``."""
+    rows = np.ascontiguousarray(rows)
+    blocks = rows.view(np.uint8).reshape(rows.shape[0], -1, BLOCK_BYTES[fmt])
+    d = blocks[:, :, :2].copy().view(np.float16)[..., 0]
+    if fmt == "q8_0":
+        q = blocks[:, :, 2:].view(np.int8)
+    else:
+        lo, hi = blocks[:, :, 2:] & 0x0F, blocks[:, :, 2:] >> 4
+        q = np.concatenate([lo, hi], axis=-1).astype(np.int8) - 8
+    return d, q.astype(np.int8)
+
+
+def dequantize_rows(rows, fmt: str) -> np.ndarray:
+    """ggml's ``dequantize_row_<fmt>`` of ggml-layout rows: ``q * d`` in f32 (exact)."""
+    d, q = unpack_blocks(rows, fmt)
+    w = q.astype(np.float32) * d.astype(np.float32)[..., None]
+    return w.reshape(w.shape[0], -1)
 
 
 def dequantize(d, q) -> np.ndarray:

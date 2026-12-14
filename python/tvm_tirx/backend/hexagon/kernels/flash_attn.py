@@ -502,16 +502,7 @@ def encode_kv(x, kv_type: str):
         return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
     if kv_type == "f8_e4m3":
         return _f8_e4m3_encode(x)
-    d, q = quant.quantize(x, kv_type)
-    n, nb, _ = q.shape
-    blocks = np.zeros((n, nb, 2 * hi.QUANT_BLOCK_HALFWORDS[kv_type]), np.uint8)
-    blocks[:, :, :2] = d.view(np.uint8).reshape(n, nb, 2)
-    if kv_type == "q8_0":
-        blocks[:, :, 2:] = q.view(np.uint8)
-    else:
-        u = (q + 8).astype(np.uint8)
-        blocks[:, :, 2:] = u[:, :, :16] | (u[:, :, 16:] << 4)
-    return blocks.reshape(n, -1).view(np.uint16)
+    return quant.block_rows(x, kv_type)
 
 
 def decode_kv(rows, kv_type: str, d: int):
@@ -526,14 +517,9 @@ def decode_kv(rows, kv_type: str, d: int):
         sign = np.where(b & 0x80, -1.0, 1.0)
         e, m = (b >> 3) & 15, b & 7
         return sign * np.where(e == 0, m / 8 * 2.0**-6, (1 + m / 8) * 2.0 ** (e - 7))
-    blocks = rows.view(np.uint8).reshape(rows.shape[0], d // 32, -1)
-    scale = blocks[:, :, :2].copy().view(np.float16).astype(np.float64)
-    if kv_type == "q8_0":
-        q = blocks[:, :, 2:].view(np.int8).astype(np.float64)
-    else:
-        lo, hi_ = blocks[:, :, 2:] & 0x0F, blocks[:, :, 2:] >> 4
-        q = np.concatenate([lo, hi_], axis=-1).astype(np.float64) - 8
-    return (q * scale).astype(np.float16).astype(np.float64).reshape(rows.shape[0], d)
+    scale, q = quant.unpack_blocks(rows, kv_type)
+    values = q.astype(np.float64) * scale.astype(np.float64)[..., None]
+    return values.astype(np.float16).astype(np.float64).reshape(rows.shape[0], d)
 
 
 def _f8_e4m3_encode(x):
