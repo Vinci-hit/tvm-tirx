@@ -619,6 +619,24 @@ PREFILL_CASES = {
 }
 
 
+#: Device bisection after the prefill cases gave NaN on the phone while the harness is
+#: clean: each step changes one thing from the one before (name -> the arguments of
+#: :func:`make_ggml_kernel`: hsk, nh, nr2, kv, nb, then keywords).  1: one row tile
+#: (as the decode case that passed on the device); 2: several row tiles in one HMX
+#: job; 3: several query blocks; 4: two KV heads packed; 5: two KV heads as KV cache
+#: views (the stride); 6: 5 on one thread; 7: P2 with one KV head; 8: 7 on one thread.
+DEVICE_LADDER = {
+    "L1": (64, 1, 4, 256, 8, {}),
+    "L2": (64, 1, 4, 256, 64, {}),
+    "L3": (64, 1, 4, 256, 64, {"m_block": 32}),
+    "L4": (64, 2, 4, 256, 64, {"kv_view": False}),
+    "L5": (64, 2, 4, 256, 64, {}),
+    "L6": (64, 2, 4, 256, 64, {"workers": 1}),
+    "L7": (256, 1, 6, 4096, 512, {}),
+    "L8": (256, 1, 6, 4096, 512, {"workers": 1}),
+}
+
+
 def make_ggml_kernel(
     hsk: int,
     nh: int,
@@ -767,12 +785,17 @@ def reference(
     heads: int = 1,
     kv_heads: int | None = None,
     qkv: str = "head_major",
+    kv_head_rows: int | None = None,
     **_,
 ):
     """Exact attention in float64 for every head, K and V stored as ``kv_type`` (the
-    kernel rounds K and V to fp16, then S, P and P V)."""
+    kernel rounds K and V to fp16, then S, P and P V).  Each K / V head (head_major)
+    takes ``K.shape[0] / kv_heads`` rows, ``kv_head_rows`` when given, of which its
+    first ``nkv`` (``Mask.shape[1]``) are keys; the rest are never read."""
     kv_heads = heads if kv_heads is None else kv_heads
     nq, nkv = Out.shape[0], Mask.shape[1]
+    if kv_head_rows is not None and qkv == "head_major" and K.shape[0] != kv_heads * kv_head_rows:
+        raise ValueError(f"K has {K.shape[0]} rows, not {kv_heads} heads x {kv_head_rows}")
     d, dv = Q.size // (nq * heads), Out.shape[1] // heads
     mask_heads = Mask.shape[0] // nq
 
