@@ -280,6 +280,7 @@ def make_kernel(
     kv_heads: int | None = None,
     mask_heads: int = 1,
     qkv: str = "head_major",
+    kv_head_rows: int | None = None,
 ):
     """Attention of ``heads`` query heads over ``kv_heads`` K / V heads (default
     ``heads``; GQA when fewer): ``nkv`` keys of head size ``d`` (any), values
@@ -295,11 +296,23 @@ def make_kernel(
     (as ``uint16``), f8_e4m3 (as ``uint8``) or ggml's q8_0 / q4_0 blocks (as
     ``uint16``).  The query positions go in :func:`layout`'s blocks for
     ``budget`` bytes of VTCM, or in blocks of ``m_block`` (a multiple of 32).
+
+    ``kv_head_rows`` (``head_major`` only, default ``nkv``) is how many rows one
+    K / V head takes, from one head's first row to the next head's: a KV cache
+    view holds more rows than ``nkv`` per head (test-backend-ops' ``kv_view``
+    allocates ``2 * nkv``), and ``K`` / ``V`` are then
+    ``(kv_heads * kv_head_rows) x`` :func:`kv_row` rows, of which each head
+    reads its first ``nkv``.
     """
     dv = d if dv is None else dv
     kv_heads = heads if kv_heads is None else kv_heads
     if qkv not in QKV_LAYOUTS:
         raise ValueError(f"unknown qkv layout {qkv!r}; expected one of {QKV_LAYOUTS}")
+    kv_head_rows = nkv if kv_head_rows is None else kv_head_rows
+    if kv_head_rows < nkv:
+        raise ValueError(f"kv_head_rows={kv_head_rows} is fewer than the {nkv} keys of a head")
+    if kv_head_rows != nkv and qkv != "head_major":
+        raise ValueError("kv_head_rows applies to the head_major layout only")
     plan = layout(
         nq,
         nkv,
@@ -333,7 +346,7 @@ def make_kernel(
         return hxl.rows(t, h * n_pos + r0, n)
 
     def kv_shape(n_heads, w):
-        return (nkv, n_heads * w) if token_major else (n_heads * nkv, w)
+        return (nkv, n_heads * w) if token_major else (n_heads * kv_head_rows, w)
 
     @hxl.kernel()
     def flash_attn(
@@ -423,11 +436,11 @@ def make_kernel(
                 loads = [
                     (
                         k_slots,
-                        lambda t: head_rows(K, nkv, kvh, (first + t) * bc, keys, k_row.width),
+                        lambda t: head_rows(K, kv_head_rows, kvh, (first + t) * bc, keys, k_row.width),
                     ),
                     (
                         v_slots,
-                        lambda t: head_rows(V, nkv, kvh, (first + t) * bc, keys, v_row.width),
+                        lambda t: head_rows(V, kv_head_rows, kvh, (first + t) * bc, keys, v_row.width),
                     ),
                 ]
                 if mask:
@@ -653,6 +666,7 @@ def inputs(
     kv_heads: int | None = None,
     mask_heads: int = 1,
     qkv: str = "head_major",
+    kv_head_rows: int | None = None,
     seed: int = 0,
 ):
     dv = d if dv is None else dv
@@ -667,16 +681,21 @@ def inputs(
         "Q": np.ascontiguousarray(q).reshape(q.shape[0], -1)
         if qkv == "token_major"
         else q.reshape(-1, d).copy(),
-        "K": _encode_heads(k, kv_type, qkv),
-        "V": _encode_heads(v, kv_type, qkv),
+        "K": _encode_heads(k, kv_type, qkv, kv_head_rows),
+        "V": _encode_heads(v, kv_type, qkv, kv_head_rows),
         "Mask": np.concatenate(masks) if mask else np.zeros((mask_heads * nq, nkv), np.float16),
         "Out": np.zeros((nq, heads * dv), np.float32),
     }
 
 
-def _encode_heads(x, kv_type: str, qkv: str):
-    """A 3-D array of K / V values (heads and rows in ``qkv`` order) -> the 2-D tensor."""
+def _encode_heads(x, kv_type: str, qkv: str, head_rows: int | None = None):
+    """A 3-D array of K / V values (heads and rows in ``qkv`` order) -> the 2-D tensor;
+    ``head_rows`` rows a head (``head_major``), the rows past the keys filled with NaN
+    so that a kernel reading them shows it."""
     a, b, w = x.shape
+    if head_rows is not None and head_rows != b:
+        x = np.concatenate([x, np.full((a, head_rows - b, w), np.nan)], axis=1)
+        a, b = x.shape[:2]
     rows = encode_kv(x.reshape(a * b, w), kv_type)
     return rows.reshape(a, -1) if qkv == "token_major" else rows
 
@@ -705,7 +724,7 @@ def reference(
     def per_head(t, n_heads, n, w):  # -> n_heads x n x w (still encoded)
         if qkv == "token_major":
             return t.reshape(n, n_heads, -1).transpose(1, 0, 2)
-        return t.reshape(n_heads, n, -1)
+        return t.reshape(n_heads, t.shape[0] // n_heads, -1)[:, :n]
 
     q = per_head(Q, heads, nq, d).astype(np.float64)
     k_rows, v_rows = per_head(K, kv_heads, nkv, d), per_head(V, kv_heads, nkv, dv)
