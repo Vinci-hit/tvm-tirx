@@ -849,8 +849,10 @@ so 512 tokens of `k = 14336` take the same 8 MiB as one; `make_batched`: ggml's
 batched `mul_mat` with broadcast, f16 weights read through ggml's strides (a K cache
 stored token by token, a V cache in rows of `2 * n_kv`), a decode's few activation
 rows resident in shared VTCM and one pass over each weight row for all the query
-heads that share it), `flash_attn` (one
-head on HMX: f32 Q and O, f16 K, V and mask, a three-stage shared stream over the KV
+heads that share it), `flash_attn` (every
+head on HMX, GQA included: the G query heads of a KV head are stacked into one query
+block, so each K / V block is moved and tiled once for all of them and a decode step
+fills G rows of a tile; f32 Q and O, f16 K, V and mask, a three-stage shared stream over the KV
 blocks; worker 0 drives the two HMX jobs of a block, the six HVX threads share the K
 and V tile conversions, the online softmax (a query row pair per loop iteration) and
 the f32 accumulation; the query rows go in blocks of row tiles that fit VTCM, with
