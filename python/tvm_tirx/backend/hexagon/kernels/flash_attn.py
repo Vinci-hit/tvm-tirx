@@ -16,12 +16,22 @@
 # under the License.
 """Flash attention on HMX (``HTP_OP_FLASH_ATTN_EXT``, the HMX path of ``flash-attn-ops.c``).
 
-One head: ``O = softmax(scale * Q K^T + mask) V`` with f32 ``Q`` / ``O`` and
-f16 ``K`` / ``V`` / ``mask`` rows, as ggml stores them.  The query rows go in
-blocks of whole 32-row tiles (the last tile zero-padded), as many as fit VTCM
-(:func:`layout`, llama.cpp's ``Br`` of ``hmx_fa_find_chunk_size``); all of
-``K`` and ``V`` stream under each block, ``bc`` rows at a time, and each KV
-block is a three-stage task of one shared ``hxl.stream``.  Worker 0 drives HMX
+``O = softmax(scale * Q K^T + mask) V`` for every head, with f32 ``Q`` / ``O``
+and f16 ``K`` / ``V`` / ``mask`` rows, as ggml stores them.  ``heads`` query
+heads share ``kv_heads`` K / V heads (GQA: query head ``h`` reads KV head
+``h // G``, ``G = heads // kv_heads``), and the ``G`` query heads of one KV
+head go through the kernel together, as llama.cpp's HMX path does: their rows
+are stacked, head after head, into one query block, so each K / V block is
+moved and turned into tiles once for all ``G`` heads, and a decode step
+(one query) fills ``G`` rows of a tile instead of one.  A mask of one head
+serves every head (ggml's ``mask->ne[2] == 1``); with a mask per head the
+heads go one at a time.
+
+The stacked rows go in blocks of whole 32-row tiles (the last tile
+zero-padded), as many as fit VTCM (:func:`layout`, llama.cpp's ``Br`` of
+``hmx_fa_find_chunk_size``, ``G * Br`` rows); all of ``K`` and ``V`` stream
+under each block, ``bc`` rows at a time, and each KV block is a three-stage
+task of one shared ``hxl.stream``.  Worker 0 drives HMX
 and the DMA, the team of HVX threads shares each stage:
 
 0. K rows -> transposed fp16 tiles; then worker 0 starts HMX job QK,
@@ -90,16 +100,37 @@ DEPTH = 4
 KV_TYPES = ("f16", "bf16", "f8_e4m3", "q8_0", "q4_0")
 
 
+#: How Q and K / V sit in DDR (``Out`` is always ``nq x heads x dv``, ggml's dst).
+#: ``head_major``: ``heads x nq x d`` (test-backend-ops' default, contiguous
+#: tensors); ``token_major``: ``nq x heads x d`` (llama.cpp's graphs: Q is a
+#: permuted view of ``d x heads x tokens``, K / V views of the KV cache).
+QKV_LAYOUTS = ("head_major", "token_major")
+
+
 @dataclasses.dataclass(frozen=True)
 class Layout:
     """How :func:`make_kernel` cuts the query rows to fit VTCM."""
 
-    #: Query row tiles (32 rows each) resident in VTCM at a time.
+    #: Row tiles (32 rows each) resident in VTCM at a time.
     m_tiles: int
-    #: Query blocks: ``K`` and ``V`` stream this many times.
+    #: Query blocks per group of heads: ``K`` and ``V`` stream this many times.
     blocks: int
     #: VTCM bytes of the kernel.
     vtcm: int
+    #: Query positions per block; each fills ``group`` stacked rows.
+    q_rows: int = 0
+    #: Query heads per group (they share a KV head and go through together).
+    group: int = 1
+
+
+def group_size(heads: int, kv_heads: int, mask_heads: int = 1) -> int:
+    """The query heads that go through the kernel together: the ``G`` heads of a
+    KV head, or one at a time when each head has its own mask."""
+    if heads < 1 or kv_heads < 1 or heads % kv_heads:
+        raise ValueError(f"{heads} query heads cannot share {kv_heads} KV heads evenly")
+    if mask_heads not in (1, heads):
+        raise ValueError(f"mask_heads={mask_heads}: a mask is for one head or for all {heads}")
+    return heads // kv_heads if mask_heads == 1 else 1
 
 
 def padded(d: int) -> int:
@@ -136,7 +167,9 @@ def kv_row(kv_type: str, d: int) -> KvRow:
     return KvRow("uint16", width, -(-(width + 64) // 64) * 64)  # room for the unaligned loads
 
 
-def _sizes(mct: int, dk: int, dv: int, bc: int, mask: bool, kv_type: str) -> dict[str, int]:
+def _sizes(
+    mct: int, dk: int, dv: int, bc: int, mask: bool, kv_type: str, q_rows: int | None = None
+) -> dict[str, int]:
     """The VTCM buffers of :func:`make_kernel`, in bytes, by name."""
     dkp, dvp = padded(dk), padded(dv)
     rows, dkt, dvt, ct = mct * TILE, dkp // TILE, dvp // TILE, bc // TILE
@@ -163,7 +196,8 @@ def _sizes(mct: int, dk: int, dv: int, bc: int, mask: bool, kv_type: str) -> dic
         sizes["k16"] = hxl.vtcm_bytes((bc, dkp), "float16", stages=2)
         sizes["v16"] = hxl.vtcm_bytes((bc, dvp), "float16", stages=3)
     if mask:
-        sizes["mask"] = hxl.vtcm_bytes((rows, bc), "float16", stages=depth)
+        mask_rows = rows if q_rows is None else q_rows
+        sizes["mask"] = hxl.vtcm_bytes((mask_rows, bc), "float16", stages=depth)
     return sizes
 
 
@@ -178,14 +212,18 @@ def layout(
     kv_type: str = "f16",
     m_block: int | None = None,
     budget: int | None = None,
+    heads: int = 1,
+    kv_heads: int | None = None,
+    mask_heads: int = 1,
 ) -> Layout:
-    """The query blocks :func:`make_kernel` uses for one head.
+    """The query blocks :func:`make_kernel` uses for each group of heads.
 
     ``budget`` is the VTCM to plan with (default ``hxl.vtcm_budget()``).  The
-    fewest query blocks win, with the rows spread evenly over them;
-    ``m_block`` (rows, a multiple of 32) fixes the block.  ``bc`` stays as
-    given: llama.cpp also searches it (``Bc``), with a cost model.  When
-    nothing fits, one row tile per block comes back and tracing the kernel
+    fewest query blocks win, with the positions spread evenly over them;
+    ``m_block`` (query positions, a multiple of 32) fixes the block.  A block
+    of ``q_rows`` positions holds ``group * q_rows`` stacked rows.  ``bc``
+    stays as given: llama.cpp also searches it (``Bc``), with a cost model.
+    When nothing fits, the smallest block comes back and tracing the kernel
     reports the buffers.
     """
     dv = d if dv is None else dv
@@ -194,17 +232,18 @@ def layout(
     if m_block is not None and (m_block < TILE or m_block % TILE):
         raise ValueError(f"m_block={m_block} must be whole 32-row tiles")
     kv_row(kv_type, d), kv_row(kv_type, dv)  # checks the type and the head sizes
+    group = group_size(heads, heads if kv_heads is None else kv_heads, mask_heads)
     budget = hxl.vtcm_budget() if budget is None else budget
-    mt = -(-nq // TILE)
 
-    def plan(mct):
-        sizes = _sizes(mct, d, dv, bc, mask, kv_type)
-        return Layout(mct, -(-mt // mct), sum(sizes.values()))
+    def plan(br):  # br query positions per block
+        mct = -(-group * br // TILE)
+        sizes = _sizes(mct, d, dv, bc, mask, kv_type, q_rows=br)
+        return Layout(mct, -(-nq // br), sum(sizes.values()), br, group)
 
     if m_block is not None:
-        return plan(min(mt, m_block // TILE))
-    most = blocking.largest(mt, lambda mct: plan(mct).vtcm <= budget)  # grows with mct
-    return plan(blocking.balanced(mt, most) if most else 1)
+        return plan(min(nq, m_block))
+    most = blocking.largest(nq, lambda br: plan(br).vtcm <= budget)  # grows with br
+    return plan(blocking.balanced(nq, most) if most else 1)
 
 
 def _to_f16_row(dst, src, kv_type: str, d: int):
@@ -237,36 +276,72 @@ def make_kernel(
     m_block: int | None = None,
     workers: int = 6,
     budget: int | None = None,
+    heads: int = 1,
+    kv_heads: int | None = None,
+    mask_heads: int = 1,
+    qkv: str = "head_major",
 ):
-    """One attention head: ``nkv`` keys of head size ``d`` (any), values of ``dv``
-    (default ``d``), K and V stored as ``kv_type``; ``bc`` a multiple of 64.
+    """Attention of ``heads`` query heads over ``kv_heads`` K / V heads (default
+    ``heads``; GQA when fewer): ``nkv`` keys of head size ``d`` (any), values
+    of ``dv`` (default ``d``), K and V stored as ``kv_type``; ``bc`` a
+    multiple of 64.
 
-    ``Q`` is ``nq x d`` f32, ``Out`` ``nq x dv`` f32, ``Mask`` ``nq x nkv`` f16.
-    ``K`` / ``V`` hold :func:`kv_row` rows: f16, bf16 (as ``uint16``),
-    f8_e4m3 (as ``uint8``) or ggml's q8_0 / q4_0 blocks (as ``uint16``).
-    The query rows go in :func:`layout`'s blocks for ``budget`` bytes of VTCM,
-    or in blocks of ``m_block`` rows (a multiple of 32).
+    With ``qkv="head_major"`` ``Q`` is ``(heads * nq) x d`` f32 (head after
+    head) and ``K`` / ``V`` are ``(kv_heads * nkv) x`` :func:`kv_row` rows;
+    with ``"token_major"`` ``Q`` is ``nq x (heads * d)`` and ``K`` / ``V``
+    ``nkv x (kv_heads * row)`` (:data:`QKV_LAYOUTS`).  ``Out`` is
+    ``nq x (heads * dv)`` f32 and ``Mask`` ``(mask_heads * nq) x nkv`` f16,
+    ``mask_heads`` 1 (every head) or ``heads``.  K / V rows are f16, bf16
+    (as ``uint16``), f8_e4m3 (as ``uint8``) or ggml's q8_0 / q4_0 blocks (as
+    ``uint16``).  The query positions go in :func:`layout`'s blocks for
+    ``budget`` bytes of VTCM, or in blocks of ``m_block`` (a multiple of 32).
     """
     dv = d if dv is None else dv
+    kv_heads = heads if kv_heads is None else kv_heads
+    if qkv not in QKV_LAYOUTS:
+        raise ValueError(f"unknown qkv layout {qkv!r}; expected one of {QKV_LAYOUTS}")
     plan = layout(
-        nq, nkv, d, dv=dv, bc=bc, mask=mask, kv_type=kv_type, m_block=m_block, budget=budget
+        nq,
+        nkv,
+        d,
+        dv=dv,
+        bc=bc,
+        mask=mask,
+        kv_type=kv_type,
+        m_block=m_block,
+        budget=budget,
+        heads=heads,
+        kv_heads=kv_heads,
+        mask_heads=mask_heads,
     )
     dkp, dvp = padded(d), padded(dv)  # the head sizes of the buffers and the HMX jobs
     mct, dkt, dvt, ct = plan.m_tiles, dkp // TILE, dvp // TILE, bc // TILE
     n_blocks, kv_tail = divmod(nkv, bc)  # whole KV blocks; keys of the short last one
-    rows = mct * TILE  # query rows of a block, with the padding of its last tile
+    rows = mct * TILE  # stacked query rows of a block, with the padding of its last tile
+    br, group = plan.q_rows, plan.group  # query positions per block; heads stacked in it
+    n_groups, per_kv = heads // group, (heads // kv_heads) // group
     converted = kv_type != "f16"
     depth = DEPTH + converted
     k_row, v_row = kv_row(kv_type, d), kv_row(kv_type, dv)
     width = max(dkp, dvp)  # o holds the Q rows first
+    token_major = qkv == "token_major"
+
+    def head_rows(t, n_pos, h, r0, n, w):
+        """Rows ``r0 .. r0 + n - 1`` of head ``h`` of ``t`` (``w`` elements a row)."""
+        if token_major:
+            return hxl.rows(t, r0, n, cols=(h * w, w))
+        return hxl.rows(t, h * n_pos + r0, n)
+
+    def kv_shape(n_heads, w):
+        return (nkv, n_heads * w) if token_major else (n_heads * nkv, w)
 
     @hxl.kernel()
     def flash_attn(
-        Q: hxl.Tensor((nq, d), "float32"),
-        K: hxl.Tensor((nkv, k_row.width), k_row.dtype),
-        V: hxl.Tensor((nkv, v_row.width), v_row.dtype),
-        Mask: hxl.Tensor((nq, nkv), "float16"),
-        Out: hxl.Tensor((nq, dv), "float32"),
+        Q: hxl.Tensor((nq, heads * d) if token_major else (heads * nq, d), "float32"),
+        K: hxl.Tensor(kv_shape(kv_heads, k_row.width), k_row.dtype),
+        V: hxl.Tensor(kv_shape(kv_heads, v_row.width), v_row.dtype),
+        Mask: hxl.Tensor((mask_heads * nq, nkv), "float16"),
+        Out: hxl.Tensor((nq, heads * dv), "float32"),
     ):
         # Every buffer is shared by the team: allocated before the entry.  Per query
         # row: the f32 output (first the f32 Q rows), running max, running sum
@@ -289,7 +364,8 @@ def make_kernel(
             k16 = hxl.vtcm((bc, dkp), "float16", stages=2, name="k16")
             v16 = hxl.vtcm((bc, dvp), "float16", stages=3, name="v16")
         if mask:
-            mask_slots = hxl.vtcm((rows, bc), "float16", stages=depth, name="mask")
+            # Mask rows of the block's query positions, shared by its stacked heads.
+            mask_slots = hxl.vtcm((br, bc), "float16", stages=depth, name="mask")
         k_tiles = hxl.hmx_tiles(ct * dkt, stages=2, name="k_tiles")  # [kv tile][d tile]
         v_tiles = hxl.hmx_tiles(dvt * ct, stages=2, name="v_tiles")  # [d tile][kv tile]
         s_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="s_tiles")
@@ -308,24 +384,28 @@ def make_kernel(
                     hi.row_map(lambda: hxl.hvx.V_vzero(), k_slots[st][i], [], n=k_row.pitch)
                     hi.row_map(lambda: hxl.hvx.V_vzero(), v_slots[st][i], [], n=v_row.pitch)
             if mask and kv_tail and not n_blocks:  # the short block's columns past the keys
-                with hxl.serial(depth) as st, hxl.serial(rows) as i:
+                with hxl.serial(depth) as st, hxl.serial(br) as i:
                     hi.row_map(lambda: hxl.hvx.V_vzero(), mask_slots[st][i], [], n=bc)
 
-        def block(row0, nrows, _more):
-            """Query rows ``row0 .. row0 + nrows - 1`` against all of ``K`` and ``V``."""
+        def block(qh0, kvh, row0, npos):
+            """Query positions ``row0 .. row0 + npos - 1`` of heads ``qh0 .. qh0 + group - 1``
+            (stacked: row ``g * npos + i`` is position ``row0 + i`` of head ``qh0 + g``)
+            against all of ``K`` and ``V`` of head ``kvh``."""
+            nrows = group * npos  # stacked rows
             mt = -(-nrows // TILE)
 
             with hxl.leader():  # Q: DDR -> f32 rows of o (zero padding rows and columns)
                 if nrows < mt * TILE:
                     with hxl.serial(nrows, mt * TILE) as i:
                         hi.row_map(lambda: zero, o_acc[i], [], n=width)
-                    if mask:  # padding query rows read a zero mask
-                        with hxl.serial(depth) as s, hxl.serial(nrows, mt * TILE) as i:
-                            hi.row_map(lambda: hxl.hvx.V_vzero(), mask_slots[s][i], [], n=bc)
                 if dkp > d:  # the vectors that hold columns past d, before Q lands
                     with hxl.serial(nrows) as i, hxl.serial(d // TILE, dkt) as c:
                         o_acc.vstore(i, c * TILE, zero)
-                hi.copy(hxl.rows(o_acc, 0, nrows, cols=(0, d)), hxl.rows(Q, row0, nrows))
+                for g in range(group):
+                    hi.copy(
+                        hxl.rows(o_acc, g * npos, npos, cols=(0, d)),
+                        head_rows(Q, nq, qh0 + g, row0, npos, d),
+                    )
             hxl.barrier()
             hi.tiles_from_rows(q_tiles, o_acc, mt, dkt, parallel=True)  # fp16 tiles [r][d]
             hxl.barrier()
@@ -341,14 +421,23 @@ def make_kernel(
                 clamped to "minus infinity")."""
                 keys = bc if valid is None else valid
                 loads = [
-                    (k_slots, lambda t: hxl.rows(K, (first + t) * bc, keys)),
-                    (v_slots, lambda t: hxl.rows(V, (first + t) * bc, keys)),
+                    (
+                        k_slots,
+                        lambda t: head_rows(K, nkv, kvh, (first + t) * bc, keys, k_row.width),
+                    ),
+                    (
+                        v_slots,
+                        lambda t: head_rows(V, nkv, kvh, (first + t) * bc, keys, v_row.width),
+                    ),
                 ]
                 if mask:
+                    mask_row0 = row0 if mask_heads == 1 else qh0 * nq + row0
                     loads.append(
                         (
                             mask_slots,
-                            lambda t: hxl.rows(Mask, row0, nrows, cols=((first + t) * bc, keys)),
+                            lambda t: hxl.rows(
+                                Mask, mask_row0, npos, cols=((first + t) * bc, keys)
+                            ),
                         )
                     )
 
@@ -397,8 +486,10 @@ def make_kernel(
                             row = TILE * r + 2 * pp + half
                             x = [pair[half] for pair in pairs]  # this row of S: ct x 32 columns
                             if mask_rows is not None:
+                                # The position of the row (padding rows read some mask row).
+                                pos = row if npos == rows else row % npos
                                 for h in range(ct // 2):
-                                    masks = hi.f16_to_f32(mask_rows.vload(row, 64 * h))
+                                    masks = hi.f16_to_f32(mask_rows.vload(pos, 64 * h))
                                     for c, m in zip((2 * h, 2 * h + 1), masks):
                                         x[c] = hi.add_f32(x[c], hi.max_f32(m, neg))
                             if valid is not None:  # scores of keys past the last one
@@ -475,20 +566,35 @@ def make_kernel(
                 inv = hi.inverse_f32(l_run.vload(i, 0))
                 hi.row_map(lambda v: hi.mul_f32(v, inv), o_acc[i], [o_acc[i]], n=dv)
             hxl.barrier()
-            with hxl.leader():  # a synchronous copy: o is free when worker 0 returns
-                hi.copy(hxl.rows(Out, row0, nrows), hxl.rows(o_acc, 0, nrows, cols=(0, dv)))
+            with hxl.leader():  # synchronous copies: o is free when worker 0 returns
+                for g in range(group):
+                    hi.copy(
+                        hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)),
+                        hxl.rows(o_acc, g * npos, npos, cols=(0, dv)),
+                    )
 
-        blocking.for_blocks(nq, rows, block)
+        def heads_of(j):
+            """Group ``j``: its first query head and its KV head."""
+            qh0 = j * group if group > 1 else j
+            kvh = j // per_kv if per_kv > 1 else j
+            blocking.for_blocks(nq, br, lambda row0, npos, _more: block(qh0, kvh, row0, npos))
+
+        if n_groups == 1:
+            heads_of(0)
+        else:
+            with hxl.serial(n_groups) as j:
+                heads_of(j)
 
     return flash_attn
 
 
-def window_mask(nq: int, nkv: int, bc: int = 64):
+def window_mask(nq: int, nkv: int, bc: int = 64, shift: int = 0):
     """Causal for the last ``nq`` positions, plus a left trim of 0, 1/2, 1 or 3/2
-    blocks: some rows lose whole KV blocks at the end, others at the start."""
+    blocks: some rows lose whole KV blocks at the end, others at the start.
+    ``shift`` rotates which rows get which trim (a different mask per head)."""
     m = np.full((nq, nkv), -np.inf, np.float16)
     for i in range(nq):
-        m[i, (i % 4) * bc // 2 : nkv - nq + i + 1] = 0
+        m[i, ((i + shift) % 4) * bc // 2 : nkv - nq + i + 1] = 0
     return m
 
 
@@ -543,25 +649,74 @@ def inputs(
     mask: bool = False,
     kv_type: str = "f16",
     bc: int = 64,
+    heads: int = 1,
+    kv_heads: int | None = None,
+    mask_heads: int = 1,
+    qkv: str = "head_major",
     seed: int = 0,
 ):
     dv = d if dv is None else dv
+    kv_heads = heads if kv_heads is None else kv_heads
     rng = np.random.default_rng(seed)
+    q = rng.standard_normal((nq, heads, d)).astype(np.float32)
+    k, v = rng.standard_normal((nkv, kv_heads, d)), rng.standard_normal((nkv, kv_heads, dv))
+    if qkv == "head_major":
+        q, k, v = (x.transpose(1, 0, 2) for x in (q, k, v))
+    masks = [window_mask(nq, nkv, bc, h) for h in range(mask_heads)]
     return {
-        "Q": rng.standard_normal((nq, d)).astype(np.float32),
-        "K": encode_kv(rng.standard_normal((nkv, d)), kv_type),
-        "V": encode_kv(rng.standard_normal((nkv, dv)), kv_type),
-        "Mask": window_mask(nq, nkv, bc) if mask else np.zeros((nq, nkv), np.float16),
-        "Out": np.zeros((nq, dv), np.float32),
+        "Q": np.ascontiguousarray(q).reshape(q.shape[0], -1)
+        if qkv == "token_major"
+        else q.reshape(-1, d).copy(),
+        "K": _encode_heads(k, kv_type, qkv),
+        "V": _encode_heads(v, kv_type, qkv),
+        "Mask": np.concatenate(masks) if mask else np.zeros((mask_heads * nq, nkv), np.float16),
+        "Out": np.zeros((nq, heads * dv), np.float32),
     }
 
 
-def reference(Q, K, V, Mask, Out, *, scale, kv_type: str = "f16", **_):
-    """Exact attention in float64, K and V stored as ``kv_type`` (the kernel rounds K
-    and V to fp16, then S, P and P V)."""
-    k = decode_kv(K, kv_type, Q.shape[1])
-    v = decode_kv(V, kv_type, Out.shape[1])
-    s = scale * (Q.astype(np.float64) @ k.T) + Mask.astype(np.float64)
-    p = np.exp(s - s.max(axis=1, keepdims=True))
-    p /= p.sum(axis=1, keepdims=True)
-    return {"Out": (p @ v).astype(np.float32)}
+def _encode_heads(x, kv_type: str, qkv: str):
+    """A 3-D array of K / V values (heads and rows in ``qkv`` order) -> the 2-D tensor."""
+    a, b, w = x.shape
+    rows = encode_kv(x.reshape(a * b, w), kv_type)
+    return rows.reshape(a, -1) if qkv == "token_major" else rows
+
+
+def reference(
+    Q,
+    K,
+    V,
+    Mask,
+    Out,
+    *,
+    scale,
+    kv_type: str = "f16",
+    heads: int = 1,
+    kv_heads: int | None = None,
+    qkv: str = "head_major",
+    **_,
+):
+    """Exact attention in float64 for every head, K and V stored as ``kv_type`` (the
+    kernel rounds K and V to fp16, then S, P and P V)."""
+    kv_heads = heads if kv_heads is None else kv_heads
+    nq, nkv = Out.shape[0], Mask.shape[1]
+    d, dv = Q.size // (nq * heads), Out.shape[1] // heads
+    mask_heads = Mask.shape[0] // nq
+
+    def per_head(t, n_heads, n, w):  # -> n_heads x n x w (still encoded)
+        if qkv == "token_major":
+            return t.reshape(n, n_heads, -1).transpose(1, 0, 2)
+        return t.reshape(n_heads, n, -1)
+
+    q = per_head(Q, heads, nq, d).astype(np.float64)
+    k_rows, v_rows = per_head(K, kv_heads, nkv, d), per_head(V, kv_heads, nkv, dv)
+    out = np.zeros((nq, heads * dv), np.float32)
+    for h in range(heads):
+        kvh = h // (heads // kv_heads)
+        k = decode_kv(np.ascontiguousarray(k_rows[kvh]), kv_type, d)
+        v = decode_kv(np.ascontiguousarray(v_rows[kvh]), kv_type, dv)
+        m = Mask[(h if mask_heads > 1 else 0) * nq :][:nq].astype(np.float64)
+        s = scale * (q[h] @ k.T) + m
+        p = np.exp(s - s.max(axis=1, keepdims=True))
+        p /= p.sum(axis=1, keepdims=True)
+        out[:, h * dv : (h + 1) * dv] = p @ v
+    return {"Out": out}

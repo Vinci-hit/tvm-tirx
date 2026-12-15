@@ -170,7 +170,9 @@ def _cases():
         )
     )
 
-    # FLASH_ATTN_EXT, f16 K/V, one head of each case (the kernel is one head).
+    # FLASH_ATTN_EXT, f16 K/V.  VTCM depends on the query heads that share a KV head
+    # (stacked in one block), not on how many KV heads there are: one KV head of each
+    # case with its G query heads (G = 1 where the case list does not say).
     for kv in (4096, 65536):
         for hs in (64, 128, 256, 512):
             for nb in (1, 4096):
@@ -225,46 +227,55 @@ def _cases():
                 lambda hs=hs, kv=kv: flash_attn.make_kernel(kv, kv, hs, scale=hs**-0.5),
             )
         )
-    # MLA (DeepSeek, GLM): K rows of 576, V rows of 512.
-    for kv, nb, kvt in (
-        (4096, 1, "f16"),
-        (16384, 1, "f16"),
-        (32768, 1, "f16"),
-        (49152, 1, "f16"),
-        (8192, 32, "f16"),
-        (8192, 512, "f16"),
-        (32768, 512, "q8_0"),
+    # MLA (DeepSeek gqa16, GLM 4.7 Flash gqa20): K rows of 576, V rows of 512.
+    for kv, nb, kvt, gqa in (
+        (4096, 1, "f16", 16),
+        (16384, 1, "f16", 16),
+        (32768, 1, "f16", 16),
+        (49152, 1, "f16", 16),
+        (8192, 32, "f16", 20),
+        (8192, 512, "f16", 20),
+        (32768, 512, "q8_0", 1),
     ):
         add(
             Case(
                 "FLASH_ATTN_EXT",
-                f"hsk=576 hsv=512 kv={kv} nb={nb} mask",
+                f"hsk=576 hsv=512 kv={kv} nb={nb} gqa={gqa} mask",
                 f"{kvt} kv",
                 None,
-                lambda kv=kv, nb=nb, kvt=kvt: flash_attn.make_kernel(
-                    nb, kv, 576, dv=512, scale=576**-0.5, mask=True, kv_type=kvt
+                lambda kv=kv, nb=nb, kvt=kvt, gqa=gqa: flash_attn.make_kernel(
+                    nb,
+                    kv,
+                    576,
+                    dv=512,
+                    scale=576**-0.5,
+                    mask=True,
+                    kv_type=kvt,
+                    heads=gqa,
+                    kv_heads=1,
                 ),
             )
         )
     # K and V stored as a KV cache: bf16, f8_e4m3, q8_0 and q4_0 rows.
-    typed = [(256, kv, 1, t) for kv in (4096, 16384, 32768) for t in ("q8_0", "q4_0", "bf16")]
-    typed += [(256, kv, 1, "f8_e4m3") for kv in (4096, 16384, 32768)]
-    typed += [(64, 7680, nb, t) for nb in (1, 512) for t in ("q4_0", "q8_0")]
-    typed += [(96, 8192, 128, "q8_0")]
-    typed += [(192, kv, nq, "q8_0") for kv in (8192, 32768) for nq in (128, 256, 512, 1024)]
-    typed += [(256, 32768, nq, "q8_0") for nq in (256, 512, 1024, 2048)]
-    typed += [(128, 4096, nq, "q8_0") for nq in (512, 1024)]
-    typed += [(256, kv, 1, "q8_0") for kv in (128, 512, 1024, 2048, 10000, 20000)]
-    typed += [(256, kv, 512, "q8_0") for kv in (10000, 20000)]
-    for hs, kv, nb, kvt in typed:
+    # Qwen QSA decode is gqa12, the 7680-key head size 64 cases gqa8.
+    typed = [(256, kv, 1, t, 12) for kv in (4096, 16384, 32768) for t in ("q8_0", "q4_0", "bf16")]
+    typed += [(256, kv, 1, "f8_e4m3", 12) for kv in (4096, 16384, 32768)]
+    typed += [(64, 7680, nb, t, 8) for nb in (1, 512) for t in ("q4_0", "q8_0")]
+    typed += [(96, 8192, 128, "q8_0", 8)]
+    typed += [(192, kv, nq, "q8_0", 1) for kv in (8192, 32768) for nq in (128, 256, 512, 1024)]
+    typed += [(256, 32768, nq, "q8_0", 1) for nq in (256, 512, 1024, 2048)]
+    typed += [(128, 4096, nq, "q8_0", 1) for nq in (512, 1024)]
+    typed += [(256, kv, 1, "q8_0", 1) for kv in (128, 512, 1024, 2048, 10000, 20000)]
+    typed += [(256, kv, 512, "q8_0", 1) for kv in (10000, 20000)]
+    for hs, kv, nb, kvt, gqa in typed:
         add(
             Case(
                 "FLASH_ATTN_EXT",
-                f"hs={hs} kv={kv} nb={nb} mask",
+                f"hs={hs} kv={kv} nb={nb}" + (f" gqa={gqa}" if gqa > 1 else "") + " mask",
                 f"{kvt} kv",
                 None,
-                lambda hs=hs, kv=kv, nb=nb, kvt=kvt: flash_attn.make_kernel(
-                    nb, kv, hs, scale=hs**-0.5, mask=True, kv_type=kvt
+                lambda hs=hs, kv=kv, nb=nb, kvt=kvt, gqa=gqa: flash_attn.make_kernel(
+                    nb, kv, hs, scale=hs**-0.5, mask=True, kv_type=kvt, heads=gqa, kv_heads=1
                 ),
             )
         )

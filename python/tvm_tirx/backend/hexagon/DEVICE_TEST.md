@@ -242,7 +242,7 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 | 9 | ROPE | `rope.make_kernel` | sin/cos、奇偶交错 | 未测 |
 | 10 | MUL_MAT（f32） | `matmul.make_kernel` | HVX 乘加 | 未测 |
 | 11 | MUL_MAT（f16、Q4_0、Q8_0） | `matmul.make_hmx_kernel` | HMX 队列；权重 tile 布局要和 llama.cpp 重排后的一致 | 2026-12-11：Q4_0 prefill（4096 x 14336，512 token）起不来，内核要 49,960,960 字节 VTCM。权重 tile 布局和 `-mhmx` 构建已核对无误。内核之后改成激活按块分块（见下面“矩阵乘的分块”）。2026-12-14：f16 在 512 x 4096 x 14336 上 OK；Q4_0 / Q8_0 出 NaN，原因是内核按 640 / 1152 字节一行读 DDR 里的权重，而 llama.cpp 重排后是 576 / 1088 字节紧挨着放（见下面“量化权重在 DDR 里的布局”），已修，待重测 |
-| 12 | FLASH_ATTN_EXT | `flash_attn.make_kernel` | HMX 和线程组配合 | 未测。2026-12-14 起 query 按块分块（见下面“flash attention 的 query 分块”），4096 个 query 的 perf 用例才放得下 |
+| 12 | FLASH_ATTN_EXT | `flash_attn.make_kernel` | HMX 和线程组配合 | 未测。2026-12-14 起 query 按块分块（见下面“flash attention 的 query 分块”），4096 个 query 的 perf 用例才放得下；2026-12-15 起一次调用算全部 head（见“flash attention 的多 head”） |
 
 双证合计 13 个算子：ADD、SUB、ABS、NEG、SQR、SQRT、SWIGLU、RMS_NORM、SOFT_MAX、SUM_ROWS、SUM、ARGMAX、CUMSUM。
 
@@ -331,7 +331,18 @@ Q4_0 / Q8_0 的 HMX 矩阵乘在设备上出 NaN（f16 同形状正常）。原�
 - 每块之间 KV 流水线排空一次（DMA 和 HMX 都收尾），块内的三级流水和以前一样。
 - KV 块宽 `bc` 仍然固定 64；原版会按代价模型把 Bc 放大到 kv/3。这是重测时我们和原版最可能不同的地方，记下原版同用例的 `vtcm`、`Br`、`Bc`。
 
-接进 llama.cpp 时参数表没变（`Q`、`K`、`V`、`Mask`、`Out`），还是一个头、形状生成时定死。
+接进 llama.cpp 时参数表没变（`Q`、`K`、`V`、`Mask`、`Out`），形状生成时定死。
+
+## flash attention 的多 head（2026-12-15）
+
+之前内核只算一个 head：`Q` 是 `nq x d`，`K`/`V` 是 `nkv x d`，接进 llama.cpp 只能每个 head 调一次，GQA 时同一个 KV head 的 K/V 要搬 G 遍。现在一次调用算全部 head，按原版 HMX 路径的做法分组：
+
+- `make_kernel(..., heads=, kv_heads=, mask_heads=, qkv=)`。query head `h` 用 KV head `h // G`，`G = heads // kv_heads`。
+- 同一个 KV head 的 G 个 query head 叠进同一个 query 块（第 `g * npos + i` 行是 head `qh0 + g` 的第 `row0 + i` 个位置），K/V 每块只搬一次、只转一次 tile；decode（1 个 query）占一个 tile 的 G 行而不是 1 行。原版是 token 在外、head 在内地交错（`r = tq * G + g`），我们是 head 在外，这样 Q 和 Out 每个 head 一次 DMA。
+- mask 只有一份（ggml `mask->ne[2] == 1`）时所有 head 共用，mask 槽只放这一块的 `npos` 行；mask 每个 head 一份时退化成一次一个 head（K/V 会多搬）。
+- 布局（DLTensor 形状）：`qkv="head_major"`（test-backend-ops 默认，连续张量）：`Q` 是 `(heads*nq, d)`，`K`/`V` 是 `(kv_heads*nkv, 行宽)`；`qkv="token_major"`（模型图里 Q 是 permute 出来的视图、K/V 是 KV cache 的视图）：`Q` 是 `(nq, heads*d)`，`K`/`V` 是 `(nkv, kv_heads*行宽)`。`Out` 总是 ggml dst 的 `(nq, heads*dv)`，`Mask` 是 `(mask_heads*nq, nkv)`。
+- test-backend-ops 里 `nh` 是 KV head 数、`nr23[0]` 是 GQA 比例，所以 `heads = nh * nr23[0]`、`kv_heads = nh`。`ne[3]`（batch）还不支持，需要的话按 batch 调多次。
+- 只在云端 harness 上验证过，没上设备。
 
 ## 真实形状清单做完（2026-12-14）
 

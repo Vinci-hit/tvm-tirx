@@ -553,6 +553,65 @@ def test_flash_attn_layout_fits_the_budget():
 def test_flash_attn_options_are_checked():
     with pytest.raises(ValueError, match="whole 32-row tiles"):
         flash_attn.make_kernel(64, 128, 64, scale=0.125, m_block=48)
+    with pytest.raises(ValueError, match="share 3 KV heads"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, heads=4, kv_heads=3)
+    with pytest.raises(ValueError, match="mask_heads=2"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, heads=4, mask_heads=2)
+    with pytest.raises(ValueError, match="unknown qkv layout"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, qkv="tokens")
+
+
+# Several heads: plain multi-head (each its own KV head), GQA (the G query heads of
+# a KV head stacked in one block: a decode step, positions that leave a ragged
+# last tile, query blocks), a mask per head (heads one at a time), both DDR
+# layouts, a quantized KV cache and one thread.
+@pytest.mark.parametrize(
+    "nq, nkv, d, heads, kv_heads, options",
+    [
+        (8, 192, 64, 3, 3, {}),
+        (1, 200, 64, 8, 2, {}),
+        (5, 192, 64, 4, 1, {"qkv": "token_major"}),
+        (20, 130, 64, 4, 2, {"m_block": 32}),
+        (12, 192, 64, 4, 2, {"mask_heads": 4}),
+        (6, 192, 64, 6, 2, {"qkv": "token_major", "kv_type": "q8_0"}),
+        (3, 128, 80, 2, 1, {"workers": 1, "dv": 64}),
+    ],
+)
+def test_flash_attn_heads(nq, nkv, d, heads, kv_heads, options):
+    scale = 1 / np.sqrt(d)
+    heads_kw = dict(heads=heads, kv_heads=kv_heads)
+    data_kw = {k: options[k] for k in ("mask_heads", "qkv", "kv_type", "dv") if k in options}
+    kernel = flash_attn.make_kernel(nq, nkv, d, scale=scale, mask=True, **heads_kw, **options)
+    plan = flash_attn.layout(
+        nq,
+        nkv,
+        d,
+        mask=True,
+        m_block=options.get("m_block"),
+        **heads_kw,
+        **{k: v for k, v in data_kw.items() if k != "qkv"},
+    )
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    want_group = 1 if options.get("mask_heads", 1) > 1 else heads // kv_heads
+    assert plan.group == want_group
+    data = flash_attn.inputs(nq, nkv, d, mask=True, **heads_kw, **data_kw)
+    ref = functools.partial(
+        flash_attn.reference,
+        scale=scale,
+        **heads_kw,
+        **{k: v for k, v in data_kw.items() if k in ("qkv", "kv_type")},
+    )
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_gqa_decode_fills_one_tile():
+    # Decode with 8 query heads on one KV head: 8 stacked rows, one row tile, one
+    # pass over K and V (llama.cpp's G * Br rows) instead of 8.
+    plan = flash_attn.layout(1, 65536, 128, mask=True, heads=8, kv_heads=1)
+    assert (plan.m_tiles, plan.blocks, plan.group, plan.q_rows) == (1, 1, 8, 1)
+    # Prefill: the stacked rows of 512 positions of 8 heads go in blocks that fit.
+    plan = flash_attn.layout(512, 4096, 128, mask=True, heads=8, kv_heads=1)
+    assert plan.vtcm <= hxl.vtcm_budget() and plan.blocks * plan.q_rows >= 512, plan
 
 
 class OneBuffer:
