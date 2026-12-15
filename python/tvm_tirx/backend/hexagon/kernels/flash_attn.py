@@ -339,11 +339,15 @@ def make_kernel(
     width = max(dkp, dvp)  # o holds the Q rows first
     token_major = qkv == "token_major"
 
-    def head_rows(t, n_pos, h, r0, n, w):
-        """Rows ``r0 .. r0 + n - 1`` of head ``h`` of ``t`` (``w`` elements a row)."""
+    def head_rows(t, head_stride, h, r0, n, w):
+        """Rows ``r0 .. r0 + n - 1`` of head ``h`` of ``t`` (``w`` elements a row).
+
+        ``head_major``: head ``h`` starts at row ``h * head_stride`` (``nq`` for
+        ``Q``, ``kv_head_rows`` for ``K`` / ``V``); ``token_major``: at column
+        ``h * w`` of every row."""
         if token_major:
             return hxl.rows(t, r0, n, cols=(h * w, w))
-        return hxl.rows(t, h * n_pos + r0, n)
+        return hxl.rows(t, h * head_stride + r0, n)
 
     def kv_shape(n_heads, w):
         return (nkv, n_heads * w) if token_major else (n_heads * kv_head_rows, w)
@@ -436,11 +440,15 @@ def make_kernel(
                 loads = [
                     (
                         k_slots,
-                        lambda t: head_rows(K, kv_head_rows, kvh, (first + t) * bc, keys, k_row.width),
+                        lambda t: head_rows(
+                            K, kv_head_rows, kvh, (first + t) * bc, keys, k_row.width
+                        ),
                     ),
                     (
                         v_slots,
-                        lambda t: head_rows(V, kv_head_rows, kvh, (first + t) * bc, keys, v_row.width),
+                        lambda t: head_rows(
+                            V, kv_head_rows, kvh, (first + t) * bc, keys, v_row.width
+                        ),
                     ),
                 ]
                 if mask:
@@ -599,6 +607,53 @@ def make_kernel(
                 heads_of(j)
 
     return flash_attn
+
+
+#: test-backend-ops' ``FLASH_ATTN_EXT`` prefill cases used for the device comparison
+#: (``make_test_cases_perf``): name -> (hsk = hsv, nh (KV heads), nr23[0] (G), kv, nb).
+PREFILL_CASES = {
+    "P1": (128, 8, 4, 4096, 4096),
+    "P2": (256, 4, 6, 4096, 512),
+    "P3": (256, 4, 6, 16384, 512),
+    "P4": (64, 8, 8, 4096, 4096),
+}
+
+
+def make_ggml_kernel(
+    hsk: int,
+    nh: int,
+    nr2: int,
+    kv: int,
+    nb: int,
+    *,
+    hsv: int | None = None,
+    kv_view: bool = True,
+    mask: bool = True,
+    **options,
+):
+    """The kernel for one of test-backend-ops' ``test_flash_attn_ext`` cases, by its
+    parameters: ``nh`` KV heads, ``nr2`` query heads per KV head, ``kv`` keys, ``nb``
+    queries, f16 K / V, ``permute = {0, 1, 2, 3}`` (head_major), ``nr23[1] = 1``.
+
+    With ``kv_view`` (the case's default) K and V are views of a buffer twice as
+    long, so each KV head takes ``2 * kv`` rows (``k->nb[2] == 2 * kv * k->nb[1]``)
+    and the K / V tensors handed to the kernel are ``(nh * 2 * kv) x hsk`` rows
+    from ``k->data``.  ``Q`` is ``(nh * nr2 * nb) x hsk`` f32, ``Mask`` ``nb x kv``
+    f16, ``Out`` (ggml's dst) ``nb x (nh * nr2 * hsv)`` f32.  The scale is ggml's
+    ``1 / sqrt(hsk)``.  ``options`` go to :func:`make_kernel` (``workers``, ``bc``).
+    """
+    return make_kernel(
+        nb,
+        kv,
+        hsk,
+        scale=1.0 / float(np.sqrt(hsk)),
+        dv=hsv,
+        mask=mask,
+        heads=nh * nr2,
+        kv_heads=nh,
+        kv_head_rows=2 * kv if kv_view else kv,
+        **options,
+    )
 
 
 def window_mask(nq: int, nkv: int, bc: int = 64, shift: int = 0):

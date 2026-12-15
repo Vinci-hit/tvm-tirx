@@ -580,6 +580,9 @@ def test_flash_attn_options_are_checked():
         (6, 192, 64, 6, 2, {"qkv": "token_major", "kv_type": "q8_0"}),
         (3, 128, 80, 2, 1, {"workers": 1, "dv": 64}),
         (20, 130, 64, 8, 2, {"kv_head_rows": 260}),
+        # Whole KV blocks only (the device's prefill shapes), several query blocks.
+        (100, 256, 64, 8, 2, {"kv_head_rows": 512, "m_block": 32}),
+        (64, 256, 256, 12, 2, {"kv_head_rows": 512, "m_block": 32}),
     ],
 )
 def test_flash_attn_heads(nq, nkv, d, heads, kv_heads, options):
@@ -611,6 +614,21 @@ def test_flash_attn_heads(nq, nkv, d, heads, kv_heads, options):
         **{k: v for k, v in data_kw.items() if k in ("qkv", "kv_type")},
     )
     assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+@pytest.mark.parametrize("name", sorted(flash_attn.PREFILL_CASES))
+def test_flash_attn_ggml_prefill_cases_read_each_kv_head_at_its_view_stride(name):
+    """test-backend-ops' K / V are views (each KV head owns ``2 * kv`` rows): every K
+    and V DMA of the device's prefill kernels starts at ``kv head * 2 * kv``."""
+    hs, nh, g, kv, nb = flash_attn.PREFILL_CASES[name]
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb)
+    script = kernel.func.script()
+    assert f"K: T.Tensor(({nh * 2 * kv}, {hs}), T.float16)" in script
+    assert f"Q: T.Tensor(({nh * g * nb}, {hs}), T.float32)" in script
+    assert f"Out: T.Tensor(({nb}, {nh * g * hs}), T.float32)" in script
+    strides = {t: set(re.findall(rf"address_of\({t}\[\w+ \* (\d+)", script)) for t in ("K", "V")}
+    assert strides == {"K": {str(2 * kv)}, "V": {str(2 * kv)}}, strides
+    assert kernel.session.vtcm_bytes() <= 8 * 1024 * 1024 - 128
 
 
 def test_flash_attn_gqa_decode_fills_one_tile():

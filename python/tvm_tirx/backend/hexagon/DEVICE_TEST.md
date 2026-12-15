@@ -267,6 +267,10 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 
 SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那种要先在分支里判类型，不匹配就退回原版。GET_ROWS、PAD、REPEAT、FILL、TRI 要按同样的思路先查真实用例的 `ne` 和参数，再写分支。
 
+## FLASH_ATTN_EXT prefill 对比
+
+形状、编译核对、接线门和要带回的数，见 [FA_PREFILL_DEVICE_TEST.md](FA_PREFILL_DEVICE_TEST.md)。
+
 ## 预期的差异和已知风险
 
 | 风险 | 会看到什么 | 怎么办 |
