@@ -189,6 +189,9 @@ shim 出错时默认把消息写到 stderr 再 `abort()`，DSP 上看不到 stde
 做法是在 htp 的算子分发里加一个分支：形状和类型正好是编译好的那个内核时调 TIRx 内核，其它情况照旧走原版；然后用 `test-backend-ops` 和 CPU 后端的结果比。它按 NMSE 判对错，阈值是每个算子自己的。
 
 0. **先挑真实用例，再写固定形状的分支。** 复盘里第 8 组就是先按方便的 5×10 写分支，结果测试里根本没有这个形状，测试 OK 全是原版算的。要确认的是到了 DSP 上的真实 `ne[]`、`nb[]`、batch 语义、参数和类型：比如一元算子 `[10,5,1,1]` 到 DSP 一元路径会被拍平成 `[50,1,1,1]`，SUM_ROWS 的输出是 `[1,5]` 不是 `[5,1]`，SWIGLU 单输入 halves 模式输入宽 10、输出宽 5。拿不准时，把 `ne`/`nb` 临时写进输出，让测试的错误分支打印出来。
+   **匹配门的两个坑**（2026-12-15 上机发现）：
+   - **连续性**：用 `htp/htp-tensor.h` 的 `htp_tensor_is_contiguous(t, elem_size)`，它跳过 `ne[i]==1` 的维度。不要自己写 `nb[2] == nb[1]*ne[1]`：llama.cpp 认为长度为 1 的维度的步长没有意义（`htp_tensor_collapse_rows` 会把 `nb[3]` 设成 `nb[2]`，`dma-copy.h` 里有注释），view 也会带进别的值。另外 `GGML_HEXAGON_PROFILE=1` 在 `ne[2]=ne[3]=1` 时只打印 `nb[0]:nb[1]`，`SWIGLU|17408:512 ... |4:69632` 里的 69632 是 `nb[1]`，不是 `nb[2]`。
+   - **GLU 两输入（split）**：判据是 `octx->src[1] != NULL`，和原版 `glu-ops.c` 一样；`op_params[1]` 是 `swapped`，只在单输入时有意义。GLU 种类直接看 HTP 操作码（`HTP_OP_GLU_SWIGLU` 等）；若要看 `op_params[0]`，它是 ggml 枚举 `REGLU=0, GEGLU=1, SWIGLU=2, ...`，不是 0。门写错时毒值放多少都不 FAIL，看起来像分发没调到。
 1. **挑形状**：先不加 `-p` 跑一遍 `test-backend-ops -b HTP0:0 -o ADD`，输出里每个用例都带参数（`type=...,ne=[...]`）。挑连续存储、没有广播的用例，比如 ADD 的 `ne=[10,5,4,3]`：`ne[0]` 是一行的长度，其余几维相乘是行数，对应 `make_binary("add", 60, 10)`。
 2. **接进分发**：`htp/main.c` 里 `case HTP_OP_ADD:` 那一组最后调 `op_binary(octx)`。在它前面加判断，形状和类型对上时调下面的 `tirx_call3`，返回非 0 就打日志并退回原版。`octx->ctx` 就是 `tirx_bind` 要的 `htp_context`（bind 一次就够），源张量在 `octx->src[]` 里，字段名见 `htp-ctx.h` 的 `struct htp_ops_context` 和 `struct htp_tensor`。
 
@@ -234,7 +237,7 @@ static int tirx_call3(tirx_fn f, void* a, void* b, void* c, int64_t rows, int64_
 | 1 | CPY | `cpy.make_kernel` | DMA、VTCM、f32 和 f16 互转 | 部分：f32/f16 四种组合 clean OK，但毒值放在 `op_cpy` 入口，只证明 handler 可达；要把毒值挪到 `tirx_try_cpy` 匹配之后重做 |
 | 2 | ADD、SUB、MUL、DIV | `elementwise.make_binary` | 6 个 HVX 线程、DMA 流水线 | ADD、SUB 双证（连续 f32 5×10）；MUL、DIV 只有 clean，缺各自的毒值。已知漏洞：TIRx 两输入分支在 `n_srcs` 检查之前，`n_srcs > 2` 的融合用例会被误拦截，未修 |
 | 3 | 一元算子（SILU、GELU、EXP 等） | `elementwise.make_unary` | exp、倒数等数学函数的精度 | ABS、NEG、SQR、SQRT 双证（50 个连续元素）；其余未测 |
-| 4 | GLU 类（SWIGLU、GEGLU 等） | `glu.make_kernel` | 两个输入逐元素组合 | SWIGLU 双证（单输入 halves、非 view、非 swapped，5×5）；SIGGLU 已编译但 `!src1` 门让它走不到，未验；其余未测 |
+| 4 | GLU 类（SWIGLU、GEGLU 等） | `glu.make_kernel` | 两个输入逐元素组合 | SWIGLU 双证（单输入 halves、非 view、非 swapped，5×5；2026-12-15 两输入 split 在真实形状 `{17408,512}`、`{17408,2048}` 双证）；SIGGLU 已编译但 `!src1` 门让它走不到，未验；其余未测 |
 | 5 | RMS_NORM、NORM、L2_NORM | `norm.make_kernel` | 行内归约 | RMS_NORM 双证（eps=1e-6、无权重）；NORM、L2_NORM 和带权重/融合的未测 |
 | 6 | SOFT_MAX | `softmax.make_kernel` | 行内最大值、exp、求和 | 双证（无 mask/sinks、scale=1、max_bias=0） |
 | 7 | SUM_ROWS、SUM、ARGMAX、CUMSUM | `reduce.make_kernel`、`reduce.make_flat`、`cumsum.make_kernel` | 掩码存储、按元素顺序的循环、线程间合并 | 四个都双证（5×10 或 50 个元素的小形状） |
@@ -269,6 +272,8 @@ SET_ROWS 的索引目前只支持 int32；ggml 的测试也有 I64 索引，那�
 | 风险 | 会看到什么 | 怎么办 |
 | --- | --- | --- |
 | bind 没填 `__TVMBackendSetDevice` | 第一次调 TIRx 内核就崩 | 2026-12-11 起 bind 填它 |
+| 匹配门自己判连续性 | 合法的连续张量被拒，测试 OK 但全是原版算的 | 用 `htp_tensor_is_contiguous`，见第 3 步第 0 条 |
+| GLU split 判据写错 | 毒值不 FAIL | 判 `src[1] != NULL`，见第 3 步第 0 条 |
 | 调内核前没 bind | DSP 报 `0x600A`，主机报 `dspqueue_read failed 0x2e` | 第一个 TIRx 内核之前调 `tirx_bind` |
 | worker 池按 `n_threads` 绑 | 默认 launch 发 8 个任务，`hvx_queue` 只有 6 个槽 | 2026-12-11 起用 `n_hvx`；有主机回归 |
 | 对象被覆盖 | 链接时找不到某些 `__tvm_ffi_*` | 用 `export_objects`，链它返回的全部 `.o` |
