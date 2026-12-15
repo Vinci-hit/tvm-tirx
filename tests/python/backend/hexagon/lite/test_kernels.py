@@ -559,6 +559,10 @@ def test_flash_attn_options_are_checked():
         flash_attn.make_kernel(8, 128, 64, scale=0.125, heads=4, mask_heads=2)
     with pytest.raises(ValueError, match="unknown qkv layout"):
         flash_attn.make_kernel(8, 128, 64, scale=0.125, qkv="tokens")
+    with pytest.raises(ValueError, match="fewer than the 128 keys"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, kv_head_rows=64)
+    with pytest.raises(ValueError, match="head_major layout only"):
+        flash_attn.make_kernel(8, 128, 64, scale=0.125, qkv="token_major", kv_head_rows=256)
 
 
 # Several heads: plain multi-head (each its own KV head), GQA (the G query heads of
@@ -575,12 +579,17 @@ def test_flash_attn_options_are_checked():
         (12, 192, 64, 4, 2, {"mask_heads": 4}),
         (6, 192, 64, 6, 2, {"qkv": "token_major", "kv_type": "q8_0"}),
         (3, 128, 80, 2, 1, {"workers": 1, "dv": 64}),
+        (20, 130, 64, 8, 2, {"kv_head_rows": 260}),
     ],
 )
 def test_flash_attn_heads(nq, nkv, d, heads, kv_heads, options):
     scale = 1 / np.sqrt(d)
     heads_kw = dict(heads=heads, kv_heads=kv_heads)
-    data_kw = {k: options[k] for k in ("mask_heads", "qkv", "kv_type", "dv") if k in options}
+    data_kw = {
+        k: options[k]
+        for k in ("mask_heads", "qkv", "kv_type", "dv", "kv_head_rows")
+        if k in options
+    }
     kernel = flash_attn.make_kernel(nq, nkv, d, scale=scale, mask=True, **heads_kw, **options)
     plan = flash_attn.layout(
         nq,
@@ -589,7 +598,7 @@ def test_flash_attn_heads(nq, nkv, d, heads, kv_heads, options):
         mask=True,
         m_block=options.get("m_block"),
         **heads_kw,
-        **{k: v for k, v in data_kw.items() if k != "qkv"},
+        **{k: v for k, v in data_kw.items() if k not in ("qkv", "kv_head_rows")},
     )
     assert kernel.session.vtcm_bytes() == plan.vtcm
     want_group = 1 if options.get("mask_heads", 1) > 1 else heads // kv_heads
