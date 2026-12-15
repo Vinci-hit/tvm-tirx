@@ -48,6 +48,52 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.5 第二轮（d0fd39f）之后：先跑二分阶梯，别跑 P1–P4
+
+第二轮的结论：K 步长核对通过，门也命中了，但真调用内核时 P1–P4 在设备上都 FAIL。同样的形状在 harness 里是 CLEAN。云端没找到单一的嫌疑：
+
+- DMA 的步长、行数都在描述符的 16 位限制以内。
+- VTCM 不够时 shim 会 abort，不会出 NaN。
+
+所以**下一步在设备上二分**。每一级只比上一级多变一个因素。其中 L1–L6 在 harness 里都是 CLEAN 的，有测试 `test_flash_attn_device_ladder_is_clean`。
+
+| 级 | 参数（hsk, nh, nr2, kv, nb, 选项） | 相对上一级变了什么 | `-p` 正则 |
+| --- | --- | --- | --- |
+| L1 | 64, 1, 4, 256, 8 | 只有 1 个行 tile，接近已经通过的 decode | `hsk=64,hsv=64,nh=1,nr23=\[4,1\],kv=256,nb=8,` |
+| L2 | 64, 1, 4, 256, 64 | 一个 HMX job 里有多个行 tile | `hsk=64,hsv=64,nh=1,nr23=\[4,1\],kv=256,nb=64,` |
+| L3 | 同 L2，`m_block=32` | 多个 query 块 | 同 L2（只换内核） |
+| L4 | 64, 2, 4, 256, 64，`kv_view=False` | 2 个 KV head，紧挨着放 | `hsk=64,hsv=64,nh=2,nr23=\[4,1\],kv=256,nb=64,.*kv_view=0` |
+| L5 | 64, 2, 4, 256, 64 | 2 个 KV head，KV cache 视图（步长 2*kv） | `hsk=64,hsv=64,nh=2,nr23=\[4,1\],kv=256,nb=64,.*kv_view=1` |
+| L6 | 同 L5，`workers=1` | 单线程 | 同 L5 |
+| L7 | 256, 1, 6, 4096, 512 | P2，但只有 1 个 KV head | `hsk=256,hsv=256,nh=1,nr23=\[6,1\],kv=4096,nb=512,` |
+| L8 | 同 L7，`workers=1` | 单线程 | 同 L7 |
+
+做法：
+
+- 内核：`flash_attn.make_ggml_kernel(*args, **options)`，按 `flash_attn.DEVICE_LADDER` 逐个编，每个用自己的 global_symbol。
+- eval 用例：`test_flash_attn_ext(hs, hs, nh, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0,1,2,3}, kv_view)`。
+- 匹配门：L4 的 `nb[2]` 是 `kv*hs*2`，其余是 `2*kv*hs*2`。
+- 同一个用例要对应不同内核时（L2/L3、L5/L6、L7/L8），每次只编进其中一个，分两次构建。
+
+每一级都跑 clean 和毒值两项。clean FAIL 时把 test-backend-ops 打印的 ERR（NMSE）和第一个出错的下标带回来。第一个 FAIL 的那一级就指向对应的因素：
+
+| 第一个 FAIL 的级 | 指向 |
+| --- | --- |
+| L1 | 链路本身 |
+| L2 | 多行 tile 的 HMX job |
+| L3 | 多个 query 块（块之间的状态、流水排空） |
+| L4 | 多组 |
+| L5 | 步长和接线 |
+| L6 通过、L5 FAIL | 多线程 |
+| L7 | 大尺寸（VTCM、大 job） |
+
+几条澄清：
+
+- **D（reference 丢掉 `kv_head_rows`）**：不成立。`reference` 本来就按 `K.shape[0] / kv_heads` 切 head，只取前 `nkv` 行（`Mask.shape[1]`）。现在它显式接收 `kv_head_rows`，形状不符会报错。
+- **B（返回码变成了 ERR）**：test-backend-ops 打印的 ERR 是 dst 和 CPU 结果之间的 NMSE，跟返回码无关。ERR≈1.0 说明 dst 跟参考完全不相关，比如没写过或全是 0，这和调试桩不写 dst 的情况一致。这个信道本来就不能用来传返回码。
+- **C（视图的 data 指针）**：ggml 视图的 `data = view_src->data + view_offs`。test-backend-ops 的 offset 是 0，所以 `k->data` 就是底层整块的起点。门里可以再加一条 `k->view_offs == 0`（或 `k->data == k->view_src->data`），不满足就回退。
+- **E（调试桩造成的假通过）**：同意。clean 判定只认真调了内核的那次运行。毒值必须写非零、非原值的内容，例如在内核返回后把 dst 第一个元素写成 NaN。
+
 ## 1. 形状（`make_test_cases_perf()`；f16 K/V、单个广播 mask、无 sinks/ALiBi/softcap、`kv_view=1`）
 
 | 名 | hsk=hsv | nh（KV head） | nr23 | Q head | kv | nb | `-p` 正则 | op_flops |

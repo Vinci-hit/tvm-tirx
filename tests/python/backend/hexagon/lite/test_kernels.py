@@ -611,7 +611,7 @@ def test_flash_attn_heads(nq, nkv, d, heads, kv_heads, options):
         flash_attn.reference,
         scale=scale,
         **heads_kw,
-        **{k: v for k, v in data_kw.items() if k in ("qkv", "kv_type")},
+        **{k: v for k, v in data_kw.items() if k in ("qkv", "kv_type", "kv_head_rows")},
     )
     assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
@@ -629,6 +629,28 @@ def test_flash_attn_ggml_prefill_cases_read_each_kv_head_at_its_view_stride(name
     strides = {t: set(re.findall(rf"address_of\({t}\[\w+ \* (\d+)", script)) for t in ("K", "V")}
     assert strides == {"K": {str(2 * kv)}, "V": {str(2 * kv)}}, strides
     assert kernel.session.vtcm_bytes() <= 8 * 1024 * 1024 - 128
+
+
+@pytest.mark.parametrize(
+    "name",
+    [n for n, (hs, _, _, kv, nb, _) in flash_attn.DEVICE_LADDER.items() if hs * kv * nb <= 2**20],
+)
+def test_flash_attn_device_ladder_is_clean(name):
+    """The small steps of the device bisection are clean here, so a step that fails
+    on the phone points at what the step changes."""
+    hs, nh, g, kv, nb, options = flash_attn.DEVICE_LADDER[name]
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, **options)
+    rows = 2 * kv if options.get("kv_view", True) else kv
+    heads_kw = dict(heads=nh * g, kv_heads=nh, kv_head_rows=rows)
+    data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
+    ref = functools.partial(flash_attn.reference, scale=hs**-0.5, **heads_kw)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_reference_checks_the_kv_head_rows():
+    data = flash_attn.inputs(8, 64, 64, mask=True, heads=2, kv_heads=2, kv_head_rows=128)
+    with pytest.raises(ValueError, match="not 2 heads x 64"):
+        flash_attn.reference(**data, scale=0.125, heads=2, kv_heads=2, kv_head_rows=64)
 
 
 def test_flash_attn_gqa_decode_fills_one_tile():
