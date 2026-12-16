@@ -81,10 +81,10 @@ void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
       out += TILE_ELEMS;
     }
   }
-  /* Drain the HMX stores into VTCM before the job counts as done: HVX threads read
-   * the output tiles after hmx_pop.  llama.cpp's own HMX queue does this after each
-   * job (syncht in hmx_queue_process); older queues do not, so the job does it. */
-#ifndef TIRX_HEXAGON_HMX_NO_SYNCHT
+  /* llama.cpp's HMX queue drains the HMX stores into VTCM after each job (syncht in
+   * hmx_queue_process) before hmx_pop returns, so the job does not.  Define
+   * TIRX_HEXAGON_HMX_SYNCHT for a queue that does not drain them. */
+#ifdef TIRX_HEXAGON_HMX_SYNCHT
   __asm__ __volatile__("syncht" ::: "memory");
 #endif
 #else

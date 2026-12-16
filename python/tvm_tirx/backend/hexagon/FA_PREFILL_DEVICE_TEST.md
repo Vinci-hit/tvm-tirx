@@ -48,6 +48,42 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.7 第三轮复测（97f8ffb）之后：session 起不来（0x80000402）不是 #31 的代码造成的
+
+**结论**
+
+- `0x80000402` 是 DSP 侧的 `AEE_ENOMEMORY`：DSP 侧错误码的基数是 0x80000400，ENOMEMORY 是 +2。报这个错的是 llama.cpp 的 `htp_iface_start`，它只在三处返回 ENOMEMORY：
+  - 给 session 申请那块内存（`memalign`）；
+  - 申请 VTCM（`HAP_compute_res_acquire`，有超时）；
+  - 创建主线程。
+
+  skel 加载失败（缺符号之类）报的是别的码，例如 0x80000406（UNABLETOLOAD）。
+- 我把 #30 和 #31 的 `tirx_hexagon_parallel.c` 都交叉编译成 Hexagon 目标码对比过：符号表、未定义符号、各段大小完全一样，唯一的差别是 barrier 里多一条 `syncht`。session 启动时这段代码根本不会执行，所以 #31 不可能让 session 起不来。
+- 最可能的原因是设备上有别的东西占着 VTCM，比如后台栈，或者上一个崩掉、还没清理完的进程，新 session 在超时之内拿不到 8 MB VTCM。第二轮"只重编一个 obj 就起不了 session"报的也是 0x80000402，同样是 ENOMEMORY，很可能也是这个原因，而不是 LTO。不过整棵重编仍然是稳妥做法。
+
+**打开 DSP 日志**
+
+这台机器上看不到 FARF，很可能是没打开运行时开关。
+
+- 在 `libggml-htp-v79.so` 所在的目录（它必须在 `ADSP_LIBRARY_PATH` 里）放一个文件 `test-backend-ops.farf`，内容写 `0x1f`，然后用 `adb logcat -s adsprpc` 看。
+- `FARF(ERROR)` 默认就编进去，不需要 debug 构建。VTCM 申请失败时会打印 `failed to allocate ... VTCM`。
+- 以后要从 shim 里打调试信息，用 `FARF(ERROR, ...)`，不要用 `FARF(HIGH)`：HIGH 默认会被编掉，而打开 debug 构建又会在 `ssm-conv.c` 编不过。
+- 不要再往 `0x00700000` 写东西，那是 QuRT 自己用的区域，写了进程就会崩。
+
+**复测步骤**
+
+1. 跑之前确认没有别的进程占着 DSP：`adb shell ps -A | grep -iE 'llama|test-backend|ggml'`，后台栈先停掉。
+2. 按 #30 → #31 → #30 → #31 的顺序各跑一次 L1，每次之间等几秒。
+   - 如果失败跟着 skel 走、而不是跟着顺序走，把 `adsprpc` 日志里 session 启动那一段带回来。
+3. session 能起来之后，再按 0.6 节对 barrier 的 `syncht` 做 A/B（`-DTIRX_HEXAGON_BARRIER_NO_SYNCHT`）。
+
+**这一轮仓库里改了什么**
+
+- HMX job 之后的 `syncht` 默认去掉了，要定义 `-DTIRX_HEXAGON_HMX_SYNCHT` 才打开。原因是第三轮复测查实了：你那份 llama.cpp 的 `hmx_queue_process` 本来就会做这一步。所以 0.6 节里的 `TIRX_HEXAGON_HMX_NO_SYNCHT` 已经不需要了。
+- barrier 前的 `syncht` 保留。它仍然只是假设，等 A/B 结果。
+
+**澄清**：`run_task` 没有丢东西。worker 号 `i` 原样作为 `task_id` 传给 kernel 的 lambda，线程数在 `env.num_task` 里。barrier 只计数，用不到线程号，也用不到 `th->tid`。
+
 ## 0.6 第三轮（2331ba1）之后：先查团队（workers>1）
 
 第三轮的结论：L1 在 `workers=6` 下就 FAIL，L6（`workers=1`）通过，所以问题出在"团队真的并行跑"上。另外有两点要说明：
@@ -60,7 +96,7 @@ run. Measure only; do not change the kernel.
 - `tirx_hexagon_parallel.c`：每个线程进 barrier 前先执行 `syncht`，把自己还没落地的 store 排空，包括写进 VTCM 的 HVX store。
 - `tirx_hexagon_hmx.c`：每个 HMX job 跑完执行一次 `syncht`。llama.cpp master 的 `hmx_queue_process` 本来就这么做，旧版本没有。
 
-这两处都只是假设，还没在手机上证明。需要时可以分别用 `-DTIRX_HEXAGON_BARRIER_NO_SYNCHT`、`-DTIRX_HEXAGON_HMX_NO_SYNCHT` 关掉，做 A/B 对照。
+这两处都只是假设，还没在手机上证明。需要时可以分别用 `-DTIRX_HEXAGON_BARRIER_NO_SYNCHT`、`-DTIRX_HEXAGON_HMX_NO_SYNCHT` 关掉，做 A/B 对照。（0.7 节更新：HMX 那一处已经默认去掉。）
 
 **上机步骤：**
 
@@ -162,7 +198,7 @@ print(linker.export_objects(kernels, "out/fa_prefill"))
 - `K stride {'<2*kv>'}`。P1、P2 是 8192，P3 是 32768，P4 是 8192。
 
 不对就停下，别上机，先查 tvm-tirx 的版本（要求 main 包含本 PR）和本地改动。
-`.o` 进 skel 前要整棵重编：`rm -rf CMakeFiles/ggml-htp-v79.dir libggml-htp-v79.so && ninja`。只重编一个 obj 会因为 LTO 起不了 session（0x80000402）。
+`.o` 进 skel 前要整棵重编：`rm -rf CMakeFiles/ggml-htp-v79.dir libggml-htp-v79.so && ninja`。只重编一个 obj 时见过 session 起不来（0x80000402）。按 0.7 节，这个码其实是 ENOMEMORY，更像是设备状态问题，不是 LTO。
 
 ## 3. 接线（全部满足才走 TIRx，否则回退原版）
 
