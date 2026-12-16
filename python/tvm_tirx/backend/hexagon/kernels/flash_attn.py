@@ -84,10 +84,12 @@ from tvm_tirx.backend.hexagon.kernels import blocking
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
 TILE = 32
-#: The running max starts here and masked scores are clamped here: "minus
-#: infinity" that stays finite through qf32 arithmetic.  A row whose first
-#: blocks are all masked collects junk that the first real block's
-#: ``alpha = exp(NEG_BIG - m) = 0`` wipes out.
+#: The running max starts here and keys past the last one score this: "minus
+#: infinity" that stays finite through qf32 arithmetic.  The mask's -inf becomes
+#: -65504, the lowest finite half, before it is widened (as in llama.cpp), so a
+#: masked key scores about -65504.  A row whose first blocks are all masked
+#: collects junk that the first real block's ``alpha = exp(m_old - m_new) = 0``
+#: wipes out.
 NEG_BIG = -1.0e30
 
 
@@ -510,9 +512,11 @@ def make_kernel(
                                 # The position of the row (padding rows read some mask row).
                                 pos = row if npos == rows else row % npos
                                 for h in range(ct // 2):
-                                    masks = hi.f16_to_f32(mask_rows.vload(pos, 64 * h))
-                                    for c, m in zip((2 * h, 2 * h + 1), masks):
-                                        x[c] = hi.add_f32(x[c], hi.max_f32(m, neg))
+                                    # -inf -> -65504 before widening, as llama.cpp does:
+                                    # the widening is a qf32 multiply (no infinity in qf32).
+                                    bits = hi.neg_inf_to_lowest_f16(mask_rows.vload(pos, 64 * h))
+                                    for c, m in zip((2 * h, 2 * h + 1), hi.f16_to_f32(bits)):
+                                        x[c] = hi.add_f32(x[c], m)
                             if valid is not None:  # scores of keys past the last one
                                 for c in range(ct):
                                     if c * TILE >= valid:
@@ -682,6 +686,21 @@ def window_mask(nq: int, nkv: int, bc: int = 64, shift: int = 0):
     for i in range(nq):
         m[i, ((i + shift) % 4) * bc // 2 : nkv - nq + i + 1] = 0
     return m
+
+
+def ggml_mask(nq: int, nkv: int, *, blocks: int | None = None, seed: int = 0):
+    """The mask test-backend-ops makes (``init_tensor_kq_mask``): U[-1, 1], then
+    ``blocks`` blocks of 64 rows x 128 keys at random places, each all ``-inf`` or
+    all ``0`` and cut at the edges; by default ``int(0.2 * nq * nkv / (64 * 128))``
+    of them, as there."""
+    rng = np.random.default_rng(seed)
+    m = rng.uniform(-1.0, 1.0, (nq, nkv)).astype(np.float32)
+    if blocks is None:
+        blocks = int(0.2 * nq * nkv / (64 * 128))
+    for _ in range(blocks):
+        p1, p0 = int(rng.integers(nq)), int(rng.integers(nkv))
+        m[p1 : p1 + 64, p0 : p0 + 128] = -np.inf if rng.integers(2) else 0.0
+    return m.astype(np.float16)
 
 
 def encode_kv(x, kv_type: str):

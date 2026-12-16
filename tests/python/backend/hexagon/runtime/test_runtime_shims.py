@@ -18,7 +18,9 @@
 
 The shims are plain C11; this compiles them for the host with POSIX threads
 and runs a C driver.  That checks the barrier and the VTCM layout logic, not
-the DSP (no device or simulator here).
+the DSP (no device or simulator here).  A clang that targets Hexagon, when
+there is one, also builds two shims for the DSP to check where their
+``syncht`` lands in the machine code.
 """
 
 import shutil
@@ -83,3 +85,85 @@ def test_misuse_aborts_with_a_message(driver, mode, message):
     proc = run(driver, mode)
     assert proc.returncode != 0
     assert message in proc.stderr
+
+
+# -- the DSP build -------------------------------------------------------------
+
+#: Just enough of the C library for the shims' headers in a freestanding build.
+LIBC_STUBS = {
+    "stdio.h": (
+        "#include <stdarg.h>\n#include <stddef.h>\ntypedef struct FILE FILE;\n"
+        "extern FILE* stderr;\nint fprintf(FILE*, const char*, ...);\nint fflush(FILE*);\n"
+        "int vsnprintf(char*, size_t, const char*, va_list);\n"
+    ),
+    "stdlib.h": "void abort(void) __attribute__((noreturn));\n",
+}
+
+
+def hexagon_disassembly(tmp_path, source, function):
+    """``function`` of ``source`` built for Hexagon v73 at -O2, disassembled."""
+    for suffix in ("", "-20", "-19", "-18"):
+        cc, dump = shutil.which(f"clang{suffix}"), shutil.which(f"llvm-objdump{suffix}")
+        if cc and dump:
+            break
+    else:
+        pytest.skip("no clang and llvm-objdump")
+    for name, text in LIBC_STUBS.items():
+        (tmp_path / name).write_text(text)
+    resource = subprocess.run(
+        [cc, "-print-resource-dir"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    obj = tmp_path / "shim.o"
+    # A host-only clang has no Hexagon target: skip then, fail on anything else.
+    build = subprocess.run(
+        [
+            cc,
+            "--target=hexagon",
+            "-mcpu=hexagonv73",
+            "-O2",
+            "-ffreestanding",
+            "-nostdinc",
+            "-isystem",
+            str(tmp_path),
+            "-isystem",
+            str(Path(resource) / "include"),
+            "-DTIRX_HEXAGON_NO_PTHREAD",
+            f"-I{RUNTIME}",
+            "-c",
+            str(RUNTIME / source),
+            "-o",
+            str(obj),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if build.returncode != 0 and "target" in build.stderr and "hexagon" in build.stderr:
+        pytest.skip(f"{cc} does not target Hexagon")
+    assert build.returncode == 0, build.stderr
+    dis = subprocess.run(
+        [dump, "-d", "--no-show-raw-insn", "--mcpu=hexagonv73", str(obj)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    body = dis.split(f"<{function}>:\n", 1)
+    assert len(body) == 2, f"{function} not in {source}"
+    return body[1].split("\n\n", 1)[0]
+
+
+@pytest.mark.parametrize(
+    "source, function, handover",
+    [
+        # the job goes to the HMX thread through the bound submit function
+        ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push", "callr"),
+        # a worker arrives at the barrier with an LL/SC add
+        ("tirx_hexagon_parallel.c", "TVMBackendParallelBarrier", "memw_locked"),
+    ],
+)
+def test_dsp_build_drains_stores_before_the_handover(tmp_path, source, function, handover):
+    """HMX reads VTCM outside the HVX memory model, and clang puts no fence in the
+    barrier's acquire/release atomics on Hexagon, so a thread runs ``syncht`` before
+    it hands VTCM data over: to HMX (push) or to the team (barrier)."""
+    code = hexagon_disassembly(tmp_path, source, function)
+    assert "syncht" in code and handover in code, code
+    assert code.index("syncht") < code.index(handover), code

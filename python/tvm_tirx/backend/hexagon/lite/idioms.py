@@ -49,7 +49,8 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   step_f32 sgn_f32 clamp_f32 leaky_relu_f32 min_f32 max_f32``;
   ``scale_offset_f32`` and ``clamp_f16_f32`` (saturate before narrowing to
   f16); on f16 lanes, 64 per instruction, ``abs_f16 neg_f16 relu_f16 step_f16
-  clamp_f16``;
+  clamp_f16`` and ``neg_inf_to_lowest_f16`` (an attention mask made safe for
+  qf32);
 * lanes: ``deinterleave_f32`` / ``interleave_f32`` (even/odd elements),
   ``rotate_f32`` (rope's rotation) and ``fwht32_pair`` (the Walsh-Hadamard
   transform of two vectors at once, on ``W_vshuff_VVR``);
@@ -1451,6 +1452,19 @@ def clamp_f16(x, low: float, high: float):
     return let(T.reinterpret(picked, ty="float16x64"))
 
 
+def neg_inf_to_lowest_f16(x):
+    """f16 ``-inf`` lanes become ``-65504``, the lowest finite half; the others stay.
+
+    ``Q_vcmp_eq_VhVh(x, splat(0xFC00))`` and ``V_vmux_QVV(.., splat(0xFBFF), x)``, on
+    the bits.  llama.cpp's flash attention does this to its f16 mask before any float
+    arithmetic: the widening multiply of :func:`f16_to_f32` is a qf32 multiply, and
+    qf32 has no infinity.
+    """
+    is_neg_inf = H.Q_vcmp_eq_VhVh(x, H.Vh_vsplat_R(0xFC00))
+    picked = H.V_vmux_QVV(is_neg_inf, H.Vh_vsplat_R(0xFBFF), x)
+    return let(T.reinterpret(picked, ty="float16x64"))
+
+
 # ---------------------------------------------------------------------------
 # rows of VTCM: full vectors, then the last one masked; f16 and bf16 rows computed in f32
 # ---------------------------------------------------------------------------
@@ -2232,6 +2246,7 @@ __all__ = [
     "mul_f32",
     "neg_f16",
     "neg_f32",
+    "neg_inf_to_lowest_f16",
     "one_lane",
     "prefix_sum_f32",
     "q4_0_block_from_f32",

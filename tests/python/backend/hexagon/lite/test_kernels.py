@@ -647,6 +647,43 @@ def test_flash_attn_device_ladder_is_clean(name):
     assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
+@pytest.mark.parametrize("workers", [1, 6])
+def test_flash_attn_with_test_backend_ops_masks(workers):
+    """test-backend-ops' mask (U[-1, 1] with blocks of -inf), plus rows whose first two
+    or last KV blocks are all -inf.  Masked keys score about -65504 in the kernel (the
+    mask's -inf is fixed before widening), the reference's -inf exactly."""
+    hs, nh, g, kv, nb = 64, 1, 4, 256, 64
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, workers=workers)
+    heads_kw = dict(heads=nh * g, kv_heads=nh, kv_head_rows=2 * kv)
+    data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
+    mask = flash_attn.ggml_mask(nb, kv, blocks=4, seed=0)
+    mask[8:24, :128] = -np.inf  # the first two KV blocks: junk that the third wipes out
+    mask[40:56, 192:] = -np.inf  # the last KV block
+    assert np.isfinite(mask).any(axis=1).all()  # a row of all -inf has no reference
+    data["Mask"] = mask
+    ref = functools.partial(flash_attn.reference, scale=hs**-0.5, **heads_kw)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_fixes_the_masks_minus_infinity_before_widening():
+    """The harness widens f16 as IEEE, so -inf would pass here; on the device the
+    widening multiply is qf32, which has no infinity.  Every mask vector the kernel
+    loads goes through neg_inf_to_lowest_f16 first, as in llama.cpp."""
+    script = flash_attn.make_ggml_kernel(64, 1, 4, 256, 8).func.script()
+    loads = re.findall(r"(v_\d+): T\.let\[T\.float16x64\] = mask\[", script)
+    assert loads
+    for v in loads:
+        fixed = re.search(
+            rf"(v_\d+): T\.let\[T\.float16x64\] = T\.reinterpret\(T\.hvx\.V_vmux_QVV\("
+            rf"T\.hvx\.Q_vcmp_eq_VhVh\({v}, T\.hvx\.Vh_vsplat_R\(64512\)\), "
+            rf"T\.hvx\.Vh_vsplat_R\(64511\), {v}\)",
+            script,
+        )
+        assert fixed, v
+        assert f"Wsf_vmpy_VhfVhf(T.hvx.Vh_vshuff_Vh({fixed.group(1)})" in script
+        assert f"Vh_vshuff_Vh({v})" not in script
+
+
 def test_flash_attn_reference_checks_the_kv_head_rows():
     data = flash_attn.inputs(8, 64, 64, mask=True, heads=2, kv_heads=2, kv_head_rows=128)
     with pytest.raises(ValueError, match="not 2 heads x 64"):

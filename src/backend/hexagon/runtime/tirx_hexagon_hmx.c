@@ -32,6 +32,14 @@
 
 #define TILE_ELEMS 1024u /* 32 x 32 fp16 */
 
+/* syncht: wait until this thread's earlier loads and stores, HVX stores into VTCM
+ * included, have completed. */
+static inline void drain_memory(void) {
+#if defined(__hexagon__)
+  __asm__ __volatile__("syncht" ::: "memory");
+#endif
+}
+
 static tirx_hexagon_hmx_submit_fn hmx_submit = NULL;
 static tirx_hexagon_hmx_wait_fn hmx_wait = NULL;
 static void* hmx_queue = NULL;
@@ -82,10 +90,11 @@ void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
     }
   }
   /* llama.cpp's HMX queue drains the HMX stores into VTCM after each job (syncht in
-   * hmx_queue_process) before hmx_pop returns, so the job does not.  Define
-   * TIRX_HEXAGON_HMX_SYNCHT for a queue that does not drain them. */
+   * hmx_queue_process) before hmx_pop returns, and tirx_hexagon_hmx_push drains a
+   * job it runs itself, so the job does not.  Define TIRX_HEXAGON_HMX_SYNCHT for a
+   * queue that does not drain them. */
 #ifdef TIRX_HEXAGON_HMX_SYNCHT
-  __asm__ __volatile__("syncht" ::: "memory");
+  drain_memory();
 #endif
 #else
   (void)job;
@@ -109,8 +118,15 @@ void tirx_hexagon_hmx_push(void* out, const void* act, const void* wt, const voi
   job->n_col_tiles = n_col_tiles;
   job->n_dot_tiles = n_dot_tiles;
   ++pushed;
+  /* The job reads tiles that HVX code of this thread may have stored just now.  The
+   * HVX memory model (sequentially consistent with the scalar core) says nothing
+   * about HMX, which reads VTCM on its own, so let those stores complete before HMX
+   * can start.  This covers this thread only: the other workers of a team drain
+   * theirs at the barrier before the push (TVMBackendParallelBarrier). */
+  drain_memory();
   if (hmx_submit == NULL) {
     tirx_hexagon_hmx_run(job);
+    drain_memory(); /* the HMX stores, before this thread's HVX loads read them */
   } else if (hmx_submit(hmx_queue, job) != 0) {
     tirx_hexagon_fail("tirx.hexagon.hmx: the HMX queue is full");
   }

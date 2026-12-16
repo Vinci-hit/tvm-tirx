@@ -71,7 +71,12 @@ typedef void (*tirx_hexagon_hmx_wait_fn)(void* queue);
 void tirx_hexagon_hmx_bind(tirx_hexagon_hmx_submit_fn submit, tirx_hexagon_hmx_wait_fn wait,
                            void* queue);
 
-/*! \brief Lowered tirx.hexagon.hmx_push. */
+/*!
+ * \brief Lowered tirx.hexagon.hmx_push.
+ *
+ * Runs syncht first, so that the job reads what this thread's HVX code stored
+ * into VTCM before the push (HMX is outside the HVX memory model).
+ */
 void tirx_hexagon_hmx_push(void* out, const void* act, const void* wt, const void* scales,
                            uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles);
 
