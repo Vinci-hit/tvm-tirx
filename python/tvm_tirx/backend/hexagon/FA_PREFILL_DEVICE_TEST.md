@@ -48,6 +48,90 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.8 第四轮（2ff5dd5）之后：新编的 skel 起不了 session，先查构建，不查内核
+
+**结论（云端能核对的部分）**
+
+- 0.7 节猜的"别的进程占着 VTCM"被这一轮排除了：新旧 skel 交替跑，旧的每次都能起，所以差别在 skel 本身，不在设备状态。
+- skel 是加载成功的。宿主端 `failed to start session` 这一行是 `htp_iface_start` 返回以后才打的；加载失败报的是另一行 `failed to open session : uri ...`。所以问题不是"加载不了"，而是 skel 里的 `htp_iface_start` 自己返回了 `AEE_ENOMEMORY`：DSP 侧编译时 `AEE_EOFFSET` 就是 0x80000400，DSP 代码里写的 `AEE_ENOMEMORY` 字面值就是 0x80000402。
+- 上游 master 的 `htp/main.c` 里，`htp_iface_start` 直接返回这个值的有下面四处，每处都先打一行 `FARF(ERROR)`（你那份版本不同的话，以实际代码为准）：
+
+  | 日志里的那一行 | 是什么失败了 |
+  |---|---|
+  | `Queue import failed with 0x80000402` | `dspqueue_import` |
+  | `Unable to allocate unified block of size N` | session 的整块内存（`memalign`）：`htp_context`、主线程栈 32 KB、每个 HVX worker 16 KB 栈、DMA/HMX 队列。N 由 skel 里编进去的结构体大小和栈大小常量决定 |
+  | `failed to allocate N bytes VTCM`，接着 `Unable to allocate VTCM` | `HAP_compute_res_acquire`：整块 VTCM 加 HMX，超时 1 秒 |
+  | `Unable to create htp main thread: E` | `qurt_thread_create`。这里不管什么错都报成 ENOMEMORY，E 才是真正的原因 |
+
+  另外，VTCM 拿到之后还有五次 `HAP_power_set`（app type、DCVS、HVX、HMX 时钟、HMX 上电），失败时原样返回 HAP 的错误码，前三次不打 FARF。日志里 `FARF(ALWAYS)` 打的 `Setting HMX clock`、`Powering HMX on` 可以当进度标记：看到它们，就说明 VTCM 和前三次电源设置都过了。
+
+  所以**这一轮最需要的就是 FARF 日志**。session 起不来的时候 skel 已经加载、FARF 已经能打，不需要先起 session。按 0.7 节放 `test-backend-ops.farf`，用一个起不来的新 skel 跑一次即可。
+- SWIV 不是工具链或签名的变化。它是 llama.cpp 自己的 post-build 步骤：`htp/CMakeLists.txt` 链接完调用 `htp-swiv.py`，在文件末尾追加一个 16 字节的 section，类型 0xD3574956（SHT_LOUSER 加上 ASCII "SWIV"），内容是所有 LOAD 段的 CRC32。llama.cpp 引入它的 PR 说明里写的是 IQ10 平台需要。这个 section 紧跟在节表后面，新文件前面变长了，它的位置自然跟着变，不是原因。
+- 所以 R2 的数字不用因为 SWIV 复核。R2 的 skel 能起 session、能算，那些数就是那几个 skel 的真实测量。把它们和哈希留着当参照。
+- TIRx 这边的输入没变。#30 到 #32 只改了文档和两个 shim 里的 `syncht`（定义 `-DTIRX_HEXAGON_BARRIER_NO_SYNCHT`、不定义 `TIRX_HEXAGON_HMX_SYNCHT` 时，编出来和 #30 一样），flash attention 的代码生成没动。只要 tvm-tirx 环境没重装，今天生成的 L1 `.o` 应该和 12-15 的逐字节相同。所以新 skel 多出来的约 4.7 KB 代码和 4 个 GOT 项（ELF32 每项 4 字节），来自 llama.cpp 这一侧的源码或构建配置。"ELF 头多 0x20"如果指的是程序头表，那就是多了一个程序头（ELF32 每个 0x20 字节）。
+
+**最可能的两个原因，先各花一分钟查**
+
+1. 第二轮试过 debug 构建（就是在 `ssm-conv.c:2143` 编不过的那次）。`GGML_HEXAGON_HTP_DEBUG` 和 `GGML_HEXAGON_HTP_BUILD_TYPE` 都是 CMake 缓存变量：用 `-D` 设过一次，之后在同一个构建目录里会一直生效，命令不变也一样。
+
+   ```bash
+   grep -E 'GGML_HEXAGON_HTP_(DEBUG|BUILD_TYPE)' build-snapdragon/CMakeCache.txt
+   grep -E 'CMAKE_BUILD_TYPE|HEXAGON_HTP_DEBUG' \
+     build-snapdragon/ggml/src/ggml-hexagon/htp-v79-prefix/src/htp-v79-build/CMakeCache.txt
+   # debug 构建会把 FARF(HIGH) 的格式串编进 skel，release 没有：
+   for f in /tmp/skels/l1p.so <新 skel>; do
+     echo "$f $(strings -a "$f" | grep -c 'session %u started')"
+   done
+   ```
+
+   新 skel 是 1、旧的是 0，就说明新 skel 是按 debug 选项编的。
+2. 12-15 那次能用的构建之后，本地 llama.cpp 树改过什么：
+
+   ```bash
+   cd <llama.cpp>
+   git status --short; git diff --stat; git stash list
+   find ggml/src/ggml-hexagon -type f -newer /tmp/skels/l1p.so
+   ```
+
+**对比新旧 skel（只带回不同的部分）**
+
+```bash
+for f in old.so new.so; do
+  xxd -l 64 "$f" > "$f.head.txt"
+  readelf -hlSdW "$f" > "$f.elf.txt"
+  readelf -sW "$f" | awk '$3 > 0 {print $8, $3, $4}' | sort > "$f.sym.txt"
+  strings -a -n 8 "$f" | sort -u > "$f.str.txt"
+done
+for k in head elf sym str; do diff "old.so.$k.txt" "new.so.$k.txt"; done
+```
+
+重点看三样：
+
+- 多出来的程序头是什么类型：`TLS`、`GNU_EH_FRAME`、`NOTE`，还是又一个 `LOAD`。TIRx 的 DMA shim 从 #1 起就有一个 `static __thread`，所以 TIRx 的 skel 本来就该有 `TLS` 段。如果旧 skel 没有、新的有，说明两次链进去的 shim 不一样。
+- 哪些符号变大了或者是新的，多了哪些字符串（调试打印会直接露出来）。
+- `xxd` 的前 64 字节：`htp-swiv.py` 会原样写回 `e_ident`（读过脚本）。如果旧文件的 EI_PAD 全是 0、新文件不是，就要查链接之后还有什么步骤改过这个文件。
+
+**干净重建，作为构建基线**
+
+基线就是 llama.cpp 的官方流程（`docs/backend/snapdragon/README.md`）：镜像 `ghcr.io/snapdragon-toolchain/arm64-android:v0.8`，`cp docs/backend/snapdragon/CMakeUserPresets.json .`，`cmake --preset arm64-android-snapdragon-release -B <目录>`，`cmake --build <目录>`。原版 skel `f3a7c772` 就是这样编出来的，能起 session。在这个基础上：
+
+1. 把本地的 TIRx 接线存成一个补丁，新文件也算上：`git add -N . && git diff HEAD > /tmp/tirx-llamacpp.patch`。先通读一遍，删掉调试代码。
+2. 开一个干净的工作树：`git worktree add /tmp/lc-base HEAD`。
+3. 原版基线：在 `/tmp/lc-base` 里用全新的目录构建，并且显式关掉调试：`-DGGML_HEXAGON_HTP_DEBUG=OFF -DGGML_HEXAGON_HTP_BUILD_TYPE=Release`。把这一对 host lib 和 skel 部署上去，跑一个原版 op（例如 `-o ADD`），必须能起 session。记下 skel 的哈希；如果正好等于 `f3a7c772`，就说明工具链和环境都没问题。
+4. TIRx 基线：`git -C /tmp/lc-base apply /tmp/tirx-llamacpp.patch`，再换一个全新目录、用同样的显式选项构建，只放 L1 一个内核。TIRx 的 `.o` 要作为 target 的源文件或依赖加进去；如果只写在链接选项里，换了 `.o` 不会触发重新链接。部署这一对，跑 L1。
+5. 第 3 步能起、第 4 步起不来：问题在补丁里。把补丁分三次加：只加 shim（不接 gate，不放内核），再加 gate，再加 L1 的 `.o`。哪一步开始起不来就是哪一步。每次带回 `readelf -lW` 的程序头和日志里那一行 FARF。
+6. 第 4 步能起：原来的构建目录有残留。以后每轮都按这个流程，在全新目录里构建。
+
+**这一轮带回来**
+
+1. 用一个起不来的新 skel 跑一次时，`adb logcat -s adsprpc` 里的那几行，最要紧的是上面表里的那行 FARF。
+2. 两个 `CMakeCache.txt` 的 grep 结果，以及 `strings` 的计数。
+3. `git status`、`git diff --stat` 和 `find -newer` 的输出。
+4. 新旧 skel 对比里不同的部分。
+5. 干净重建第 3、4 步的结果和 skel 哈希。
+
+**已知缺口**：`test_flash_attn_device_ladder_is_clean` 只跑 L1–L6。L7/L8 的 hs·kv·nb 是 2^29，Python harness 要跑几个小时，所以云端对 L7/L8 只核对了能编、VTCM 放得下（5.76 MiB）。要补的话，可以加一个缩小的 hs=256 用例，保留 G=6 和分块结构。
+
 ## 0.7 第三轮复测（97f8ffb）之后：session 起不来（0x80000402）不是 #31 的代码造成的
 
 **结论**
