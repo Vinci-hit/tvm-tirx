@@ -48,6 +48,41 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.6 第三轮（2331ba1）之后：先查团队（workers>1）
+
+第三轮的结论：L1 在 `workers=6` 下就 FAIL，L6（`workers=1`）通过，所以问题出在"团队真的并行跑"上。另外有两点要说明：
+
+- harness 里的团队是**顺序执行**的：一次只放一个 worker 跑到 barrier。它的 happens-before 检查能抓到 kernel 自己的数据竞争，但抓不到运行时层面的内存可见性问题。所以 `workers>1` 的内核，harness 说 CLEAN 只代表"按顺序跑是对的"，必须上机再验。
+- L8（单线程、大尺寸）还有 0.025 的误差，是另一个问题，这一轮先不管。
+
+**这一轮仓库里改了运行时**（kernel 没改）：
+
+- `tirx_hexagon_parallel.c`：每个线程进 barrier 前先执行 `syncht`，把自己还没落地的 store 排空，包括写进 VTCM 的 HVX store。
+- `tirx_hexagon_hmx.c`：每个 HMX job 跑完执行一次 `syncht`。llama.cpp master 的 `hmx_queue_process` 本来就这么做，旧版本没有。
+
+这两处都只是假设，还没在手机上证明。需要时可以分别用 `-DTIRX_HEXAGON_BARRIER_NO_SYNCHT`、`-DTIRX_HEXAGON_HMX_NO_SYNCHT` 关掉，做 A/B 对照。
+
+**上机步骤：**
+
+1. 先查你那份 llama.cpp 的 `htp/hmx-queue.c`：`hmx_queue_process` 里 `d->func(...)` 之后有没有 `asm volatile("syncht" ...)`。有还是没有，都带回来。
+2. 用本 PR 的 `tirx_hexagon_parallel.c` 和 `tirx_hexagon_hmx.c` 重编 skel（skel 要整棵重编，见下面的"构建"），跑 L1、L5（都是 `workers=6`）和 L7。
+3. 结果分两种：
+   - **通过了**：用两个 `NO_SYNCHT` 宏各关一个，各跑一次 L1，看是哪一处起作用。
+   - **还是 FAIL**：找线程数的门槛。用 `make_ggml_kernel(64, 1, 4, 256, 8, workers=w)` 生成 L1，`w` 取 2、3、4、5 各一个内核，各跑一次。
+     - 如果 `w=2` 就 FAIL：是跨线程的可见性或顺序问题。
+     - 如果只有 `w=6` FAIL：是 6 个 HVX 上下文全被团队占住，影响了 HMX 线程。
+
+**构建上的修正**（第三轮报告指出的）：
+
+- 生成时把文档里的 `make_ggml_kernel(*args, **options)` 改成 `make_ggml_kernel(hs, nh, g, kv, nb, **{"workers": workers, **options})`。不这样写，L6/L8 会因为 `workers` 传了两次而出错。
+- 一次构建只生成一级的内核。skel 只链接 `tirx_0.o` 和 `tirx_1.o`，内核一多会多出第三个 object，而它不会被链接进去。
+- 改了编译宏之后，按这个顺序做：
+  1. 整棵重建一次，让 ExternalProject 重新 configure；
+  2. 确认 `build.ninja` 里所有 `DEFINES` 都带上了新宏；
+  3. 再删掉 `CMakeFiles/ggml-htp-v79.dir` 和 `.so`，然后 `ninja`。
+
+  顺序弄反了，可能会出现宏没编进去、构建却显示成功的情况。
+
 ## 0.5 第二轮（d0fd39f）之后：先跑二分阶梯，别跑 P1–P4
 
 第二轮的结论：K 步长核对通过，门也命中了，但真调用内核时 P1–P4 在设备上都 FAIL。同样的形状在 harness 里是 CLEAN。云端没找到单一的嫌疑：

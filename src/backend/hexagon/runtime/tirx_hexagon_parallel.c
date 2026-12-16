@@ -62,6 +62,13 @@ typedef struct {
 int TVMBackendParallelBarrier(int task_id, TVMParallelGroupEnv* penv) {
   (void)task_id;
   barrier_t* b = (barrier_t*)penv->sync_handle;
+#if defined(__hexagon__) && !defined(TIRX_HEXAGON_BARRIER_NO_SYNCHT)
+  /* Drain this thread's outstanding stores (HVX stores into VTCM included) before
+   * the others are let past: the team hands VTCM buffers from HVX threads to one
+   * another and to HMX at barriers, and llama.cpp's HMX queue drains HMX stores
+   * the same way (syncht in hmx_queue_process). */
+  __asm__ __volatile__("syncht" ::: "memory");
+#endif
   unsigned int sense = atomic_load_explicit(&b->sense, memory_order_relaxed);
   if (atomic_fetch_add_explicit(&b->arrived, 1, memory_order_acq_rel) + 1 == b->n) {
     atomic_store_explicit(&b->arrived, 0, memory_order_relaxed);
