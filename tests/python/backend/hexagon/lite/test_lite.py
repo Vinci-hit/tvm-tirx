@@ -721,6 +721,18 @@ def test_f16_idioms_run_on_64_lanes_and_match_numpy(fn, ref):
     np.testing.assert_array_equal(run_vector_idiom(fn, x), ref(x).astype(np.float16))
 
 
+def test_neg_inf_to_lowest_f16_changes_only_minus_infinity():
+    # A ggml attention mask holds -inf; qf32 arithmetic has no infinity, so the
+    # f16 bits are fixed before widening (llama.cpp's flash attention).
+    x = (np.random.default_rng(3).standard_normal(100) * 3).astype(np.float16)
+    x[:7] = [-np.inf, np.inf, np.nan, -65504, 0.0, -0.0, -np.inf]
+    x[-1] = -np.inf  # in the last, partial vector
+    want = x.view(np.uint16).copy()
+    want[want == 0xFC00] = 0xFBFF
+    got = run_vector_idiom(hi.neg_inf_to_lowest_f16, x)
+    np.testing.assert_array_equal(got.view(np.uint16), want)
+
+
 def test_scalar_arguments_may_be_runtime_values_of_the_kernel():
     n = 100
 

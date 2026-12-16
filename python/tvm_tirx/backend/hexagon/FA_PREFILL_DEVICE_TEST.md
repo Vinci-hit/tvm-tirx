@@ -48,6 +48,53 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.9 第五轮（报告里的 checkout 是 84210c6，但 `.o` 和 shim 是旧的）之后：两处修正，换成套新输入再测
+
+**第五轮实际测的是什么**
+
+- 报告第 7 节写明了：`.o` 没有重新生成，编进 skel 的两个 shim 还是没有 barrier `syncht` 的旧版。所以 #31、#32 的运行时改动这一轮没有上机，TIRx 的输入和第三轮（#30）一样。
+- 结果也和第三轮是同一个样子：团队内核算错，第一个 NaN 都在 head 0 的前几个 token、d=0 的位置（P2 是第 3 个 token，P3 是第 1、5 个，第三轮的 L7 是第 7 个）。
+- 第五轮证明了三件事：成套重编以后 session 能起；门和分派是对的（毒值让首项变成 NaN，两个不匹配的形状回退原版并通过）；同一套产物里原版 FA 是对的。所以这一轮先查 kernel 和 runtime，在里面找到了下面两个问题。接线这边，报告里的现象没有指向具体哪一项；如果第六轮还错，就逐项审接线补丁（见本节最后）。
+
+**云端查到的两个问题**
+
+1. **团队把 VTCM 里的数据交给 HMX 时，中间没有内存屏障。**
+   - 在 Hexagon 上，clang 把 barrier 里的 acquire/release 原子操作编成普通的 load/store 和 LL/SC，不发任何屏障指令（交叉编译后反汇编核对过）。原版 `work_queue_run` 汇合处有一个 `atomic_thread_fence`，会编出一条 `barrier` 指令。
+   - HVX 手册说 HVX 和标量核遵守同一个顺序一致的内存模型，但这句话不包括 HMX。HMX 是自己从 VTCM 读 tile 的。
+   - 在我们的流水线里，leader 过了 barrier 马上就推 HMX job。HMX 最先算的那块输出 tile，读的正好是 leader 刚写完的数据：head 0 前 32 行的 P tile，和 K 转置的第 0 块。这和下面几件事都对得上：第一个 NaN 都在 head 0 的前几个 token；第三轮里 L1（只有一个行 tile）的 NMSE 是 0.81，L2–L5 只有 0.002，单线程的 L6 能通过。
+   - harness 一次只放一个 worker 跑，所以抓不到这一类问题。
+2. **mask 里的 -inf 直接进了 qf32。**
+   - test-backend-ops 的 mask 里有成块的 -inf（每块 64 行 × 128 个 key，一半是 -inf、一半是 0）：P1、P4 各 409 块，P2 51 块，P3 204 块，大约 8%–9% 的元素是 -inf，九成以上的行都有。L1–L6 的形状太小，一块都没有。
+   - 我们把 f16 的 mask 扩成 f32 时用的乘法（`Wsf_vmpy_VhfVhf`），被 LLVM 编成了 qf32 乘法加一次转换（反汇编里是 `v13:12.qf32 = vmpy(v5.hf,v14.hf)`），而 qf32 没有无穷大。原版在对 mask 做任何浮点运算之前，先把 -inf（0xFC00）换成 -65504（0xFBFF），见 `flash-attn-ops.c` 里的 `Q6_Q_vcmp_eq_VhVh` 和 `Q6_V_vmux_QVV`。
+   - 第三轮的 L8（单线程，有 -inf）NMSE 是 0.0255。用 numpy 估算，"一半的 -inf 被当成 0"会得到 0.026，两者吻合。
+   - harness 按 IEEE 做这次扩宽，所以也看不到这一条。
+
+**这一轮仓库里改了什么**（kernel 和 runtime 各一处，没有新开关）
+
+- kernel：mask 的每个向量先把 -inf 换成 -65504，再扩成 f32，和原版的做法一样。`.o` 会因此改变，必须重新生成。
+- `tirx_hexagon_hmx.c`：`tirx_hexagon_hmx_push` 在把 job 交给 HMX 之前，先执行一次 `syncht`，让本线程刚写进 VTCM 的 HVX store 先落地。单线程的内核（比如 L8）没有 barrier，就靠这一处。团队里其他 worker 的 store，由 barrier 入口的 `syncht`（#31 加的，默认就开）排空。
+- 默认构建不需要任何新宏：不要定义 `TIRX_HEXAGON_BARRIER_NO_SYNCHT`，也不要定义 `TIRX_HEXAGON_HMX_SYNCHT`。原来就要的 `-DTIRX_HEXAGON_HMX_ASM`，以及给 FARF 用的 `TIRX_HEXAGON_FAIL_HOOK`，照旧。
+- 代价：`syncht` 要等本线程自己发出的访存全部完成。每个 KV 块有 3 次 barrier、2 次 push。如果 perf 明显比原版慢，照实带回数字，不要在本地去掉它。
+
+**修正后的输入（第六轮）**
+
+1. tvm-tirx 用包含本节修正的 main。按第 2 节重新生成 P1–P4 的 `.o`，第 2 节的核对要全部通过，包括新加的那一项 `mask -inf 修正 True`。记下每个 `.o` 的 SHA-256，应该和第五轮的都不一样。
+2. 把 tvm-tirx 里 `src/backend/hexagon/runtime/` 下的十个文件全部换成这个 main 的版本：`tirx_hexagon_{dma,hmx,parallel,vtcm}.{c,h}`、`tirx_hexagon_llamacpp.c`、`tirx_hexagon_fail.h`。换完逐个 `cmp`，必须和仓库里的文件逐字节相同。
+3. 构建和部署的方法和第五轮一样，这一轮已经证明它能起 session。clean、native、poison 三个变体照旧，只用现有的开关。
+4. 编完先核对 skel 里确实是新 shim（用构建目录里没 strip 的 skel；没有 `llvm-objdump` 的话，用 SDK 里的 `hexagon-llvm-objdump`）：
+
+   ```bash
+   for f in tirx_hexagon_hmx_push TVMBackendParallelBarrier; do
+     echo "$f $(llvm-objdump -d --no-show-raw-insn --mcpu=hexagonv73 \
+       --disassemble-symbols=$f libggml-htp-v79.so | grep -c syncht)"
+   done
+   ```
+
+   两个函数的计数都应该至少是 1。第五轮的 skel 两个都是 0。
+5. 然后按第 4 节跑 clean → 毒值 → 回退。四个形状 clean 都通过以后，再按第 5 节跑 perf，按第 7 节的表带回来。
+
+**如果第六轮还是 FAIL**：不用二分，也不用加探针。带回第 7 节的表和完整日志，再附上接线补丁的快照（`git add -N . && git diff HEAD`），我在云端对照第 3 节逐项核对。
+
 ## 0.8 第四轮（2ff5dd5）之后：新编的 skel 起不了 session，先查构建，不查内核
 
 **结论（云端能核对的部分）**
@@ -273,6 +320,7 @@ for name, (hs, nh, g, kv, nb) in flash_attn.PREFILL_CASES.items():
     s = k.func.script()
     print(name, re.search(r"def flash_attn\(.*", s).group(0))
     print(name, "K stride", set(re.findall(r"address_of\(K\[\w+ \* (\d+)", s)), "期望", 2 * kv)
+    print(name, "mask -inf 修正", "Vh_vsplat_R(64512)" in s, "期望 True")
     kernels[f"tirx_fa_{name.lower()}"] = k
 print(linker.export_objects(kernels, "out/fa_prefill"))
 ```
@@ -280,8 +328,9 @@ print(linker.export_objects(kernels, "out/fa_prefill"))
 必须看到：
 - 签名里 `K: T.Tensor((nh*2*kv, hs), T.float16)`。例如 P2 是 `(32768, 256)`。
 - `K stride {'<2*kv>'}`。P1、P2 是 8192，P3 是 32768，P4 是 8192。
+- `mask -inf 修正 True`（0.9 节的 kernel 修正；是 False 说明用的还是旧代码）。
 
-不对就停下，别上机，先查 tvm-tirx 的版本（要求 main 包含本 PR）和本地改动。
+不对就停下，别上机，先查 tvm-tirx 的版本（要求 main 包含 0.9 节的修正）和本地改动。
 `.o` 进 skel 前要整棵重编：`rm -rf CMakeFiles/ggml-htp-v79.dir libggml-htp-v79.so && ninja`。只重编一个 obj 时见过 session 起不来（0x80000402）。按 0.7 节，这个码其实是 ENOMEMORY，更像是设备状态问题，不是 LTO。
 
 ## 3. 接线（全部满足才走 TIRx，否则回退原版）
