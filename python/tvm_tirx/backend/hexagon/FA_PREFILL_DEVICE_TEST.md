@@ -48,6 +48,24 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.11 本地第二份报告"首次 build 的 scoped 规避被 legacy 解析覆盖"之后：顺序已改，第六轮照 0.10 节
+
+**结论**
+
+报告是对的，两处都在云端复现了，已经按报告的建议修好。第六轮的输入还是 0.10 节那一套，只是 tvm-tirx 要用包含本节修正的 main，`test_machine_verifier.py` 的期望变成 `5 passed`。
+
+**云端复现**（每种情况一个新进程，先编一次 L1，再在 `BuildHexagon` 之外把同一份 IR 编一次）
+
+- target 的 `llvm-options` 带 `-disable-handle-qfp=false`：修之前，第一次编译就被校验器中止，说明这次 pass 又开了。
+- 带 `-disable-handle-qfp=true`：修之前，`BuildHexagon` 本身没问题，但它退出作用域时恢复的是解析 `llvm-options` 之前的默认值，所以之后在外面再编，pass 又开了。
+- 修之后：两种写法下 `BuildHexagon` 都关着 pass；编完以后恢复成 `llvm-options` 里写的值（写 `false` 的在外面开着，写 `true` 的在外面关着）。不带这个选项时，在外面编仍然报 `Using an undefined physical register`，说明负对照还有效。
+
+**这一轮仓库里改了什么**
+
+- `codegen_hexagon.cc`：`BuildHexagon` 先解析 target 的 `llvm-options`（每个进程一次），再保存并应用 scoped 选项。语义是：Hexagon 编译期间 scoped 选项优先；编译结束后，恢复成 `llvm-options` 解析之后的值。
+- `test_machine_verifier.py` 从 3 项变成 5 项。新加的两项对应上面两种情况，修复前失败、修复后通过。负对照原来是用 `-disable-handle-qfp=false` 把 pass 打开，修复后这条路走不通了，现在改成在 `BuildHexagon` 之外重编同一份 IR。
+- 思路和本地补丁一样，但云端看不到 `tested-fix.diff`，代码和测试是重写的。本地不要再打那个补丁，以 main 为准。报告里提议加在 `test_basic.py` 的检查，云端放进了 `test_machine_verifier.py`。
+
 ## 0.10 本地报告"LLVM 23 的 QFloat 溢出修补 pass 覆盖活跃 HVX 寄存器"之后：根因是 LLVM 的 bug，换成套新输入再测
 
 **结论**
@@ -74,7 +92,7 @@ run. Measure only; do not change the kernel.
 **这一轮仓库里改了什么**（一处 C++，没有新开关）
 
 - `src/backend/hexagon/codegen/llvm/codegen_hexagon.cc`：用 LLVM 23.x 编 Hexagon 时，默认加 `-disable-handle-qfp`。和本地临时补丁是同一个选项，只在这次编译的范围内生效。这是 C++ 改动，tvm-tirx 必须重新编译。
-- 新测试 `tests/python/backend/hexagon/codegen/test_machine_verifier.py`：每次起一个新的子进程，用 `-verify-machineinstrs` 编 L1（6 线程）和 L8（1 线程），都必须通过；再把 pass 打开编 L1，必须报错。
+- 新测试 `tests/python/backend/hexagon/codegen/test_machine_verifier.py`：每次起一个新的子进程，用 `-verify-machineinstrs` 编 L1（6 线程）和 L8（1 线程），都必须通过；再在 `BuildHexagon` 之外把 L1 的 IR 编一次（pass 开着），必须报错。0.11 节又加了两项。
 - 第 2 节的编译脚本改成带 `-verify-machineinstrs`，直接校验要上机的那批 `.o`。加不加这个选项，`.o` 逐字节相同，云端核对过。
 - 代价：关掉 pass 以后，溢出到栈上的 qf 值不再先转成 IEEE，v79 寄存器里的扩展位会丢。LLVM 源码里的说明是这只损失精度，但上游另有一个 issue（llvm/llvm-project#204825）说 qf32 值溢出时会被悄悄改坏，这个 pass 要解决的正是这件事。P1–P4 里这样的溢出各有十几到二十几处。默认选项下（软件流水线开着），本地 sim 关掉 pass 后和对照逐位相同。不要在本地关软件流水线。第六轮如果出现非有限值或者误差变大，先怀疑这一条，照第 6 步带回数据。
 
@@ -87,7 +105,7 @@ run. Measure only; do not change the kernel.
    python -m pytest -q tests/python/backend/hexagon/codegen/test_machine_verifier.py
    ```
 
-   必须是 `3 passed`。有 skip 或 fail 就停下，说明编出来的 tvm-tirx 不对。
+   必须是 `5 passed`（0.11 节加了两项）。有 skip 或 fail 就停下，说明编出来的 tvm-tirx 不对。
 3. 按第 2 节重新生成 P1–P4 的 `.o`，第 2 节的核对要全部通过。记下每个 `.o` 的 SHA-256。云端用 mlc-llvm-static 23.1.1 编出来的是 `tirx_0.o` = `b795e00f…dbfd2e5b`，`tirx_1.o` = `274eadbb…cc24f01f`。如果不一样，不用停，带回来就行，LLVM 的构建不同也会不一样。
 4. shim 和 skel 照 0.9 节第 2–4 步做：十个文件逐个 `cmp`，核对 `syncht` 计数。
 5. 然后按第 4 节跑 clean → 毒值 → 回退。四个形状 clean 都通过以后，再按第 5 节跑 perf，按第 7 节的表带回来。
