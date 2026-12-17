@@ -52,7 +52,7 @@ run. Measure only; do not change the kernel.
 
 **结论**
 
-报告是对的，两处都在云端复现了，已经按报告的建议修好。第六轮的输入还是 0.10 节那一套，只是 tvm-tirx 要用包含本节修正的 main，`test_machine_verifier.py` 的期望变成 `5 passed`。
+报告是对的，两处都在云端复现了，已经按报告的建议修好。第六轮的输入还是 0.10 节那一套，只是 tvm-tirx 要用包含本节修正的 main，`test_machine_verifier.py` 的期望变成 `5 passed`。第 2 节编出来的 `.o` 不受这次修改影响，SHA-256 还是 0.10 节给的那两个，云端用本节的代码重编核对过。
 
 **云端复现**（每种情况一个新进程，先编一次 L1，再在 `BuildHexagon` 之外把同一份 IR 编一次）
 
