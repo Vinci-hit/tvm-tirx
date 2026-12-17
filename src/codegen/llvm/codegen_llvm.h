@@ -503,9 +503,10 @@ class CodeGenLLVM : public tvm::ExprFunctor<llvm::Value*(const Expr&)>,
   llvm::Value* CreateVecFlip(llvm::Value* vec);
   llvm::Value* CreateVecConcat(std::vector<llvm::Value*> vecs);
   llvm::Value* CreateVecPad(llvm::Value* vec, int target_lanes);
-  // Create serial for
+  // Create serial for; loop_hints go into the loop ID on its latch (e.g. llvm.loop.unroll.disable)
   void CreateSerialFor(llvm::Value* begin, llvm::Value* end, llvm::Value* stride,
-                       const PrimVar& loop_var, const Stmt& body);
+                       const PrimVar& loop_var, const Stmt& body,
+                       const std::vector<llvm::Metadata*>& loop_hints = {});
   // add alias information.
   void AddAliasInfo(llvm::Instruction* inst, const VarObj* buffer_var, PrimExpr index,
                     PrimType access_dtype);

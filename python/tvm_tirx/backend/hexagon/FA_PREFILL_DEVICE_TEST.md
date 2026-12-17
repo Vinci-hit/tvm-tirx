@@ -48,6 +48,50 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.13 性能报告（bc 扫描）之后：softmax 改成流式，qf32 不再溢出；重跑 bc 扫描，验证根因
+
+**结论**
+
+- 报告里 bc 调大以后 ±inf 的五组（P3 bc=512、P4 bc=256、P4 bc=512、P1 bc=1024、P2 bc=1024），原因不是 VTCM 快满了：
+  - bc=64 的 P1、P4 分别用了 98.0%、98.2%，都通过了。
+  - 失败那几组，`layout()` 算的 VTCM 和实际分配的一样；真超了，runtime 会直接中止，不会算出 ±inf。
+- 线索是 qf32 溢出。0.10 节为了绕开 LLVM 23 的 bug，关掉了 `handle-qfp-spills-refills`，代价是 qf32 值溢出到栈上时原样存。按 LLVM 源码的说明，寄存器里的 qf 值比存到内存的多 4 位，原样存会丢掉这 4 位。
+  - 旧的 softmax 把一对行的 `bc/32` 个列向量同时放在寄存器里，bc 越大溢出越多：bc=64 是 10–28 个，bc=512 是 164–168 个，bc=1024 是 392–438 个。
+  - 失败的都在溢出多的一侧，但没有干净的阈值：P1 bc=1024 加 `m_block=64` 有 204 个，也通过了。所以这只是线索，要靠这次重跑来验证。
+- 这次的改动（#38）：
+  1. bc≥128 时，softmax 按列流式处理。每对行把 S 走两遍，每步 64 列：第一遍求每行新的最大值，第二遍算 `exp(S - m)`、行和，并写 P。同时活着的向量数跟 bc 无关。
+  2. 这两个列循环要求 LLVM 一步一步跑：不展开（`unroll=False`，LLVM 代码生成现在会加 `llvm.loop.unroll.disable`），也不做软件流水（新的循环注解 `codegen.disable_software_pipelining`，生成 `llvm.loop.pipeline.disable`）。展开和软件流水都会让好几步的向量同时活着，又会溢出。
+  3. bc=64 还是原来的代码，第 2 节的 `.o` 逐字节不变。云端核对过，两个 SHA-256 和改之前一样。
+- 云端结果：
+  - P1–P4 在 bc=128、256、512、1024 下，qf32 溢出全部是 0。
+  - bc=64 不变，还是 10–28 个，来自对"行对"循环的软件流水。这份代码在真机上通过了，这次不动。
+  - harness 里 12 个配置（bc 从 64 到 1024）的输出和改之前逐位相同。
+  - 新测试 `test_qf_spills.py` 在编译期检查这一点：失败的五组加 P2 bc=128，qf32 溢出必须是 0。对照组是同一个内核、行放在寄存器里，必须能数出溢出（P2 bc=128 是 50 个），证明这个检查会失败。
+
+**下一步**
+
+1. tvm-tirx 切到 main（包含 #38），**重编 C++**。这次改了 LLVM 代码生成，不重编的话循环提示不生效，溢出会回来，而且 Python 不会报错。
+2. 跑测试：
+   - `tests/python/backend/hexagon/codegen` 必须是 `16 passed, 3 skipped`，比 0.12 节多的 7 项是 `test_qf_spills.py`。
+   - `tests/python/codegen/llvm/test_basic.py -k loop_hints` 必须是 `1 passed`。
+   - 不对就停下，带回输出。
+3. 默认参数（bc=64）按第 2 节编，`.o` 必须还是本地通过的那两个哈希：`tirx_0.o` = `8d3b0597…d278d853`，`tirx_1.o` = `274eadbb…cc24f01f`。不同就停下。
+4. bc 扫描：bc 取 64、128、256、512、1024。每个 bc 都用第 2 节的脚本，只把 `make_ggml_kernel(hs, nh, g, kv, nb, workers=6)` 改成 `make_ggml_kernel(hs, nh, g, kv, nb, workers=6, bc=bc)`。不加 `m_block`，保留 `-verify-machineinstrs`。每个 bc：
+   - 记下两个 `.o` 的 SHA-256。
+   - skel 整棵重编（第 2 节末尾的命令），host 库和 skel 成对部署。
+   - P1–P4 跑第 4 节的 clean 和毒值。回退和 bc 无关，bc=64 跑过了，不用再跑。
+   - clean 通过的形状，跑第 5 节的 perf，3 次取中位数。
+5. 判断根因：
+   - 上面五组现在 clean 都 OK：±inf 就是 qf32 溢出造成的。
+   - 还有 FAIL：不止这一个原因。带回失败那组的 `.o` 哈希和完整日志，本地不改代码。
+6. 测完把设备恢复成原版 skel，关掉后台进程。
+
+性能可能比上次好，也可能差：没有溢出了，但 S 要读两遍。只有 bc=64 和上次的数能直接比，上次 bc=512 的数加了 `m_block`。
+
+带回来，每个 bc、每个形状一行：
+
+| bc | 形状 | `tirx_0.o` SHA-256 | clean | 毒值 | TIRx us（中位数） | 原版 us | TIRx/原版 |
+
 ## 0.12 本地"改动同步说明"之后：正确性已经通过，切到 main 核对 `.o`，然后跑 perf
 
 **结论**

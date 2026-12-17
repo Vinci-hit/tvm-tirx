@@ -77,6 +77,13 @@ TVM_TIRX_DLL void PackImportsToObjectFile(const ffi::Module& mod, bool system_li
 namespace attr {
 inline constexpr ffi::reflection::AttrKey<bool> kParallelStridePattern{
     "codegen.parallel_stride_pattern"};
+/*!
+ * \brief For annotation: keep the target's software pipeliner (LLVM's MachinePipeliner, as on
+ *  Hexagon) off the loop, with ``llvm.loop.pipeline.disable``.  A pipelined loop overlaps
+ *  iterations, so more values are live at once and may spill.
+ */
+inline constexpr ffi::reflection::AttrKey<bool> kDisableSoftwarePipelining{
+    "codegen.disable_software_pipelining"};
 }  // namespace attr
 
 }  // namespace codegen

@@ -880,7 +880,8 @@ llvm::Value* CodeGenLLVM::CreateVecConcat(std::vector<llvm::Value*> vecs) {
 }
 
 void CodeGenLLVM::CreateSerialFor(llvm::Value* begin, llvm::Value* end, llvm::Value* stride,
-                                  const PrimVar& loop_var, const Stmt& body) {
+                                  const PrimVar& loop_var, const Stmt& body,
+                                  const std::vector<llvm::Metadata*>& loop_hints) {
   llvm::BasicBlock* pre_block = builder_->GetInsertBlock();
   std::string loop_var_name = loop_var->name;
   llvm::LLVMContext* ctx = llvm_target_->GetContext();
@@ -915,7 +916,16 @@ void CodeGenLLVM::CreateSerialFor(llvm::Value* begin, llvm::Value* end, llvm::Va
   builder_->SetInsertPoint(for_next);
   llvm::Value* loop_next = CreateAdd(loop_var_type, loop_value, stride);
   loop_value->addIncoming(loop_next, builder_->GetInsertBlock());
-  builder_->CreateBr(for_begin);
+  llvm::Instruction* latch = builder_->CreateBr(for_begin);
+  if (!loop_hints.empty()) {
+    // The loop ID: a distinct node whose first operand is itself, then the hints.
+    auto self = llvm::MDNode::getTemporary(*ctx, {});
+    std::vector<llvm::Metadata*> operands{self.get()};
+    operands.insert(operands.end(), loop_hints.begin(), loop_hints.end());
+    llvm::MDNode* loop_id = llvm::MDNode::getDistinct(*ctx, operands);
+    loop_id->replaceOperandWith(0, loop_id);
+    latch->setMetadata(llvm::LLVMContext::MD_loop, loop_id);
+  }
   builder_->SetInsertPoint(for_end);
 }
 
@@ -2173,7 +2183,19 @@ void CodeGenLLVM::Dispatch_(const ForObj* op) {
   }
   llvm::Value* begin_value = MakeValue(op->begin);
   llvm::Value* end_value = MakeValue(op->end);
-  CreateSerialFor(begin_value, end_value, MakeValue(op->step), op->var, op->body);
+  llvm::LLVMContext* ctx = llvm_target_->GetContext();
+  std::vector<llvm::Metadata*> loop_hints;
+  if (op->annotations.count(tvm::tirx::attr::kDisableUnroll.name)) {
+    // T.serial(..., unroll=False), where CUDA prints "#pragma unroll 1".
+    loop_hints.push_back(
+        llvm::MDNode::get(*ctx, llvm::MDString::get(*ctx, "llvm.loop.unroll.disable")));
+  }
+  if (op->annotations.count(tvm::codegen::attr::kDisableSoftwarePipelining.name)) {
+    loop_hints.push_back(
+        llvm::MDNode::get(*ctx, {llvm::MDString::get(*ctx, "llvm.loop.pipeline.disable"),
+                                 llvm::ConstantAsMetadata::get(builder_->getTrue())}));
+  }
+  CreateSerialFor(begin_value, end_value, MakeValue(op->step), op->var, op->body, loop_hints);
 }
 
 void CodeGenLLVM::Dispatch_(const WhileObj* op) {
