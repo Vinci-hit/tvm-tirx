@@ -48,6 +48,21 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.14 0.13 跑完之后：根因在真机上确认了；更正第 2 节的脚本和 0.12 节的哈希归因
+
+**结论**
+
+- 真机结果（main `01eff01`）：bc=64、128、256、512、1024 五档，P1–P4 的 clean 全部 OK，毒值全部 FAIL，回退 OK。0.13 节列的五组历史失败点（P3 bc=512、P4 bc=256、P4 bc=512、P1 bc=1024、P2 bc=1024）全部通过，±inf 就是 qf32 溢出造成的。性能另外分析。
+- 报告指出的两处文档问题都对，其实是同一个错：
+  1. 第 2 节的脚本只编 4 个 FA，键还写成了 `tirx_fa_p1` …。skel 链接的是本地 `generate_kernels.py` 里 `make_kernels()` 的 57 个内核，FA 的符号是 `tirx_fa_prefill_p1` …，所以照第 2 节编出来的 `.o` 链接不进 skel。第 2 节已改成在 `make_kernels()` 的结果上替换 4 个 FA：替换前断言键已经在表里，并核对内核数是 57。
+  2. 0.12 节把两个 `tirx_0.o` 哈希的差别归给 Z3，这不对。它们是两套内核：`8d3b0597…`（651 868 字节）是 57 个内核，`b795e00f…`（159 968 字节）是旧第 2 节只编的 4 个 FA。同一套 4 个内核，本地（Z3 关）和云端（编进了 Z3）都编出 `b795e00f…`，所以和 Z3 无关。0.10–0.13 节里出现的 `b795e00f…` 都是这 4 个内核的哈希，不能拿来和 skel 用的 `.o` 比。0.12 节那段已加更正。
+- 0.10 节说"加不加 `-verify-machineinstrs`，`.o` 逐字节相同"，这句成立：本地用 57 个内核复核过。
+- 第 4 节加了一条：换毒值宏以后，要删掉 skel 的构建目录重新配置。报告实测，在旧目录里重跑 cmake，缓存里的旧 flags 会盖过新的，毒值不生效，结果测出 OK。
+
+**下一步**
+
+这次只改文档，不用重跑。等性能那份报告分析完，再给下一步。
+
 ## 0.13 性能报告（bc 扫描）之后：softmax 改成流式，qf32 不再溢出；重跑 bc 扫描，验证根因
 
 **结论**
@@ -75,7 +90,7 @@ run. Measure only; do not change the kernel.
    - `tests/python/backend/hexagon/codegen` 必须是 `16 passed, 3 skipped`，比 0.12 节多的 7 项是 `test_qf_spills.py`。
    - `tests/python/codegen/llvm/test_basic.py -k loop_hints` 必须是 `1 passed`。
    - 不对就停下，带回输出。
-3. 默认参数（bc=64）按第 2 节编，`.o` 必须还是本地通过的那两个哈希：`tirx_0.o` = `8d3b0597…d278d853`，`tirx_1.o` = `274eadbb…cc24f01f`。不同就停下。
+3. 默认参数（bc=64）按第 2 节编，`.o` 必须还是本地通过的那两个哈希：`tirx_0.o` = `8d3b0597…d278d853`，`tirx_1.o` = `274eadbb…cc24f01f`。不同就停下。（更正，见 0.14 节：当时的第 2 节只编 4 个 FA，编不出这个哈希，也链接不进 skel。现在的第 2 节已改好。）
 4. bc 扫描：bc 取 64、128、256、512、1024。每个 bc 都用第 2 节的脚本，只把 `make_ggml_kernel(hs, nh, g, kv, nb, workers=6)` 改成 `make_ggml_kernel(hs, nh, g, kv, nb, workers=6, bc=bc)`。不加 `m_block`，保留 `-verify-machineinstrs`。每个 bc：
    - 记下两个 `.o` 的 SHA-256。
    - skel 整棵重编（第 2 节末尾的命令），host 库和 skel 成对部署。
@@ -102,7 +117,8 @@ run. Measure only; do not change the kernel.
   - 4–7 项照你们的建议不合入。
   - 你们建议的语义就是 main 现在的语义：Hexagon 编译期间 scoped 选项优先，退出后恢复成 `llvm-options` 的值，写在 `codegen_hexagon.cc` 的注释里。"首编的 `llvm-options` 定下整个进程的基线"这一点没改。
 - 真机结果：P1–P4 clean 全部 OK，毒值全部 FAIL，nb=511 回退 OK。这是 FA prefill 的正确性第一次全部通过。
-- `.o` 的 SHA-256：`tirx_1.o`（1.3 KB 的小模块）和云端一样。`tirx_0.o`（160 KB，内核本体）不一样，本地是 `8d3b0597…d278d853`，云端是 `b795e00f…dbfd2e5b`。原因没有核实。两边的构建配置不同，最可能是 Z3：云端编进了 Z3，算术分析器自己证不出来时会再问 Z3；本地关了 Z3，有的化简就做不了，生成的代码跟着变。正确性是用本地那份测的，所以以后以本地的这两个哈希为准。
+- `.o` 的 SHA-256：`tirx_1.o`（1.3 KB 的小模块）和云端一样。`tirx_0.o` 不一样，本地是 `8d3b0597…d278d853`，云端是 `b795e00f…dbfd2e5b`。正确性是用本地那份测的，所以以后以本地的这两个哈希为准。
+  - **更正（0.14 节）**：这里原来说差别最可能来自 Z3，不对。两个哈希是两套内核：本地那份是 skel 用的 57 个内核（651 868 字节）；云端那份是第 2 节旧脚本只编的 4 个 FA（159 968 字节，原来写的"160 KB"也是它）。同一套 4 个内核，本地（Z3 关）也编出 `b795e00f…`，和云端（编进了 Z3）一样。
 
 **下一步**
 
@@ -444,20 +460,32 @@ for k in head elf sym str; do diff "old.so.$k.txt" "new.so.$k.txt"; done
 
 ## 2. 编内核，并且编完立刻核对
 
+skel 链接的是本地 `generate_kernels.py` 里 `make_kernels()` 的一整套内核（57 个），不只有 FA。这个脚本只在本地，仓库里没有。下面在它的结果上替换 4 个 FA。
+
+`kernels` 的键就是导出的符号名，FA 的是 `tirx_fa_prefill_p1` … `tirx_fa_prefill_p4`。键写错不会报错，只会多导出一个没人调的函数、少了该有的那个，所以替换前先断言键已经在表里。0.13 节以前，这里只编 4 个 FA，键还写成了 `tirx_fa_p1`，那样的 `.o` 链接不进 skel（见 0.14 节）。
+
 ```python
+import importlib.util
 import re
 import tvm_tirx
 import tvm_tirx.backend.hexagon.linker as linker
 from tvm_tirx.backend.hexagon.kernels import flash_attn
 
-kernels = {}
+GEN = "<本地 generate_kernels.py 的路径>"
+spec = importlib.util.spec_from_file_location("generate_kernels", GEN)
+gen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gen)
+kernels = gen.make_kernels(workers=6)
+print("内核数", len(kernels), "期望 57")
 for name, (hs, nh, g, kv, nb) in flash_attn.PREFILL_CASES.items():
+    key = f"tirx_fa_prefill_{name.lower()}"
+    assert key in kernels, key  # 只替换，不新增
     k = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, workers=6)
     s = k.func.script()
     print(name, re.search(r"def flash_attn\(.*", s).group(0))
     print(name, "K stride", set(re.findall(r"address_of\(K\[\w+ \* (\d+)", s)), "期望", 2 * kv)
     print(name, "mask -inf 修正", "Vh_vsplat_R(64512)" in s, "期望 True")
-    kernels[f"tirx_fa_{name.lower()}"] = k
+    kernels[key] = k
 # 0.10 节：带上 LLVM 的机器码校验。机器码有问题会直接中止；.o 和不带时逐字节相同。
 target = dict(tvm_tirx.target.Target("qcom/sm8750").export())
 target["llvm-options"] = ["-verify-machineinstrs"]
@@ -465,10 +493,12 @@ print(linker.export_objects(kernels, "out/fa_prefill", target=target))
 ```
 
 必须看到：
+- `内核数 57`。
 - 签名里 `K: T.Tensor((nh*2*kv, hs), T.float16)`。例如 P2 是 `(32768, 256)`。
 - `K stride {'<2*kv>'}`。P1、P2 是 8192，P3 是 32768，P4 是 8192。
 - `mask -inf 修正 True`（0.9 节的 kernel 修正；是 False 说明用的还是旧代码）。
 - 最后打印出两个 `.o` 的路径。如果进程中止，并且打印了 `*** Bad machine code`，说明 tvm-tirx 没有带着 0.10 节的修正重新编译。
+- 默认参数（bc=64）下，`tirx_0.o` 是 651 868 字节，SHA-256 `8d3b0597…d278d853`；`tirx_1.o` 是 `274eadbb…cc24f01f`。这是本地在 main `01eff01`、LLVM 23.1.1 上实测的。
 
 不对就停下，别上机，先查 tvm-tirx 的版本（要求 main 包含 0.9 节和 0.10 节的修正）和本地改动。
 `.o` 进 skel 前要整棵重编：`rm -rf CMakeFiles/ggml-htp-v79.dir libggml-htp-v79.so && ninja`。只重编一个 obj 时见过 session 起不来（0x80000402）。按 0.7 节，这个码其实是 ENOMEMORY，更像是设备状态问题，不是 LTO。
@@ -497,7 +527,7 @@ print(linker.export_objects(kernels, "out/fa_prefill", target=target))
 
 把 P1–P4 加进 `make_test_cases_eval()`。另外加一条小形状 `hs=64, nh=2, nr23=[4,1], kv=256, nb=64`：它在云端 harness 是 CLEAN 的，可以拿来直接对照。对每个形状做三项：
 1. clean：`test-backend-ops test -b HTP0 -o FLASH_ATTN_EXT -p '<正则>'` 应该 OK。
-2. 毒值：在 TIRx 分支里、内核返回之后把 `dst` 第一个元素写成 NaN，应该 FAIL。
+2. 毒值：在 TIRx 分支里、内核返回之后把 `dst` 第一个元素写成 NaN，应该 FAIL。毒值靠编译宏打开（比如 `-DTIRX_FA_POISON`），换宏以后要删掉 skel 的构建目录重新配置。在旧目录里重跑 `cmake -DCMAKE_C_FLAGS=...`，缓存里的旧值会盖过新的，毒值不生效，结果测出 OK（0.13 那次第一遍就是这样）。删了目录以后 cmake 默认用 Unix Makefiles，没有 make 的话要加 `-G Ninja`。
 3. 回退：把同参数改成 `nb=511`，应该 OK。
 
 如果还是 FAIL，按下面的顺序二分：
