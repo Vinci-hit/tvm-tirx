@@ -48,7 +48,61 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.10 本地报告"LLVM 23 的 QFloat 溢出修补 pass 覆盖活跃 HVX 寄存器"之后：根因是 LLVM 的 bug，换成套新输入再测
+
+**结论**
+
+报告是对的。这是 LLVM 23 的 bug，不是 TIRx 违反了约定，第一轮到第五轮团队内核算错，主因都是它。0.9 节的两条诊断里，mask 的 -inf 是真问题，但只解释得了 L8；HMX 前缺屏障那一条没有证据。更正见下面。
+
+**云端核对过的事实**
+
+- 这个 pass（`HexagonPostRAHandleQFP.cpp`）是 LLVM 23.1 新加的，22.x 没有。它在寄存器分配以后处理溢出到栈上的 qf32/qf16 值，要用一个全零向量。挑寄存器的 `findAllocatableReg` 直接 `return Hexagon::V30`，不看 V30 里是不是活值。V30 也没有被保留，寄存器分配器可以把活值放在里面。23.1.0、23.1.1 和现在的 LLVM main 都是这样。
+- 用 LLVM 自带的机器码校验（`-verify-machineinstrs`）重编了真机上那批 `.o` 的代码（2331ba1，第三轮和第五轮上机的都是它）。阶梯 L1–L8 加 P1–P4，一共 12 个构建：
+  - 真机上算错的 10 个（L1–L5、L7、P1–P4），全都在这个 pass 之后报 `Using an undefined physical register`。被覆盖的 V30 里放的是真值：算出来的浮点值（qf32 转回 IEEE 的结果），或者广播常数。比如 P4 报错的是求最大值的 `V6_vmax_sf`，V30 里原来是一个广播常数，被换成了 0。
+  - 真机上通过的 L6 也报错，但每一处 V30 里放的都是全零向量（一个 `V6_vd0` 溢出到栈上又取回来）。pass 写进去的也是零，值没有变。
+  - 真机上算错的 L8 校验是干净的。它的 NMSE 0.0255 和"一半的 -inf 被当成 0"的估算 0.026 吻合，是 mask 的问题，#34 已经修了。
+- 用现在 main 的代码（已含 #34）编，12 个里有 11 个报错，只有 L6 干净。被覆盖的都是非零值（广播常数、刚 load 进来的向量），L8 也在里面。所以只带 0.9 节的输入去测，照样会错。
+- 关掉这个 pass（`-disable-handle-qfp`）以后，两套代码各 12 个构建全部通过校验。
+- 本地报告里 sim 的数也对得上：6 线程 NMSE 0.345，1 线程关流水线 0.018；关掉 pass 后 8.9e-8，和对照逐位相同。
+
+**0.9 节诊断的更正**
+
+- mask 的 -inf：成立，只影响 L8 这种 mask 里有 -inf 的构建。修正保留。
+- HMX 前缺内存屏障：没有证据。sim 里 DMA 和 HMX 是同步执行的，照样算错；V30 被覆盖已经能解释每一个算错的构建。`tirx_hexagon_hmx_push` 里的 `syncht` 先保留，它不影响正确性。如果 perf 明显比原版慢，照实带回数字，以后再单独评估要不要去掉。
+- 0.9 节拿来佐证屏障的现象（第一个 NaN 在 head 0 的前几个 token，L1 0.81、L2–L5 0.002），现在看都是 V30 被覆盖的结果，不能说明屏障有问题。
+
+**这一轮仓库里改了什么**（一处 C++，没有新开关）
+
+- `src/backend/hexagon/codegen/llvm/codegen_hexagon.cc`：用 LLVM 23.x 编 Hexagon 时，默认加 `-disable-handle-qfp`。和本地临时补丁是同一个选项，只在这次编译的范围内生效。这是 C++ 改动，tvm-tirx 必须重新编译。
+- 新测试 `tests/python/backend/hexagon/codegen/test_machine_verifier.py`：每次起一个新的子进程，用 `-verify-machineinstrs` 编 L1（6 线程）和 L8（1 线程），都必须通过；再把 pass 打开编 L1，必须报错。
+- 第 2 节的编译脚本改成带 `-verify-machineinstrs`，直接校验要上机的那批 `.o`。加不加这个选项，`.o` 逐字节相同，云端核对过。
+- 代价：关掉 pass 以后，溢出到栈上的 qf 值不再先转成 IEEE，v79 寄存器里的扩展位会丢。LLVM 源码里的说明是这只损失精度。P1–P4 里这样的溢出各有十几到二十几处。默认选项下（软件流水线开着），本地 sim 关掉 pass 后和对照逐位相同。不要在本地关软件流水线。
+
+**修正后的输入（第六轮）**
+
+1. 撤掉本地的临时补丁（`codegen_hexagon.cc` 里加的 `-disable-handle-qfp`），tvm-tirx 换成包含本节修正的 main。`git status` 里不能有本地改动。
+2. 重新编译 tvm-tirx。这次改的是 C++，只换 Python 文件不够。编完跑：
+
+   ```bash
+   python -m pytest -q tests/python/backend/hexagon/codegen/test_machine_verifier.py
+   ```
+
+   必须是 `3 passed`。有 skip 或 fail 就停下，说明编出来的 tvm-tirx 不对。
+3. 按第 2 节重新生成 P1–P4 的 `.o`，第 2 节的核对要全部通过。记下每个 `.o` 的 SHA-256。云端用 mlc-llvm-static 23.1.1 编出来的是 `tirx_0.o` = `b795e00f…dbfd2e5b`，`tirx_1.o` = `274eadbb…cc24f01f`。如果不一样，不用停，带回来就行，LLVM 的构建不同也会不一样。
+4. shim 和 skel 照 0.9 节第 2–4 步做：十个文件逐个 `cmp`，核对 `syncht` 计数。
+5. 然后按第 4 节跑 clean → 毒值 → 回退。四个形状 clean 都通过以后，再按第 5 节跑 perf，按第 7 节的表带回来。
+6. 如果还是 FAIL：不二分、不加探针、不在本地改。带回第 7 节的表、完整日志、每个 `.o` 的 SHA-256，以及接线补丁的快照（`git add -N . && git diff HEAD`）。
+
+**本地报告里的四个问题**
+
+1. 是 pass 的 bug，不是 TIRx 违反约定。没有"V30 留给编译器"这种约定，寄存器分配器可以用 V30；LLVM 自己的校验器也判这段机器码非法。
+2. 关掉软件流水线以后换了个地方坏，是因为这个 pass 完全不看活跃性。寄存器分配一变，V30 里放的活值就跟着变，坏的位置也就变了。
+3. 关掉软件流水线、再关掉 pass，还出非有限值：原因还没查清。关掉 pass 以后 qf 值会原样溢出（L8 关流水线后在 exp 多项式里有 4 处），按 LLVM 的说明只损精度，不该出 inf/NaN。生产配置不关流水线，不受这一条影响。如果手上已经有那次的构建参数、函数名和第一个非有限值的位置，附在下一份报告里就行，不用为此再跑。
+4. 最小复现由云端这边准备，本地不用做。
+
 ## 0.9 第五轮（报告里的 checkout 是 84210c6，但 `.o` 和 shim 是旧的）之后：两处修正，换成套新输入再测
+
+> 第六轮的输入以 0.10 节为准。本节第 1 条诊断（HMX 前缺屏障）没有证据，第 2 条（mask 的 -inf）只解释得了 L8，见 0.10 节的更正。两处修改都保留。
 
 **第五轮实际测的是什么**
 
@@ -311,6 +365,7 @@ for k in head elf sym str; do diff "old.so.$k.txt" "new.so.$k.txt"; done
 
 ```python
 import re
+import tvm_tirx
 import tvm_tirx.backend.hexagon.linker as linker
 from tvm_tirx.backend.hexagon.kernels import flash_attn
 
@@ -322,15 +377,19 @@ for name, (hs, nh, g, kv, nb) in flash_attn.PREFILL_CASES.items():
     print(name, "K stride", set(re.findall(r"address_of\(K\[\w+ \* (\d+)", s)), "期望", 2 * kv)
     print(name, "mask -inf 修正", "Vh_vsplat_R(64512)" in s, "期望 True")
     kernels[f"tirx_fa_{name.lower()}"] = k
-print(linker.export_objects(kernels, "out/fa_prefill"))
+# 0.10 节：带上 LLVM 的机器码校验。机器码有问题会直接中止；.o 和不带时逐字节相同。
+target = dict(tvm_tirx.target.Target("qcom/sm8750").export())
+target["llvm-options"] = ["-verify-machineinstrs"]
+print(linker.export_objects(kernels, "out/fa_prefill", target=target))
 ```
 
 必须看到：
 - 签名里 `K: T.Tensor((nh*2*kv, hs), T.float16)`。例如 P2 是 `(32768, 256)`。
 - `K stride {'<2*kv>'}`。P1、P2 是 8192，P3 是 32768，P4 是 8192。
 - `mask -inf 修正 True`（0.9 节的 kernel 修正；是 False 说明用的还是旧代码）。
+- 最后打印出两个 `.o` 的路径。如果进程中止，并且打印了 `*** Bad machine code`，说明 tvm-tirx 没有带着 0.10 节的修正重新编译。
 
-不对就停下，别上机，先查 tvm-tirx 的版本（要求 main 包含 0.9 节的修正）和本地改动。
+不对就停下，别上机，先查 tvm-tirx 的版本（要求 main 包含 0.9 节和 0.10 节的修正）和本地改动。
 `.o` 进 skel 前要整棵重编：`rm -rf CMakeFiles/ggml-htp-v79.dir libggml-htp-v79.so && ninja`。只重编一个 obj 时见过 session 起不来（0x80000402）。按 0.7 节，这个码其实是 ENOMEMORY，更像是设备状态问题，不是 LTO。
 
 ## 3. 接线（全部满足才走 TIRx，否则回退原版）
