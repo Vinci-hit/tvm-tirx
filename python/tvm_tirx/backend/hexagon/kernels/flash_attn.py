@@ -38,8 +38,9 @@ and the DMA, the team of HVX threads shares each stage:
    ``S = Q K^T`` (the softmax scale rides in the HMX column scales);
 1. worker 0 pops QK; online softmax on HVX straight from the S tiles, a row
    pair per vector (new running max ``m``, ``P = exp(S - m)``, running sum
-   ``l``, and each row's rescale ``alpha``); P tiles; V rows -> tiles; then
-   worker 0 starts HMX job PV: ``P V``;
+   ``l``, and each row's rescale ``alpha``; rows longer than
+   ``ROW_TILES_IN_REGISTERS`` tiles stream over their columns); P tiles; V
+   rows -> tiles; then worker 0 starts HMX job PV: ``P V``;
 2. worker 0 pops PV; ``o = alpha * o + P V`` on HVX in f32.
 
 Stage ``k`` of block ``t`` runs in iteration ``t + k``, so HMX computes QK of
@@ -97,6 +98,18 @@ NEG_BIG = -1.0e30
 #: more slot lets the next block's DMA run under the iteration before it.  K and V
 #: that need converting take a fourth stage, so one more slot.
 DEPTH = 4
+
+#: A row of S of at most this many column tiles (``bc / 32``) stays in HVX
+#: registers through the softmax: the code that ran on the device at ``bc = 64``.
+#: A longer row streams over its columns, so the registers it takes do not grow
+#: with ``bc``.  Held whole, rows of ``bc = 512`` spilled about 160 qf32 vectors,
+#: which LLVM 23 spills raw (see ``codegen_hexagon.cc``); ``test_qf_spills.py``
+#: checks that streamed rows spill none.
+ROW_TILES_IN_REGISTERS = 2
+
+#: With ``unroll=False``: a loop that LLVM neither unrolls nor software pipelines,
+#: so its steps do not overlap.
+ONE_STEP = {"codegen.disable_software_pipelining": True}
 
 #: How K and V may be stored.
 KV_TYPES = ("f16", "bf16", "f8_e4m3", "q8_0", "q4_0")
@@ -497,6 +510,16 @@ def make_kernel(
                     hxl.hexagon.hmx_pop()
 
                 def online_softmax(t, mask_rows):
+                    """Updates each query row's running max and sum from the block's S
+                    and writes ``P = exp(S - m)`` as tiles, a tile row pair (two query
+                    rows) per task: held in registers if the row is short, else streamed."""
+                    if ct <= ROW_TILES_IN_REGISTERS:
+                        softmax_in_registers(t, mask_rows)
+                    else:
+                        softmax_streamed(t, mask_rows)
+
+                def softmax_in_registers(t, mask_rows):
+                    """All ``ct`` column vectors of both rows of the pair are live."""
                     s, p, a_out = s_tiles[t % 2], p_tiles[t % 2], alpha[t % 2]
                     with hxl.parallel(mt * (TILE // 2)) as u:  # a tile row pair: two query rows
                         r = hi.let(u // (TILE // 2), name="r")
@@ -539,6 +562,79 @@ def make_kernel(
                         for c in range(ct):
                             pair = hi.tile_pair_from_f32(probs[0][c], probs[1][c])
                             p.vstore(r * ct + c, 64 * pp, pair)
+
+                def softmax_streamed(t, mask_rows):
+                    """The row pair walks the block's columns twice, 64 at a time: first
+                    for each row's new running max, then for ``P = exp(S - m)``, its sum
+                    and the P tiles, reading S again.  So a fixed number of vectors is
+                    live whatever ``bc`` is.  The loops run one step at a time
+                    (``ONE_STEP``): unrolled, or software pipelined by LLVM, they hold
+                    several steps' vectors again and spill qf32 values."""
+                    s, p, a_out = s_tiles[t % 2], p_tiles[t % 2], alpha[t % 2]
+                    with hxl.parallel(mt * (TILE // 2)) as u:  # a tile row pair: two query rows
+                        r = hi.let(u // (TILE // 2), name="r")
+                        pp = hi.let(u % (TILE // 2), name="pp")
+                        pair_rows = [TILE * r + 2 * pp + half for half in (0, 1)]
+                        # The position of each row (padding rows read some mask row).
+                        pos = [row if npos == rows else row % npos for row in pair_rows]
+
+                        def scores(h):
+                            """``x[half][k]``: row ``half`` of the pair in column tile
+                            ``2 h + k`` of S, mask added, keys past the last one clamped."""
+                            x = [[None, None], [None, None]]
+                            for k in (0, 1):
+                                both = hi.f32_from_tile_pair(s.vload(r * ct + 2 * h + k, 64 * pp))
+                                x[0][k], x[1][k] = both
+                            if mask_rows is not None:
+                                for half in (0, 1):
+                                    # -inf -> -65504 before widening, as llama.cpp does:
+                                    # the widening is a qf32 multiply (no infinity in qf32).
+                                    bits = mask_rows.vload(pos[half], 64 * h)
+                                    m = hi.f16_to_f32(hi.neg_inf_to_lowest_f16(bits))
+                                    for k in (0, 1):
+                                        x[half][k] = hi.add_f32(x[half][k], m[k])
+                            if valid is not None:  # scores of keys past the last one
+                                for k in (0, 1):
+                                    live = hi.leading_lanes(valid - (2 * h + k) * TILE)
+                                    for half in (0, 1):
+                                        x[half][k] = hi.select_f32(live, x[half][k], neg)
+                            return x
+
+                        # Pass 1: the running max of each row, from its old value.
+                        top = [hxl.local((32,), "float32", name=f"top{half}") for half in (0, 1)]
+                        for half in (0, 1):
+                            top[half].vstore(0, m_run.vload(pair_rows[half], 0))
+                        with hxl.serial(ct // 2, unroll=False, annotations=ONE_STEP) as h:
+                            x = scores(h)
+                            for half in (0, 1):
+                                peak = hi.max_f32(x[half][0], x[half][1])
+                                top[half].vstore(0, hi.max_f32(top[half].vload(0), peak))
+                        m_new = [hi.reduce_max_f32(top[half].vload(0)) for half in (0, 1)]
+                        for half, row in enumerate(pair_rows):
+                            # The rescale of the row's sum and output: exp(m_old - m_new).
+                            a_out.vstore(
+                                row, 0, hi.exp_f32(hi.sub_f32(m_run.vload(row, 0), m_new[half]))
+                            )
+                            m_run.vstore(row, 0, m_new[half])
+
+                        # Pass 2: P = exp(S - m_new) into the P tiles, and its sum.
+                        total = [hxl.local((32,), "float32", name=f"sum{half}") for half in (0, 1)]
+                        for half in (0, 1):
+                            total[half].vstore(0, zero)
+                        with hxl.serial(ct // 2, unroll=False, annotations=ONE_STEP) as h:
+                            x = scores(h)
+                            for k in (0, 1):
+                                e = [
+                                    hi.exp_f32(hi.sub_f32(x[half][k], m_new[half]))
+                                    for half in (0, 1)
+                                ]
+                                for half in (0, 1):
+                                    total[half].vstore(0, hi.add_f32(total[half].vload(0), e[half]))
+                                p.vstore(r * ct + 2 * h + k, 64 * pp, hi.tile_pair_from_f32(*e))
+                        for half, row in enumerate(pair_rows):
+                            l_old, a = l_run.vload(row, 0), a_out.vload(row, 0)
+                            row_sum = hi.reduce_sum_f32(total[half].vload(0))
+                            l_run.vstore(row, 0, hi.add_f32(hi.mul_f32(l_old, a), row_sum))
 
                 def softmax(t, ins, outs):  # the team: P tiles and V tiles
                     online_softmax(t, ins[2] if mask else None)

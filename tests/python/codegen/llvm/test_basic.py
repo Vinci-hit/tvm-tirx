@@ -1409,5 +1409,42 @@ def test_llvm_min_max_nan_preserving(dtype, lanes):
     )
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+def test_llvm_loop_hints():
+    """``T.serial(n, unroll=False)`` and ``codegen.disable_software_pipelining`` become hints
+    in the loop ID on the latch; the loop stays rolled where a plain one is unrolled away."""
+
+    @T.function
+    def plain(A: T.Tensor((8,), "float32"), B: T.Tensor((1,), "float32")):
+        for i in T.serial(8):
+            B[0] = B[0] * A[i] + T.float32(1)
+
+    @T.function
+    def rolled(A: T.Tensor((8,), "float32"), B: T.Tensor((1,), "float32")):
+        for i in T.serial(
+            8, unroll=False, annotations={"codegen.disable_software_pipelining": True}
+        ):
+            B[0] = B[0] * A[i] + T.float32(1)
+
+    assert "llvm.loop" not in tvm_tirx.compile(plain, target="llvm").mod.inspect_source("ll")
+    compiled = tvm_tirx.compile(rolled, target="llvm")
+    llvm_ir = compiled.mod.inspect_source("ll")
+    loop_id = re.search(r"^\s*br .*!llvm\.loop (![0-9]+)$", llvm_ir, re.M)
+    assert loop_id, llvm_ir
+    hints = re.search(rf"^{loop_id.group(1)} = distinct !{{(.*)}}$", llvm_ir, re.M).group(1)
+    named = dict(re.findall(r"^(![0-9]+) = !{(.*)}$", llvm_ir, re.M))
+    assert sorted(named[h.strip()] for h in hints.split(",")[1:]) == [
+        '!"llvm.loop.pipeline.disable", i1 true',
+        '!"llvm.loop.unroll.disable"',
+    ]
+    a = np.arange(1, 9, dtype="float32") / 8
+    b = tvm_tirx.runtime.tensor(np.zeros(1, dtype="float32"))
+    compiled(tvm_tirx.runtime.tensor(a), b)
+    expected = np.float32(0)
+    for x in a:
+        expected = expected * x + np.float32(1)
+    np.testing.assert_allclose(b.numpy()[0], expected, rtol=1e-6)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

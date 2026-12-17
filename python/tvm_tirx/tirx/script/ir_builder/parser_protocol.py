@@ -539,6 +539,8 @@ def serial(
 
     annotations : Dict[str, Any]
         The optional annotations of the For statement.
+        ``{"codegen.disable_software_pipelining": True}`` keeps LLVM's software
+        pipeliner (on Hexagon, for example) off the loop: ``llvm.loop.pipeline.disable``.
 
     step : Expr
         The optional step value of iteration.
@@ -546,7 +548,8 @@ def serial(
     unroll : bool or int, optional
         If True, adds ``{"tirx.pragma_unroll": True}`` annotation, which asks CUDA codegen
         to emit ``#pragma unroll`` while preserving the loop as a C++ ``for``.
-        If False, adds ``{"tirx.disable_unroll": True}`` annotation.
+        If False, adds ``{"tirx.disable_unroll": True}`` annotation: CUDA codegen emits
+        ``#pragma unroll 1`` and LLVM codegen ``llvm.loop.unroll.disable``.
         If a positive integer, emits ``#pragma unroll N``. Boolean values are
         handled separately from integers, so ``False`` keeps disabling unrolling.
 
