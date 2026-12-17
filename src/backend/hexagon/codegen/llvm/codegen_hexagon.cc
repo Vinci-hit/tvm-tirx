@@ -557,8 +557,9 @@ ffi::Module BuildHexagon(IRModule mod, Target target) {
   // undefined physical register") in most flash attention builds, and the builds where a
   // nonzero value was overwritten computed wrong results on device. Without the pass, a
   // spilled qf value keeps only its IEEE-754 bits (v79 drops a register's extended qfloat
-  // state on a store). LLVM main still returns V30 and has moved the option into Hexagon's
-  // library options: re-check both before widening the version bound.
+  // state on a store). This is llvm/llvm-project#237215, fixed on main by reserving V30
+  // (#243763, November 2026) but in no 23.1.x release (23.1.8 checked). LLVM 24 will have
+  // the fix, and main has moved the option into Hexagon's library options.
   scoped_options.push_back("-disable-handle-qfp:bool=true");
 #endif
   auto target_config = target->ToConfig();

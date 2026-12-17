@@ -56,7 +56,7 @@ run. Measure only; do not change the kernel.
 
 **云端核对过的事实**
 
-- 这个 pass（`HexagonPostRAHandleQFP.cpp`）是 LLVM 23.1 新加的，22.x 没有。它在寄存器分配以后处理溢出到栈上的 qf32/qf16 值，要用一个全零向量。挑寄存器的 `findAllocatableReg` 直接 `return Hexagon::V30`，不看 V30 里是不是活值。V30 也没有被保留，寄存器分配器可以把活值放在里面。23.1.0、23.1.1 和现在的 LLVM main 都是这样。
+- 这个 pass（`HexagonPostRAHandleQFP.cpp`）是 LLVM 23.1 新加的，22.x 没有。它在寄存器分配以后处理溢出到栈上的 qf32/qf16 值，要用一个全零向量。挑寄存器的 `findAllocatableReg` 直接 `return Hexagon::V30`，不看 V30 里是不是活值。V30 也没有被保留，寄存器分配器可以把活值放在里面。23.1.0 到 23.1.8 都是这样。上游已经有这个 issue（llvm/llvm-project#237215），main 上用"保留 V30"的办法修了（#243763，2026-11-23 合并），但还没有进任何 23.1.x 版本。
 - 用 LLVM 自带的机器码校验（`-verify-machineinstrs`）重编了真机上那批 `.o` 的代码（2331ba1，第三轮和第五轮上机的都是它）。阶梯 L1–L8 加 P1–P4，一共 12 个构建：
   - 真机上算错的 10 个（L1–L5、L7、P1–P4），全都在这个 pass 之后报 `Using an undefined physical register`。被覆盖的 V30 里放的是真值：算出来的浮点值（qf32 转回 IEEE 的结果），或者广播常数。比如 P4 报错的是求最大值的 `V6_vmax_sf`，V30 里原来是一个广播常数，被换成了 0。
   - 真机上通过的 L6 也报错，但每一处 V30 里放的都是全零向量（一个 `V6_vd0` 溢出到栈上又取回来）。pass 写进去的也是零，值没有变。
@@ -76,7 +76,7 @@ run. Measure only; do not change the kernel.
 - `src/backend/hexagon/codegen/llvm/codegen_hexagon.cc`：用 LLVM 23.x 编 Hexagon 时，默认加 `-disable-handle-qfp`。和本地临时补丁是同一个选项，只在这次编译的范围内生效。这是 C++ 改动，tvm-tirx 必须重新编译。
 - 新测试 `tests/python/backend/hexagon/codegen/test_machine_verifier.py`：每次起一个新的子进程，用 `-verify-machineinstrs` 编 L1（6 线程）和 L8（1 线程），都必须通过；再把 pass 打开编 L1，必须报错。
 - 第 2 节的编译脚本改成带 `-verify-machineinstrs`，直接校验要上机的那批 `.o`。加不加这个选项，`.o` 逐字节相同，云端核对过。
-- 代价：关掉 pass 以后，溢出到栈上的 qf 值不再先转成 IEEE，v79 寄存器里的扩展位会丢。LLVM 源码里的说明是这只损失精度。P1–P4 里这样的溢出各有十几到二十几处。默认选项下（软件流水线开着），本地 sim 关掉 pass 后和对照逐位相同。不要在本地关软件流水线。
+- 代价：关掉 pass 以后，溢出到栈上的 qf 值不再先转成 IEEE，v79 寄存器里的扩展位会丢。LLVM 源码里的说明是这只损失精度，但上游另有一个 issue（llvm/llvm-project#204825）说 qf32 值溢出时会被悄悄改坏，这个 pass 要解决的正是这件事。P1–P4 里这样的溢出各有十几到二十几处。默认选项下（软件流水线开着），本地 sim 关掉 pass 后和对照逐位相同。不要在本地关软件流水线。第六轮如果出现非有限值或者误差变大，先怀疑这一条，照第 6 步带回数据。
 
 **修正后的输入（第六轮）**
 
@@ -98,7 +98,7 @@ run. Measure only; do not change the kernel.
 1. 是 pass 的 bug，不是 TIRx 违反约定。没有"V30 留给编译器"这种约定，寄存器分配器可以用 V30；LLVM 自己的校验器也判这段机器码非法。
 2. 关掉软件流水线以后换了个地方坏，是因为这个 pass 完全不看活跃性。寄存器分配一变，V30 里放的活值就跟着变，坏的位置也就变了。
 3. 关掉软件流水线、再关掉 pass，还出非有限值：原因还没查清。关掉 pass 以后 qf 值会原样溢出（L8 关流水线后在 exp 多项式里有 4 处），按 LLVM 的说明只损精度，不该出 inf/NaN。生产配置不关流水线，不受这一条影响。如果手上已经有那次的构建参数、函数名和第一个非有限值的位置，附在下一份报告里就行，不用为此再跑。
-4. 最小复现由云端这边准备，本地不用做。
+4. 不用再提最小复现：上游已经有同一个 issue（llvm/llvm-project#237215），main 上修好了，只是没进 23.1.x。云端用官方 23.1.1 的 `llc` 核对过，TIRx 吐出的 L1 的 IR 原样就能复现。本地不用做。
 
 ## 0.9 第五轮（报告里的 checkout 是 84210c6，但 `.o` 和 shim 是旧的）之后：两处修正，换成套新输入再测
 
