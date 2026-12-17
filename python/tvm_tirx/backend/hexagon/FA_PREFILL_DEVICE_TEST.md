@@ -48,6 +48,25 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.12 本地"改动同步说明"之后：正确性已经通过，切到 main 核对 `.o`，然后跑 perf
+
+**结论**
+
+- 同步说明里要上游接收的 1–3 项，main 里都有了（#36，main `23abbe5`），不用照 `tested-fix.diff` 重建。
+  - 第 1 项：`BuildHexagon` 里的顺序和本地一样，先解析 `llvm-options`，再保存并应用 scoped 选项。只有注释措辞不同，main 的注释还更正了上游状态（见 0.10 节）。
+  - 第 2、3 项：main 检查的是同样两件事，一是首编的 `llvm-options` 盖不掉 scoped 选项，二是退出作用域后恢复成 `llvm-options` 的值。写法不同：main 没有加 `test_basic.py` 那两项，检查都在 `test_machine_verifier.py` 里，每次编译起一个新进程，所以总能覆盖首编。本地是比较汇编是否逐位相同；main 是用机器码校验器判断 pass 开没开，负对照保证这个判断有效。新加的两项只用 L1，因为顺序问题和内核无关。
+  - 4–7 项照你们的建议不合入。
+  - 你们建议的语义就是 main 现在的语义：Hexagon 编译期间 scoped 选项优先，退出后恢复成 `llvm-options` 的值，写在 `codegen_hexagon.cc` 的注释里。"首编的 `llvm-options` 定下整个进程的基线"这一点没改。
+- 真机结果：P1–P4 clean 全部 OK，毒值全部 FAIL，nb=511 回退 OK。这是 FA prefill 的正确性第一次全部通过。
+- `.o` 的 SHA-256：`tirx_1.o`（1.3 KB 的小模块）和云端一样。`tirx_0.o`（160 KB，内核本体）不一样，本地是 `8d3b0597…d278d853`，云端是 `b795e00f…dbfd2e5b`。原因没有核实。两边的构建配置不同，最可能是 Z3：云端编进了 Z3，算术分析器自己证不出来时会再问 Z3；本地关了 Z3，有的化简就做不了，生成的代码跟着变。正确性是用本地那份测的，所以以后以本地的这两个哈希为准。
+
+**下一步**
+
+1. tvm-tirx 切到 main（`23abbe5` 或更新），撤掉 1–3 项的本地改动。4–6 项不进构建，可以留着。第 7 项是本机 GCC 9 链接要的，也留着。0.10 节第 1 步说 `git status` 要干净，指的是不能有改代码生成的补丁，这几项不算。
+2. 重编 tvm-tirx，然后跑测试：`test_machine_verifier.py` 必须是 `5 passed`；整个 `tests/python/backend/hexagon/codegen` 是 `9 passed, 3 skipped`。本地之前的 `15 passed` 里有 `tested-fix.diff` 加的测试，撤掉以后数目会变。
+3. 按第 2 节重新生成 `.o`，必须和这次通过的那份逐位相同：`tirx_0.o` = `8d3b0597…d278d853`，`tirx_1.o` = `274eadbb…cc24f01f`。不同就停下，带回两个哈希和 `git status`。
+4. 相同的话，这次的正确性结论对 main 也成立。host 库和 skel 用这次通过正确性的那一对，不用重编。直接按第 5 节跑 perf，按第 7 节的表带回来。
+
 ## 0.11 本地第二份报告"首次 build 的 scoped 规避被 legacy 解析覆盖"之后：顺序已改，第六轮照 0.10 节
 
 **结论**
