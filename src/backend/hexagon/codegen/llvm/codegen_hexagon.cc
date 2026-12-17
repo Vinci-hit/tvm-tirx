@@ -545,27 +545,6 @@ void ProcessLLVMOptions(const std::vector<std::string>& llvm_vec) {
 
 ffi::Module BuildHexagon(IRModule mod, Target target) {
   LLVMInstance llvm_instance;
-  // These options must not affect later compilation for other targets.
-  // LLVMTarget restores the previous values when Hexagon compilation leaves this scope.
-  ffi::Array<ffi::String> scoped_options{"-force-target-max-vector-interleave:uint=1"};
-#if TVM_LLVM_VERSION >= 230 && TVM_LLVM_VERSION < 240
-  // LLVM 23's post-RA pass handle-qfp-spills-refills (HexagonPostRAHandleQFP.cpp, new in 23.1)
-  // fixes up spills and refills of qf32/qf16 values on v79. It needs a register of zeroes, and
-  // HexagonPostRAHandleQFP::findAllocatableReg returns V30 without checking liveness. V30 is
-  // not reserved, so the register allocator may keep a live value there, which the pass then
-  // overwrites with `V30 = V6_vd0`. -verify-machineinstrs rejects the result ("Using an
-  // undefined physical register") in most flash attention builds, and the builds where a
-  // nonzero value was overwritten computed wrong results on device. Without the pass, a
-  // spilled qf value keeps only its IEEE-754 bits (v79 drops a register's extended qfloat
-  // state on a store). LLVM main still returns V30 and has moved the option into Hexagon's
-  // library options: re-check both before widening the version bound.
-  scoped_options.push_back("-disable-handle-qfp:bool=true");
-#endif
-  auto target_config = target->ToConfig();
-  target_config.Set("cl-opt", scoped_options);
-  LLVMTargetInfo target_info(llvm_instance, target_config);
-  With<LLVMTarget> llvm_target(llvm_instance, target_info);
-
   auto split = [](const std::string& str, char delim = ' ') {
     std::vector<std::string> vec;
     std::string tmp;
@@ -599,9 +578,34 @@ ffi::Module BuildHexagon(IRModule mod, Target target) {
                           {"-hexagon-small-data-threshold=0", "-hexagon-autohvx=1"});
 
   // Process extra command line options for LLVM. Make sure it's only
-  // done once.
+  // done once. This must come before LLVMTarget below saves and applies its scoped
+  // options: parsed later, the first build's llvm-options would override them for that
+  // build, and the values LLVMTarget restores on exit would predate the parse.
   static bool CallOnce = (ProcessLLVMOptions(llvm_options_vec), true);
   (void)CallOnce;
+
+  // These options must not affect later compilation for other targets. LLVMTarget
+  // restores the previous values when Hexagon compilation leaves this scope; inside it they
+  // take precedence over the target's llvm-options.
+  ffi::Array<ffi::String> scoped_options{"-force-target-max-vector-interleave:uint=1"};
+#if TVM_LLVM_VERSION >= 230 && TVM_LLVM_VERSION < 240
+  // LLVM 23's post-RA pass handle-qfp-spills-refills (HexagonPostRAHandleQFP.cpp, new in 23.1)
+  // fixes up spills and refills of qf32/qf16 values on v79. It needs a register of zeroes, and
+  // HexagonPostRAHandleQFP::findAllocatableReg returns V30 without checking liveness. V30 is
+  // not reserved, so the register allocator may keep a live value there, which the pass then
+  // overwrites with `V30 = V6_vd0`. -verify-machineinstrs rejects the result ("Using an
+  // undefined physical register") in most flash attention builds, and the builds where a
+  // nonzero value was overwritten computed wrong results on device. Without the pass, a
+  // spilled qf value keeps only its IEEE-754 bits (v79 drops a register's extended qfloat
+  // state on a store). This is llvm/llvm-project#237215, fixed on main by reserving V30
+  // (#243763, November 2026) but in no 23.1.x release (23.1.8 checked). LLVM 24 will have
+  // the fix, and main has moved the option into Hexagon's library options.
+  scoped_options.push_back("-disable-handle-qfp:bool=true");
+#endif
+  auto target_config = target->ToConfig();
+  target_config.Set("cl-opt", scoped_options);
+  LLVMTargetInfo target_info(llvm_instance, target_config);
+  With<LLVMTarget> llvm_target(llvm_instance, target_info);
 
   auto cg = std::make_unique<CodeGenHexagon>();
 
