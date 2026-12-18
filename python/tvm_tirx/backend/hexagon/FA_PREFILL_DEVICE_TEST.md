@@ -48,6 +48,46 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.17 `73eea211e` 真机复测归因与修复：消除 Pass 2 `sp_tiles` 别名阻塞 SWP + 恢复 6 线程负载均衡
+
+**`73eea211e` 真机实测结果（SM8750 / HTP0，相对 #40 与 native）**
+
+- 四档 `bc = 256, 384, 512, 1024` 全部通过正确性门（clean、毒值、回退），`bc=64` 两个对象哈希与 #40 一致。
+- **P2 / P3 全档大幅提速**：最佳 `bc=512` 分别降到 **8,531 µs**（`0.587×` native，快 **41.3%**）和 **31,214 µs**（`0.569×` native，快 **43.1%**）；`bc=1024` 降幅约 20%。
+- **P1 / P4 呈明显剪刀差**：`bc=256` 分别快 12.6% / 16.5%，`bc=384` 快 6.1% / 5.2%，但 **`bc=512` 反慢 4.8% / 2.0%，`bc=1024` 反慢 16.3% / 12.2%**（P1 `68,700 → 79,901 µs`，P4 `112,971 → 126,742 µs`）。
+
+**线性回归定位两处根因（`ns/step = A + B × (64/bc)`，残差 < 2 ns）**
+
+1. **Pass 2 原地读写 `sp_tiles` 破坏了 LLVM 软件流水（SWP）**：
+   - P4 上按 `64/bc` 拟合：每行对固定开销 `B` 如预期从 **301 ns 骤降到 120 ns**（-60%，32 行打包 `exp_f32` 与 VTCM 减块生效），但内层每 `h` 步渐近开销 `A` 从 **58.3 ns 飙升到 77.7 ns**（**+19.3 ns/step**，P1 上 `77.2 → 88.5 ns/step`）。
+   - 原因：`CodeGenLLVM::AddAliasInfo` 按 `TensorVar` 分配 TBAA 节点。#40 中 Pass 2 读 `s_tiles`、写 `p_tiles`（TBAA 互不别名），LLVM `MachinePipeliner` 将 Pass 2 流水到 **17 包/步**；`73eea211e` 改成读写同一个 `sp_tiles` 且 `tile` 步长 2048 B / 4096 B 超出 HVX `s4_7Imm` 偏移范围，跨迭代和同迭代 `s.vstore(0) → s.vload(1)` 无法去别名，Pass 2 退化回约 30 包/步（+13 包 ≈ +19 ns/step）。P2/P3 因 `d=256` 受 HMX 制约把该回归掩盖了，P4（`d=64`）与 P1（`d=128`）在 `bc=512/1024`（每行对 8/16 步）暴露无遗。
+2. **`hxl.parallel(mt)` 破坏了 6 线程负载均衡**：
+   - #40 按 `mt × 16` 行对并行（不均衡 < 1%）；`73eea211e` 改成按 `mt` 个 32 行 tile 并行后，`P1 bc=1024`（`mt=21`，21 % 6 = 3）不均衡达 **+14.3%**，`P1 bc=512`（`mt=43`）达 **+11.6%**，`P4 bc=512`（`mt=57`）达 **+5.3%**，`P2/P3 bc=384/1024` 达 **+9.1%**。
+3. **测试断言 bug**：`test_kernels.py:758` 的 `"p_tiles" not in script` 因 `"p_tiles"` 是 `"sp_tiles"` 子串而误报（69 passed / 1 failed）。
+
+**本轮修复（仍只改 Python，`bc=64` 保持逐字节不变）**
+
+1. **每线程私有 1 行对暂存槽 `s_row`（`(ct, 64)` f16，6 线程合计仅 6–24 KB）**：
+   - 保留 `sp_tiles(3)` 全部 25% S/P VTCM 收益。
+   - Pass 1 变为 **只读 `sp_tiles` + `mask`、只写 `s_row`**（连续 128 B 步长，TBAA 与 `sp_tiles` 严格分离）；
+   - Pass 2 变为 **只读 `s_row`、只写 `sp_tiles`**（TBAA 严格分离，且内层 `for h` 活跃向量完全回到 #40 的 `m_pair` + `total[0..1]`，无额外寄存器压力），恢复 Pass 2 的 LLVM SWP。
+2. **扁平 4 B/行状态 + `hi.split(mt * 16)` 32 行分批 `exp_f32`**：
+   - `m_run` / `l_run` / `alpha` 保持每行 4 B（1-D `(rows,)`）。
+   - `softmax_streamed` 用 `hi.split(mt * 16)` 按行对均分给 6 个线程（全形态不均衡降至 < 1%–2%），每线程按最多 16 行对（32 行）分批：先逐行对完成 Pass 1 → 标量 `max` 更新 `m_new`（不调 `exp_f32`）→ Pass 2 → 写 `w_mnew`/`w_sums`，每批末尾仅调 **1 次向量 `hi.exp_f32`** 批量更新 32 行的 `m_run` / `alpha` / `l_run`（整批走 `vloadu`/`vstoreu`，尾批走标量读写，线程间按行区间完全不相交）。
+   - `accumulate` 恢复 `hxl.parallel(mt * 16)`，按行对标量读 `alpha` 后 splat 并外提到 `dvt` 循环外，消除 `accumulate` 负载不均。
+3. **修复 `test_kernels.py` 断言与补测**：
+   - 用词边界正则 `\bsp_tiles\b` / `\bs_tiles\b` / `\bp_tiles\b` / `\bs_row\b`；
+   - 新增 `test_flash_attn_streamed_split_batches_are_clean`（`mt=7`、`workers=1/6`，同时覆盖非 32 对齐 `row0` 的整批 `vloadu`/`vstoreu` 与尾批路径）；`layout()` 增加 `workers` 参数使单/多线程私有 VTCM 统计精确匹配。
+
+**下一步（构建机与真机验证）**
+
+1. 构建机跑全量单测与代码生成门禁：
+   - `python -m pytest -v tests/python/backend/hexagon/codegen`（确认 `test_qf_spills.py` 0 `qf32` 溢出，并可顺便用 `-print-after=pipeliner` 或反汇编核对 Pass 1 / Pass 2 主循环包数回到 ~8 + 17 包）；
+   - `python -m pytest -v tests/python/backend/hexagon/lite/test_kernels.py -k flash_attn`（确认 70/70 全绿，含新增的 `test_flash_attn_streamed_split_batches_are_clean`）。
+2. 默认 `bc=64` 核对 57 内核哈希不变（`8d3b0597…` / `274eadbb…`）。
+3. SM8750 重测 `bc = 256, 384, 512, 1024`（clean → 毒值 → 回退 → 3 轮中位数），重点观察 P1/P4 在 `bc=512`、`bc=1024` 是否消除 `73eea211e` 的回归并追平/超过 native。
+4. 若全部过关，在最佳 `bc` 上单变量消融 `-DTIRX_HEXAGON_BARRIER_NO_SYNCHT`。
+
 ## 0.16 #40 真机复测之后：打包 32 行状态、原地复用 `sp_tiles`、提前释放 DMA 槽位、批量 Q/Out DMA
 
 **#40 实测结论与瓶颈归因**

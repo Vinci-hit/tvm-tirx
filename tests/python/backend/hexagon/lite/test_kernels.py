@@ -735,12 +735,13 @@ def test_flash_attn_streamed_softmax_masks_keys_by_the_mask_bits():
 
 
 def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
-    """Streamed FA (bc >= 128) packs m_run / l_run / alpha 32 rows per vector, reuses
-    sp_tiles in place (3 stages) and releases K / V / mask DMA slots early."""
+    """Streamed FA (bc >= 128) keeps flat 4 B/row m_run / l_run / alpha, stages each row
+    pair through private s_row so sp_tiles (3 stages) has disjoint Pass 1/2 buffers, and
+    releases K / V / mask DMA slots early."""
     # P1..P4 at bc=512 and bc=1024: layout() matches traced VTCM and reduces query blocks.
     expected_blocks = {
         ("P1", 512): 12,
-        ("P1", 1024): 25,
+        ("P1", 1024): 26,
         ("P2", 512): 4,
         ("P2", 1024): 9,
         ("P3", 512): 4,
@@ -754,11 +755,33 @@ def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
         assert plan.blocks == want_blocks and plan.vtcm <= hxl.vtcm_budget(), (name, bc, plan)
         kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
         assert kernel.session.vtcm_bytes() == plan.vtcm, (name, bc)
+    # Per-worker s_row/scratch accounting also matches for workers=1.
+    plan1 = flash_attn.layout(64, 256, 64, bc=128, mask=True, heads=4, kv_heads=1, workers=1)
+    kern1 = flash_attn.make_ggml_kernel(64, 1, 4, 256, 64, bc=128, workers=1)
+    assert kern1.session.vtcm_bytes() == plan1.vtcm
     script = flash_attn.make_ggml_kernel(64, 1, 4, 256, 32, bc=128).func.script()
-    assert "sp_tiles" in script and "s_tiles" not in script and "p_tiles" not in script
-    assert "T.hvx.V_valign_VVI(" in script
+    assert re.search(r"\bsp_tiles\b", script)
+    assert not re.search(r"\bs_tiles\b", script)
+    assert not re.search(r"\bp_tiles\b", script)
+    assert re.search(r"\bs_row\b", script)
     # Q load (4 heads) and Out store (4 heads) are each batched into one dma_wait(0).
     assert script.count("T.hexagon.dma_wait(0)") == 2
+
+
+@pytest.mark.parametrize("workers", [1, 6])
+def test_flash_attn_streamed_split_batches_are_clean(workers):
+    """mt = 7 (112 row pairs across 6 workers: chunk = 19) exercises both full 16-pair
+    vloadu/vstoreu batches at unaligned row0 (38, 76, ...) and partial tail batches."""
+    hs, nh, g, kv, nb, bc = 64, 1, 4, 256, 56, 128
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc, workers=workers)
+    heads_kw = dict(heads=nh * g, kv_heads=nh, kv_head_rows=2 * kv)
+    data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
+    mask = flash_attn.ggml_mask(nb, kv, blocks=4, seed=2)
+    mask[4:12, :bc] = -np.inf
+    assert np.isfinite(mask).any(axis=1).all()
+    data["Mask"] = mask
+    ref = functools.partial(flash_attn.reference, scale=hs**-0.5, **heads_kw)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
 def test_flash_attn_reference_checks_the_kv_head_rows():
