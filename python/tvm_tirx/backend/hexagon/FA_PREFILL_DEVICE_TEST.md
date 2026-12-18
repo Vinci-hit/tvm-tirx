@@ -48,6 +48,98 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.18 调优报告（R5）之后：修 workers≠6；跳过整块被 mask 的 32×32 块；GQA 改成 token-major；mask 在扫描时预处理
+
+**R5 结论**（本地，tvm-tirx `c9560f7`，3 轮中位数，ms，native / TIRx）：
+
+- P1 63.445 / 67.017（0.947×，输）
+- P2 14.443 / 9.292
+- P3 54.486 / 34.120
+- P4 107.347 / 104.666
+
+**P1 差在哪**（云端读源码和建模的结论，不是实测）：
+
+- native 按「KV 块 × 32 行 tile」记一张 `tile_mask`。整块是 -inf 的 32×32 块，QK 不算，O 更新走跳过的版本，softmax 也跳过对应的 64 列。
+- native 的 GQA 是 token-major 叠行：一个 32 行 tile 是 32/G 个位置。在 test-backend-ops 的 mask 下，约 6% 的块整块被 mask。
+- TIRx 按 head 叠行，而且一块都不跳。
+- 按实际算的量折算，P1 两边的算力持平：native 4.07 TFLOPS，TIRx 4.10 TFLOPS。
+
+**这一轮的两个 PR**
+
+1. PR #41（已合，main `4c1067d`）修 `workers != 6` 的 bug。
+   - 原因：`tirx.parallel_launch` 下发时 `num_task = 0`，所以不管 `hxl.device_entry(workers=W)` 写的是几，runtime 都起满 6 个任务。
+   - W=2：6 份私有 VTCM 超出预算，runtime 的检查直接中止。这就是 R6 的崩溃。
+   - W=4：第 5、6 个任务分不到迭代，worker id 没有写，读到的是垃圾。R1 的数值 FAIL 很可能就是它。
+   - 现在 W>1 的 team 会把 `num_task` 设成 W。
+   - **所有 team 内核的 `.o` 都变了**：`bc=64` 的两个哈希不再是 `8d3b0597…` / `274eadbb…`。新的对照哈希请在本地算一次，记下来。
+2. PR #42（本轮）有五处改动：
+   - HMX 新增 `hmx_push_masked(out, act, wt, scales, nr, nc, nd, flags, mode)`。每个行 tile 有一行 halfword 标志，每个列 tile 占一个。`S = Q Kᵀ` 用 `SKIP_COLUMNS`，没标的块不算；`P V` 用 `SKIP_DOTS`，只累加标了的块。runtime shim（`tirx_hexagon_hmx.c` / `.h`）改了，**skel 必须重编**。
+   - stage 0 加了 `scan_mask`：每个 KV 块、每个行 tile 扫一遍 mask，记下哪些 32 列的块里有 key 被保留。对应 llama.cpp 的 `fa_scan_mask_strip_hvx`。
+   - `INTERLEAVE_HEADS`：G>1 时叠行改成 token-major，第 `i*G+g` 行是 head g 的位置 i。Q 和 Out 的 DMA 按步长 G 拷。
+   - `PREPARE_MASK`：G 整除 32 时（P1 的 G=4、P4 的 G=8），扫描时顺手把 mask 写回成 `mask * log2e`，被 mask 的写 -32768，两半也交错好。这样 Pass 1 只做一次加法。P2/P3 的 G=6，不做预处理。
+   - softmax 还是走完所有有 key 的 64 列。在列循环外面加任何分支（按行 tile 限定列范围，或者整个行 tile 跳过），LLVM 都会在 Pass 2 里把 exp2 的常量溢出到栈上：P4 bc=2048 从 14 包变成 16–17 包。所以这一版不跳 softmax。
+
+**云端数字**（v79 汇编和模型估计，不是实测）：
+
+| 配置 | Pass 1 + Pass 2（包 / 128 个分数） | 扫描（包 / 128 个分数） | 整块被 mask 的 32×32 块（test-backend-ops mask） | 同上（causal mask） |
+|---|---|---|---|---|
+| P1 bc1024 budget=7567488 | main 7 + 15 → 5 + 14 | 约 1.2 | 5.8%（head-major 只有 2.9%） | 49.5% |
+| P2 bc512 | 7 + 14 → 7 + 14 | 约 0.3 | 5.7% | 5.9% |
+| P3 bc512 | 同 P2 | 约 0.3 | 5.5% | 1.5% |
+| P4 bc2048 | 7 + 15 → 5 + 14 | 约 0.6 | 6.2% | 49.6% |
+
+- 分块和 R5 一样：P1 q_rows 142、29 块；P2/P3 4 块；P4 86 块。VTCM 多了一份标志，大小是 3 × 128 B × 行 tile 数（P1 多 6.9 KB）。
+- 这四个配置都是 0 个 qf spill。按 `test_qf_spills.py` 的计法：P1 的 110 个向量 spill 里 qf 是 0 个，P4 是 196/0，P2/P3 是 52/0。
+- `SKIP_MASKED_TILES = False` 且 `INTERLEAVE_HEADS = False` 时，机器码和 main `4c1067d` 一样：汇编除了调试行号，逐行相同。
+- 不预告加速比，以真机为准。
+
+**本地步骤**
+
+1. 切到 main（要含 #42 的合并提交）。**重编 tvm-tirx 的 C++**：新 op `tirx.hexagon.hmx_push_masked` 和 #41 的 codegen 改动都在 C++ 里。**重编 skel**：shim 改了。
+2. 跑门禁。括号里是云端的结果：
+   - `python -m pytest tests/python/backend/hexagon/codegen`（21 passed、3 skipped）
+   - `python -m pytest tests/python/backend/hexagon/runtime`（14 passed）
+   - `python -m pytest tests/python/backend/hexagon/harness/test_hmx.py`（19 passed）
+   - `python -m pytest tests/python/backend/hexagon/lite/test_kernels.py -k flash_attn`（80 passed，约 15 分钟）
+3. 照第 2 节编默认的 57 个内核（bc=64），记下两个 `.o` 的新哈希。
+4. 编 R5 的配置，都是 workers 6：
+   - P1：`make_ggml_kernel(128, 8, 4, 4096, 4096, bc=1024, budget=7567488, workers=6)`
+   - P2 / P3：`bc=512`
+   - P4：`bc=2048`
+
+   在调用 `make_ggml_kernel` 之前设好模块开关，每个变体各编一套 `.o` 和 skel：
+
+   ```python
+   VARIANTS = {
+       "A": {},                                    # 默认：跳块 + token-major + 预处理
+       "B": {"PREPARE_MASK": False},               # 只去掉预处理
+       "C": {"SKIP_MASKED_TILES": False},          # 只留 token-major
+       "D": {"SKIP_MASKED_TILES": False, "INTERLEAVE_HEADS": False},  # 机器码 = main 4c1067d
+   }
+   for key, value in VARIANTS[variant].items():
+       setattr(flash_attn, key, value)
+   ```
+
+   A 和 D 跑全部 4 个形状，B 和 C 只跑 P1、P4。每个变体先过 clean → 毒值 → 回退，过了再测 perf。
+5. perf：每个变体跑 3 轮，和 native 交替，取中位数。赢的标准还是 max(TIRx) < min(native)。
+6. causal 对照，用一个本地补丁，不进仓库。test-backend-ops 的 FA 用的是随机块 mask。在 `tests/test-backend-ops.cpp` 的 `init_tensor_kq_mask` 里，`ggml_fp32_to_fp16_row(...)` 那一行的前面加上：
+
+   ```cpp
+   if (getenv("TIRX_FA_CAUSAL")) {  // FA_PREFILL_DEVICE_TEST.md 0.18: causal, queries = last ne1 positions
+       for (size_t i = 0; i < data_f32.size(); i++) {
+           const int64_t i0 = i % ne0, i1 = (i / ne0) % ne1;
+           data_f32[i] = i0 <= i1 + (ne0 - ne1) ? dis(gen) : -INFINITY;
+       }
+   }
+   ```
+
+   设 `TIRX_FA_CAUSAL=1`，跑 A 和 D 的 P1、P4，正确性和 perf 都要，同样和 native 比。native 还会跳过整个被 mask 的 KV 块和 softmax 的列，而 TIRx 这一版只跳 HMX 的块，所以 causal 下差距预计会变大。这组数字是下一步（按整个 KV 块裁剪）的依据。
+7. 带回来：
+   - 门禁的通过数，以及 bc=64 的两个新哈希。
+   - 每个形状 × 变体：clean / 毒值 / 回退的结果，3 轮的时间和中位数，同一轮 native 的中位数。
+   - causal 下 P1 / P4 的 A、D 和 native。
+   - 有 FAIL 的话：带回那一组的 `.o` 哈希、日志和误差，本地不改代码。
+
 ## 0.17 `73eea211e` 真机复测归因与修复：消除 Pass 2 `sp_tiles` 别名阻塞 SWP + 恢复 6 线程负载均衡
 
 **`73eea211e` 真机实测结果（SM8750 / HTP0，相对 #40 与 native）**

@@ -34,8 +34,7 @@ RUNTIME = ROOT / "src" / "backend" / "hexagon" / "runtime"
 CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 
 
-@pytest.fixture(scope="module")
-def driver(tmp_path_factory):
+def build_driver(tmp_path_factory, *defines):
     if CC is None:
         pytest.skip("no C compiler")
     out = tmp_path_factory.mktemp("shims") / "shim_test"
@@ -47,6 +46,7 @@ def driver(tmp_path_factory):
             "-Wall",
             "-Werror",
             "-pthread",
+            *defines,
             f"-I{RUNTIME}",
             str(Path(__file__).with_name("shim_test_main.c")),
             str(RUNTIME / "tirx_hexagon_parallel.c"),
@@ -60,12 +60,31 @@ def driver(tmp_path_factory):
     return out
 
 
+@pytest.fixture(scope="module")
+def driver(tmp_path_factory):
+    return build_driver(tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
+def trace_driver(tmp_path_factory):
+    """The shims with the HMX job body issuing to a trace instead of HMX instructions."""
+    return build_driver(tmp_path_factory, "-DTIRX_HEXAGON_HMX_TRACE")
+
+
 def run(driver, mode="all"):
     return subprocess.run([str(driver), mode], capture_output=True, text=True, timeout=120)
 
 
 def test_barrier_launch_pool_and_vtcm_layout(driver):
     proc = run(driver)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "OK"
+
+
+def test_masked_hmx_jobs_issue_only_the_flagged_tiles(trace_driver):
+    """SKIP_COLUMNS stores only flagged output tiles; SKIP_DOTS deep-loads the runs of
+    flagged dot tiles (at most 32 tile pairs a load) and stores every output tile."""
+    proc = run(trace_driver, "hmx_trace")
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "OK"
 
@@ -78,6 +97,8 @@ def test_barrier_launch_pool_and_vtcm_layout(driver):
         ("vtcm_workers_overflow", "6 workers need 4096 bytes, 2048 bound"),
         ("hmx_unbound", "built without TIRX_HEXAGON_HMX_ASM"),
         ("hmx_pop_empty", "hmx_pop with no outstanding job"),
+        ("hmx_masked_mode", "masked job mode 2"),
+        ("hmx_masked_too_many", "65 flagged tiles a row, at most 64"),
         ("hmx_overflow", "more than 16 jobs outstanding"),
     ],
 )
@@ -156,6 +177,7 @@ def hexagon_disassembly(tmp_path, source, function):
     [
         # the job goes to the HMX thread through the bound submit function
         ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push", "callr"),
+        ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_masked", "callr"),
         # a worker arrives at the barrier with an LL/SC add
         ("tirx_hexagon_parallel.c", "TVMBackendParallelBarrier", "memw_locked"),
     ],

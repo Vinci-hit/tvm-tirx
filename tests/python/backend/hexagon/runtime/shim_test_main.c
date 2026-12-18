@@ -99,8 +99,109 @@ static void fake_wait(void* queue) {
   ++n_waited;
 }
 
+#ifdef TIRX_HEXAGON_HMX_TRACE
+/* What the jobs issue, in order: 'b' bias, 'c' clear, 'd' a deep load of n tile pairs
+ * of act (a) and wt (b), 's' a store to a.  Built with -DTIRX_HEXAGON_HMX_TRACE. */
+#define MAX_TRACE 256
+static char trace_op[MAX_TRACE];
+static const void* trace_a[MAX_TRACE];
+static const void* trace_b[MAX_TRACE];
+static uint32_t trace_n[MAX_TRACE];
+static int n_trace = 0;
+void tirx_hexagon_hmx_trace(char op, const void* a, const void* b, uint32_t n) {
+  CHECK(n_trace < MAX_TRACE);
+  trace_op[n_trace] = op;
+  trace_a[n_trace] = a;
+  trace_b[n_trace] = b;
+  trace_n[n_trace] = n;
+  ++n_trace;
+}
+
+#define T 1024 /* halfwords per tile */
+static uint16_t act[40 * T], wt[3 * 40 * T], out[8 * T], scales[128];
+static int at = 0; /* next trace entry to check */
+static void expect(char op, const void* a, const void* b, uint32_t n) {
+  CHECK(at < n_trace);
+  if (trace_op[at] != op || trace_a[at] != a || trace_b[at] != b || trace_n[at] != n) {
+    fprintf(stderr, "trace %d: got %c %p %p %u, want %c %p %p %u\n", at, trace_op[at], trace_a[at],
+            trace_b[at], (unsigned)trace_n[at], op, a, b, (unsigned)n);
+    exit(1);
+  }
+  ++at;
+}
+
+static int hmx_trace(void) {
+  uint16_t flags[2][TIRX_HEXAGON_HMX_FLAGS_PER_ROW];
+  /* Unmasked: every tile. */
+  tirx_hexagon_hmx_push(out, act, wt, scales, 1, 1, 1);
+  expect('b', scales, NULL, 0);
+  expect('c', NULL, NULL, 0);
+  expect('d', act, wt, 1);
+  expect('s', out, NULL, 0);
+  /* SKIP_COLUMNS, 2 x 3 output tiles over 2 dot tiles: row 0 computes columns 0 and 2,
+   * row 1 nothing; the tiles left out are not stored at all. */
+  memset(flags, 0, sizeof(flags));
+  flags[0][0] = flags[0][2] = 1;
+  flags[1][3] = 1; /* past n_col_tiles: never read */
+  tirx_hexagon_hmx_push_masked(out, act, wt, scales, 2, 3, 2, &flags[0][0],
+                               TIRX_HEXAGON_HMX_SKIP_COLUMNS);
+  expect('b', scales, NULL, 0);
+  expect('c', NULL, NULL, 0);
+  expect('d', act, wt, 2);
+  expect('s', out, NULL, 0);
+  expect('c', NULL, NULL, 0);
+  expect('d', act, wt + 2 * 2 * T, 2);
+  expect('s', out + 2 * T, NULL, 0);
+  /* SKIP_DOTS, 2 x 2 output tiles over 5 dot tiles: row 0 sums the runs {0, 1} and {3};
+   * row 1 has none and stores (bias) tiles. */
+  memset(flags, 0, sizeof(flags));
+  flags[0][0] = flags[0][1] = flags[0][3] = 7;
+  tirx_hexagon_hmx_push_masked(out, act, wt, scales, 2, 2, 5, &flags[0][0],
+                               TIRX_HEXAGON_HMX_SKIP_DOTS);
+  expect('b', scales, NULL, 0);
+  for (int c = 0; c < 2; ++c) {
+    expect('c', NULL, NULL, 0);
+    expect('d', act, wt + c * 5 * T, 2);
+    expect('d', act + 3 * T, wt + c * 5 * T + 3 * T, 1);
+    expect('s', out + c * T, NULL, 0);
+  }
+  for (int c = 0; c < 2; ++c) {
+    expect('c', NULL, NULL, 0);
+    expect('s', out + (2 + c) * T, NULL, 0);
+  }
+  /* A run of 40 dot tiles: deep loads of 32 and 8 tile pairs. */
+  for (int k = 0; k < 40; ++k) flags[0][k] = 1;
+  tirx_hexagon_hmx_push_masked(out, act, wt, scales, 1, 1, 40, &flags[0][0],
+                               TIRX_HEXAGON_HMX_SKIP_DOTS);
+  expect('b', scales, NULL, 0);
+  expect('c', NULL, NULL, 0);
+  expect('d', act, wt, 32);
+  expect('d', act + 32 * T, wt + 32 * T, 8);
+  expect('s', out, NULL, 0);
+  CHECK(at == n_trace);
+  for (int i = 0; i < 4; ++i) tirx_hexagon_hmx_pop();
+  printf("OK\n");
+  return 0;
+}
+#undef T
+#endif
+
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "all";
+#ifdef TIRX_HEXAGON_HMX_TRACE
+  if (strcmp(mode, "hmx_trace") == 0) return hmx_trace();
+#endif
+  if (strcmp(mode, "hmx_masked_mode") == 0) {
+    tirx_hexagon_hmx_bind(fake_submit, fake_wait, &n_submitted);
+    tirx_hexagon_hmx_push_masked(NULL, NULL, NULL, NULL, 1, 1, 1, NULL, 2);
+    return 0;
+  }
+  if (strcmp(mode, "hmx_masked_too_many") == 0) {
+    tirx_hexagon_hmx_bind(fake_submit, fake_wait, &n_submitted);
+    tirx_hexagon_hmx_push_masked(NULL, NULL, NULL, NULL, 1, 65, 1, NULL,
+                                 TIRX_HEXAGON_HMX_SKIP_COLUMNS);
+    return 0;
+  }
   if (strcmp(mode, "hmx_unbound") == 0) {
     tirx_hexagon_hmx_push(NULL, NULL, NULL, NULL, 1, 1, 1);
     return 0;
@@ -168,6 +269,16 @@ int main(int argc, char** argv) {
   }
   for (int i = 0; i < 3; ++i) tirx_hexagon_hmx_pop();
   CHECK(n_waited == 3);
+  /* A masked job carries its flags and mode to the HMX thread; a plain one none. */
+  uint16_t flags[TIRX_HEXAGON_HMX_FLAGS_PER_ROW] = {1};
+  tirx_hexagon_hmx_push_masked(&tiles[0], NULL, NULL, NULL, 1, 2, 64, flags,
+                               TIRX_HEXAGON_HMX_SKIP_DOTS);
+  tirx_hexagon_hmx_push(&tiles[1], NULL, NULL, NULL, 1, 1, 1);
+  CHECK(n_submitted == 5);
+  CHECK(submitted[3]->flags == flags && submitted[3]->mode == TIRX_HEXAGON_HMX_SKIP_DOTS);
+  CHECK(submitted[3]->n_dot_tiles == 64 && submitted[4]->flags == NULL);
+  tirx_hexagon_hmx_pop();
+  tirx_hexagon_hmx_pop();
   tirx_hexagon_hmx_bind(NULL, NULL, NULL);
   printf("OK\n");
   return 0;

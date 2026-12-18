@@ -39,6 +39,7 @@ class HexagonNamespace:
     dma_wait = staticmethod(_auto_emit_void_call(_hexagon_op.dma_wait))
     scatter_release = staticmethod(_auto_emit_void_call(_hexagon_op.scatter_release))
     hmx_push = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_push))
+    hmx_push_masked = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_push_masked))
     hmx_pop = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_pop))
 
     def __getattr__(self, name: str):

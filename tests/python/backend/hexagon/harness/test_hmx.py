@@ -285,3 +285,123 @@ def test_hmx_lowers_to_the_runtime_shim(monkeypatch):
     assert "call void @tirx_hexagon_hmx_push(ptr" in ll
     assert "i32 2, i32 2, i32 3)" in ll
     assert "call void @tirx_hexagon_hmx_pop()" in ll
+
+
+# -- Masked jobs (hmx_push_masked) ----------------------------------------------------
+#
+# llama.cpp's tile_cmask: per row tile, 64 halfword flags pick the output column tiles
+# (SKIP_COLUMNS: the others are not written) or the dot tiles (SKIP_DOTS: the others are
+# not read) of the job.
+
+MR, MC, MD = 2, 3, 4
+MA = RNG.standard_normal((MR * 32, MD * 32)).astype(np.float16)
+MW = RNG.standard_normal((MD * 32, MC * 32)).astype(np.float16)
+SENTINEL = np.float16(7.0)
+FLAGS = {
+    hmx.SKIP_COLUMNS: [[1, 0, 1], [0, 0, 0]],  # row 1 computes nothing
+    hmx.SKIP_DOTS: [[1, 1, 0, 1], [0, 0, 0, 0]],  # row 1 sums nothing: zero tiles
+}
+
+
+def make_masked_matmul(mode, *, nan_in_skipped=False, write_tile=None):
+    """``write_tile``: a tile of ``VA`` that the kernel overwrites while the job is out."""
+    a_elems, w_elems, o_elems = MR * MD * TILE_ELEMS, MC * MD * TILE_ELEMS, MR * MC * TILE_ELEMS
+    rewrite, at = write_tile is not None, (write_tile or 0) * TILE_ELEMS
+
+    # fmt: off
+    @T.function
+    def masked(AT: T.Tensor((a_elems,), "float16"),
+               WT: T.Tensor((w_elems,), "float16"),
+               S: T.Tensor((128,), "float16"),
+               F: T.Tensor((MR * 64,), "uint16"),
+               OT: T.Tensor((o_elems,), "float16")):
+        VA = T.alloc_tensor(ty_args=[T.Tensor((a_elems,), "float16", scope=VTCM)])
+        VW = T.alloc_tensor(ty_args=[T.Tensor((w_elems,), "float16", scope=VTCM)])
+        VS = T.alloc_tensor(ty_args=[T.Tensor((128,), "float16", scope=VTCM)])
+        VF = T.alloc_tensor(ty_args=[T.Tensor((MR * 64,), "uint16", scope=VTCM)])
+        VO = T.alloc_tensor(ty_args=[T.Tensor((o_elems,), "float16", scope=VTCM)])
+        T.hexagon.dma_push(T.address_of(VA[0]), T.address_of(AT[0]), 0, 0, a_elems * 2, 1)
+        T.hexagon.dma_push(T.address_of(VW[0]), T.address_of(WT[0]), 0, 0, w_elems * 2, 1)
+        T.hexagon.dma_push(T.address_of(VS[0]), T.address_of(S[0]), 0, 0, 256, 1)
+        T.hexagon.dma_push(T.address_of(VF[0]), T.address_of(F[0]), 0, 0, MR * 128, 1)
+        T.hexagon.dma_push(T.address_of(VO[0]), T.address_of(OT[0]), 0, 0, o_elems * 2, 1)
+        T.hexagon.dma_flush()
+        T.hexagon.hmx_push_masked(T.address_of(VO[0]), T.address_of(VA[0]), T.address_of(VW[0]),
+                                  T.address_of(VS[0]), MR, MC, MD, T.address_of(VF[0]), mode)
+        if rewrite:
+            T.hexagon.dma_push(T.address_of(VA[at]), T.address_of(AT[at]), 0, 0, 2048, 1)
+            T.hexagon.dma_pop()
+        T.hexagon.hmx_pop()
+        T.hexagon.dma_push(T.address_of(OT[0]), T.address_of(VO[0]), 0, 0, o_elems * 2, 1)
+        T.hexagon.dma_pop()
+    # fmt: on
+
+    flags = np.zeros((MR, 64), np.uint16)
+    for r, row in enumerate(FLAGS[mode]):
+        flags[r, : len(row)] = row
+    a_tiles = hmx.tiles_from_matrix(MA).reshape(MR, MD, TILE_ELEMS).copy()
+    if nan_in_skipped:  # what HMX never reads may hold anything
+        a_tiles[flags[:, :MD] == 0] = np.float16(np.nan)
+    data = {
+        "AT": a_tiles.reshape(-1),
+        "WT": hmx.tiles_from_matrix(MW, transpose=True).reshape(-1),
+        "S": hmx.column_scales().view(np.float16),
+        "F": flags.reshape(-1),
+        "OT": np.full(MR * MC * TILE_ELEMS, SENTINEL, np.float16),
+    }
+    return masked, data
+
+
+def masked_reference(mode):
+    a, w = MA.astype(np.float32), MW.astype(np.float32)
+    out = np.full((MR * 32, MC * 32), SENTINEL, np.float32)
+    for r in range(MR):
+        rows = slice(32 * r, 32 * r + 32)
+        if mode == hmx.SKIP_COLUMNS:
+            for c, flag in enumerate(FLAGS[mode][r]):
+                if flag:
+                    cols = slice(32 * c, 32 * c + 32)
+                    out[rows, cols] = a[rows] @ w[:, cols]
+        else:
+            keep = [k for k, flag in enumerate(FLAGS[mode][r]) if flag]
+            dots = np.concatenate([np.arange(32 * k, 32 * k + 32) for k in keep] or [[]])
+            dots = dots.astype(int)
+            out[rows] = a[rows][:, dots] @ w[dots] if keep else 0.0
+    return {"OT": hmx.tiles_from_matrix(out.astype(np.float16)).reshape(-1)}
+
+
+@pytest.mark.parametrize("mode", [hmx.SKIP_COLUMNS, hmx.SKIP_DOTS])
+def test_masked_job_computes_only_the_flagged_tiles(mode):
+    kernel, data = make_masked_matmul(mode, nan_in_skipped=mode == hmx.SKIP_DOTS)
+    report = harness.check(kernel, data, lambda **_: masked_reference(mode), rtol=2e-3, atol=2e-2)
+    assert report.verdict == "clean", report.format()
+
+
+def test_masked_job_reads_only_the_flagged_tiles():
+    # Act tile (row 0, dot 2) is not read in SKIP_DOTS mode: rewriting it while the job
+    # is out is no race.  Tile (row 0, dot 1) is read: rewriting it is one.
+    kernel, data = make_masked_matmul(hmx.SKIP_DOTS, write_tile=2)
+    report = harness.check(
+        kernel, data, lambda **_: masked_reference(hmx.SKIP_DOTS), rtol=2e-3, atol=2e-2
+    )
+    assert report.verdict == "clean", report.format()
+    kernel, data = make_masked_matmul(hmx.SKIP_DOTS, write_tile=1)
+    report = harness.check(
+        kernel, data, lambda **_: masked_reference(hmx.SKIP_DOTS), rtol=2e-3, atol=2e-2
+    )
+    assert kinds(report) == {"read_write"}, report.format()
+
+
+def test_masked_compute_skips_dot_tiles_whatever_they_hold():
+    a_t = hmx.tiles_from_matrix(MA).reshape(MR, MD, TILE_ELEMS).copy()
+    a_t[:, 2] = np.float16(np.inf)
+    flags = np.zeros((MR, 64), np.uint16)
+    flags[:, [0, 1, 3]] = 1
+    w_t = hmx.tiles_from_matrix(MW, transpose=True)
+    out = hmx.compute(
+        a_t.tobytes(), w_t.tobytes(), hmx.column_scales(), MR, MC, MD, flags, hmx.SKIP_DOTS
+    )
+    keep = np.r_[0:64, 96:128]
+    want = MA.astype(np.float32)[:, keep] @ MW.astype(np.float32)[keep]
+    got = hmx.matrix_from_tiles(out, MR, MC).astype(np.float32)
+    np.testing.assert_allclose(got, want, rtol=2e-3, atol=2e-2)

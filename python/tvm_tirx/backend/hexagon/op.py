@@ -19,7 +19,8 @@
 See :mod:`tvm_tirx.backend.hexagon.dma` for the semantics and event model of the DMA
 queue.  ``scatter_release(addr)`` waits for the calling thread's outstanding HVX scatters
 (``T.hvx.vscatter_*``) to VTCM, so later vector loads see their data.  ``hmx_push`` /
-``hmx_pop`` queue fp16 tile matmuls on the HMX unit; see :mod:`tvm_tirx.backend.hexagon.hmx`.
+``hmx_push_masked`` / ``hmx_pop`` queue fp16 tile matmuls on the HMX unit; see
+:mod:`tvm_tirx.backend.hexagon.hmx`.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ dma_flush = _make_op_api(Op.get("tirx.hexagon.dma_flush"), __name__)
 dma_wait = _make_op_api(Op.get("tirx.hexagon.dma_wait"), __name__)
 scatter_release = _make_op_api(Op.get("tirx.hexagon.scatter_release"), __name__)
 hmx_push = _make_op_api(Op.get("tirx.hexagon.hmx_push"), __name__)
+hmx_push_masked = _make_op_api(Op.get("tirx.hexagon.hmx_push_masked"), __name__)
 hmx_pop = _make_op_api(Op.get("tirx.hexagon.hmx_pop"), __name__)
 
 __all__ = [
@@ -42,5 +44,6 @@ __all__ = [
     "dma_wait",
     "hmx_pop",
     "hmx_push",
+    "hmx_push_masked",
     "scatter_release",
 ]

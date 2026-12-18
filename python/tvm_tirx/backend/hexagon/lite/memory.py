@@ -44,11 +44,12 @@ family, the counterpart of tirx-lite's ``smem_pool`` / ``tile[stage]`` /
     data's shape decides (a row repeated or shifted inside VTCM).  All 128
     bytes move, so a store past a row's data needs room in the row.
 
-``hxl.rows(t, r0, n, cols=(c0, w))``
+``hxl.rows(t, r0, n, cols=(c0, w), step=1)``
     ``n`` rows of a 2-D view of a DDR or VTCM tensor.  ``hxl.dma(dst, src)``
     turns two row views into one ``T.hexagon.dma_push`` whose strides, row size
     and row count all come from the shapes, so they cannot disagree.  ``n`` and
     ``w`` may be run-time values (the last, short block of a tensor).
+    ``step`` takes every ``step``-th row (rows of interleaved groups).
 
 ``buf.vgather(*idx, region, offsets)``
     One ``vgather`` into the vector at ``idx``: lane ``i`` gets the element
@@ -476,7 +477,8 @@ class Rows:
     n: object
     c0: object
     width: object  # elements per row moved: an int, or an expression (a last, short block)
-    pitch: int  # elements between two rows of the tensor
+    pitch: int  # elements between two rows of the view (``step`` rows of the tensor)
+    step: int = 1  # rows of the tensor from one row of the view to the next
 
     @property
     def dtype(self) -> str:
@@ -500,7 +502,7 @@ class Rows:
         """Bytes of the tensor's last two axes: no view of them spans more."""
         shape = _shape_of(self.tensor)
         count = shape[-2] if len(shape) > 1 else 1
-        return count * self.pitch_bytes
+        return count * (self.pitch // self.step) * _itemsize(self.dtype)
 
     @property
     def scope(self) -> str:
@@ -509,7 +511,7 @@ class Rows:
     def ptr(self):
         rank = len(_shape_of(self.tensor))
         if rank == 1:
-            return T.address_of(self.tensor[self.r0 * self.pitch + self.c0])
+            return T.address_of(self.tensor[self.r0 * (self.pitch // self.step) + self.c0])
         return T.address_of(self.tensor[(*self.lead, self.r0, self.c0)])
 
     def take(self, first, n, cols=None) -> Rows:
@@ -530,16 +532,20 @@ class Rows:
                 raise ValueError(
                     f"{what} {_const(start)}..{last} are not inside a view of {_const(have)}"
                 )
-        return replace(self, r0=self.r0 + first, n=n, c0=self.c0 + c0, width=width)
+        return replace(self, r0=self.r0 + first * self.step, n=n, c0=self.c0 + c0, width=width)
 
 
-def rows(t, r0=0, n=1, *, cols=None):
+def rows(t, r0=0, n=1, *, cols=None, step=1):
     """``n`` rows starting at row ``r0`` of tensor or VTCM view ``t``.
 
     ``t`` is seen as a matrix over its last two axes.  A 1-D tensor, or a view
     with only one axis left (``buf[stage][row]``), is a single row.
     ``cols=(c0, width)`` takes a column range of each row instead of all of it.
+    ``step`` takes rows ``r0, r0 + step, r0 + 2 * step, ...``: one of ``step``
+    interleaved groups of rows (a DMA descriptor's row pitch is ``step`` rows).
     """
+    if not isinstance(step, int) or step < 1:
+        raise ValueError(f"step={step!r} must be a positive int")
     if isinstance(t, VBuf):
         tensor, lead, left = t.tensor, tuple(t.prefix), len(t.shape)
     else:
@@ -566,7 +572,9 @@ def rows(t, r0=0, n=1, *, cols=None):
             raise ValueError(
                 f"columns {first}..{first + width - 1} are not inside a row of {pitch}"
             )
-    return Rows(tensor, lead, r0, n, c0, width, pitch)
+    if step > 1 and left == 1:
+        raise ValueError("a single row has no other rows to step to")
+    return Rows(tensor, lead, r0, n, c0, width, pitch * step, step)
 
 
 #: The UDMA descriptor's row count field is 16 bits (llama.cpp dma_queue).

@@ -56,6 +56,22 @@ namespace hexagon {
 TVM_TIRX_DLL const Op& hmx_push_op();
 
 /*!
+ * \brief Queue an hmx_push job with some tiles left out, and return at once.
+ *
+ * llama.cpp's tile_cmask (flash-attn-ops.c): the 32x32 blocks of an attention mask
+ * that are all -inf need neither S = Q K^T nor their share of P V.
+ *
+ * Arguments 0..6 as for hmx_push, then:
+ * - args[7]: flags, 128 bytes per row tile in VTCM: 64 uint16, halfword k of row
+ *   tile r nonzero when tile k of that row takes part.
+ * - args[8]: mode. 0 (skip columns): out[r][k] is computed for a nonzero flag and
+ *   left unwritten otherwise (n_col_tiles <= 64). 1 (skip dots): row r sums only
+ *   the dot tiles k with nonzero flags, and a row with none stores fp16(bias)
+ *   (n_dot_tiles <= 64).
+ */
+TVM_TIRX_DLL const Op& hmx_push_masked_op();
+
+/*!
  * \brief Wait for the oldest outstanding HMX job and remove it.
  */
 TVM_TIRX_DLL const Op& hmx_pop_op();

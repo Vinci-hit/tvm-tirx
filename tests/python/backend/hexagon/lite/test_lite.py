@@ -133,6 +133,30 @@ def test_dma_rejects_mismatched_rows():
             hxl.dma(hxl.rows(buf, 0, 4), hxl.rows(X, 0, 4))
 
 
+def test_rows_with_a_step_interleave_groups():
+    """``hxl.rows(..., step=G)``: every G-th row, one DMA descriptor with a G-row pitch.
+    Two groups of 3 rows go to the even and the odd rows of a buffer and back out."""
+
+    seen = {}
+
+    @hxl.kernel()
+    def interleave(X: hxl.Tensor((6, 32), F32), Y: hxl.Tensor((6, 32), F32)):
+        hxl.device_entry(workers=1)
+        buf = hxl.vtcm((6, 32), F32)
+        hi.copy_all([(hxl.rows(buf, g, 3, step=2), hxl.rows(X, 3 * g, 3)) for g in (0, 1)])
+        hi.copy(hxl.rows(Y, 0, 6), hxl.rows(buf, 0, 6))
+        seen["view"] = hxl.rows(X, 1, 2, step=2)
+        with pytest.raises(ValueError, match="positive int"):
+            hxl.rows(X, 0, 2, step=0)
+
+    x = np.arange(6 * 32, dtype=np.float32).reshape(6, 32)
+    want = x[[0, 3, 1, 4, 2, 5]]
+    report = interleave.check({"X": x, "Y": np.zeros_like(x)}, lambda **_: {"Y": want})
+    assert report.verdict == "clean", report.format()
+    view = seen["view"]  # rows 1 and 3 of X: a pitch of two rows; its second row is row 3
+    assert (view.pitch, view.step, view.take(1, 1).r0) == (64, 2, 3)
+
+
 def test_vector_access_must_be_aligned():
     with pytest.raises(ValueError, match="multiple of 32"):
 
