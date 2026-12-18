@@ -23,9 +23,10 @@ such spills to IEEE, but it also writes over live vectors (``test_machine_verifi
 
 The softmax used to hold all ``bc / 32`` column vectors of a row pair at once: at ``bc = 512``
 LLVM spilled 164-168 qf32 vectors, and some of those builds gave +-inf on the phone.  A longer
-row now streams over its columns (``flash_attn.ROW_TILES_IN_REGISTERS``) in loops that LLVM
-neither unrolls nor software pipelines.  ``bc = 64`` keeps the code that ran on the phone,
-with 10-28 qf spills from the pipelined loop over row pairs.
+row now streams over its columns (``flash_attn.ROW_TILES_IN_REGISTERS``) in fp16, in loops that
+LLVM software-pipelines but does not unroll; the rows' qf32 sums stay in registers from step to
+step.  ``bc = 64`` keeps the code that ran on the phone, with 10-28 qf spills from the
+pipelined loop over row pairs.
 
 The count reads the machine code after register allocation, printed after the pass (a no-op
 when off).  A spill is a vector store to a stack slot.  It spills a qf value if a definition

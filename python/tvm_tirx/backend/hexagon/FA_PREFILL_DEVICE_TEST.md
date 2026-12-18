@@ -48,6 +48,66 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.15 本地那份"追不平是物理约束"的总结之后：softmax 照原版改成 fp16 + exp2；harness 补上 P1–P4 的调度
+
+**结论**
+
+- 总结里"原版靠 L1 一趟读完 S""VTCM 放不下原版的参数"两条和原版源码（llama.cpp `4fd791031` 的 `flash-attn-ops.c`）不符：
+  - 原版也是两趟（`fa_softmax_quad_s_max_add`、`fa_softmax_quad_exp_sum`）。`rb_l1` 只在 Bc≤256 时用，原版在 P1–P4 上的 Bc 是 1024–1344，走 VTCM 行缓冲。
+  - VTCM 的差别在布局：原版把 O 存成 fp16 tile，TIRx 存成 f32。
+- 真正的差距是 softmax 每个分数的指令数。旧版用 f32（一个向量 32 个分数）和通用 `exp_f32`。
+- 这次的改动（#40），只改 Python：
+  1. bc≥128 的 softmax 照原版改成 fp16，不要行缓冲：一对行保持 tile 里的交错排列，一个向量 64 个分数。
+     - S 以 log2 为单位：QK 的列 scale 乘了 log2e（原版在 `htp-kparams.cpp` 里也是这么做的）。mask 乘 log2e 后加上。
+     - mask≤-16 的键、最后一个短块之外的键，分数置成 -65504。这和原版的 `v_threshold`、`v_neg_inf` 一样。
+     - 结果写回 S，第二趟只读 S。
+  2. exp 换成定点的 `2**x`（新的 `hi.exp2_neg_f16`），是原版 `hvx_vec_exp2_neg_f16` 的 v81 写法，一个向量 15 条指令。
+     - SM8750 是 v79。原版在 v79 上走的是 6 阶多项式，一个向量约 26 条。
+     - v81 版只多用了一条带舍入的转换 `Vh_equals_Vhf_rnd`。v79 上换成截断的 `Vh_equals_Vhf`。所有 f16 的 x≤0 逐个核对过：结果不小于 2^-14 时相对误差都在 0.1% 以内；更小的结果是 f16 的非规格化数，误差不到一个最小非规格化数（2^-24）。
+  3. 行和用 qf32 在寄存器里累加，不落栈。
+  4. 两趟循环允许 LLVM 软件流水，仍然不展开。
+     - v79 上浮点加减乘都是 qf 运算，走移位单元，每个包只能放一条。指令按这个瓶颈排过。
+     - 云端 P4 bc=512 的汇编，每 128 个分数：旧版两趟是 22 + 174 = 196 个包，现在是 8 + 17 = 25 个包。
+     - P1 bc=256、P2 bc=512、P3 bc=384 的主循环也是 8 + 16–17 个包。
+  5. bc=64 不动。4 个 FA 的 `.o` 逐字节不变（`b795e00f…`、`274eadbb…`），所以 57 个内核的 `.o` 应该还是 0.14 节那两个哈希。
+  6. harness 补了 P1–P4 的缩小版（`flash_attn.HARNESS_PREFILL_CASES`，测试 `test_flash_attn_prefill_schedules_are_clean`），以后 stage 级的改动在云端就能查出竞争。每个用例保持：
+     - 和真实形状相同的 hs、G，bc 在流式区间；
+     - 每个查询块至少 4 个 KV 块，P3 还带一个短块；
+     - 两个查询块，第二个有填充行；
+     - 两个 KV head、kv_view，以及 test-backend-ops 的 mask。
+     - 本地上次两次 stage 重构（`s_tiles` 单缓冲、V 转置挪位置）在 harness 里只跑了一个小形状，是 clean 的，设备上却四个形状全错。
+- 云端结果：
+  - qf32 溢出：P1–P4 在 bc=128、256、384、512、1024 下抽了 12 组，全部是 0。
+  - harness：FA 的 69 个测试（`test_kernels.py -k flash_attn`）全部通过，harness 用例都是 clean，包括新加的 4 个（每个 1–3 分钟）。误差和 f32 版同一量级，NMSE 约 5e-7（test-backend-ops 的阈值是 5e-4）。
+  - `tests/python/backend/hexagon/codegen` 通过，包括机器验证器和 qf32 溢出测试。
+
+**下一步**
+
+1. 本地 `flash_attn.py` 上的改动（`SOFTMAX_KEEP_ROWS`、`MEASURED_BR`、`MEASURED_BC_SHAPE`、`stream_depth` 等）先 `git stash`，tvm-tirx 切到 main（包含 #40）。
+   - 这次只改了 Python。如果 0.13 节已经按 #38 重编过 C++，不用再编。
+2. 跑测试，不对就停下，带回输出：
+   - `tests/python/backend/hexagon/codegen` 必须是 `16 passed, 3 skipped`。
+   - `tests/python/backend/hexagon/lite/test_lite.py -k "exp2_neg or tile_pair_max"` 必须是 `2 passed`。
+3. 默认参数（bc=64）按第 2 节编 57 个内核：`tirx_0.o` 必须是 `8d3b0597…d278d853`，`tirx_1.o` 必须是 `274eadbb…cc24f01f`。不同就停下。
+4. bc 扫描：bc 取 128、256、384、512、1024。bc=64 的代码没变，用 0.13 节的数，不用重跑。
+   - 384 的作用：4096 和 16384 都不是 384 的倍数，所以四个形状都会带一个 256 键的短块。短块那一支是这次新写的，要在真机上过一遍。
+   - 每个 bc 照 0.13 节第 4 步做：
+     - 用第 2 节的脚本，加 `bc=bc`，不加 `m_block`；
+     - 记下两个 `.o` 的 SHA-256；
+     - skel 整棵重编，host 库和 skel 成对部署；
+     - P1–P4 跑第 4 节的 clean 和毒值；
+     - clean 通过的形状跑第 5 节的 perf，3 次取中位数。
+5. 判断：
+   - clean 全部 OK：fp16 softmax 在真机上是对的。
+   - 有 FAIL：带回失败那组的 `.o` 哈希、完整日志和 test-backend-ops 打的误差，本地不改代码。harness 只按 IEEE 模拟 qf 运算，看不到软件流水后的机器码；真机错了的话，下一轮我会给一步一步跑的版本（`STREAM_STEPS = ONE_STEP`）来排除流水的问题。
+6. 测完把设备恢复成原版 skel，关掉后台进程。
+
+性能预期：0.13 节同样 bc 的数里，softmax 约占八成，包数少了约 8 倍。所以总时间应该明显下降，最好的 bc 也可能变。这只是估计，以实测为准。
+
+带回来，每个 bc、每个形状一行，和 0.13 节同一个表：
+
+| bc | 形状 | `tirx_0.o` SHA-256 | clean | 毒值 | TIRx us（中位数） | 原版 us | TIRx/原版 |
+
 ## 0.14 0.13 跑完之后：根因在真机上确认了；更正第 2 节的脚本和 0.12 节的哈希归因
 
 **结论**

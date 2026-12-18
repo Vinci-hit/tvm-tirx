@@ -50,7 +50,8 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   ``scale_offset_f32`` and ``clamp_f16_f32`` (saturate before narrowing to
   f16); on f16 lanes, 64 per instruction, ``abs_f16 neg_f16 relu_f16 step_f16
   clamp_f16`` and ``neg_inf_to_lowest_f16`` (an attention mask made safe for
-  qf32);
+  qf32), and ``exp2_neg_f16`` (``2**x`` for ``x <= 0`` in fixed point: a
+  softmax's exponential at 64 lanes);
 * lanes: ``deinterleave_f32`` / ``interleave_f32`` (even/odd elements),
   ``rotate_f32`` (rope's rotation) and ``fwht32_pair`` (the Walsh-Hadamard
   transform of two vectors at once, on ``W_vshuff_VVR``);
@@ -68,8 +69,9 @@ Groups (with the llama.cpp call share they cover, over all of ``htp/``):
   DMA only;
 * HMX: ``tiles_from_rows`` / ``rows_from_tiles`` (f32 or f16 rows <-> fp16
   tiles, on the vector forms ``tile_pair_from_f32`` / ``f32_from_tile_pair`` /
-  ``transpose_words_32``), ``dequant_tile`` (Q4_0 / Q8_0 weight tiles -> fp16
-  tiles, on ``tile_scales`` / ``tile_pairs_from_i8``), ``hmx_scales`` and the
+  ``transpose_words_32``), ``tile_pair_max_f16`` (each row's max of a row
+  pair), ``dequant_tile`` (Q4_0 / Q8_0 weight tiles -> fp16 tiles, on
+  ``tile_scales`` / ``tile_pairs_from_i8``), ``hmx_scales`` and the
   synchronous ``hmx_matmul``.
 """
 
@@ -470,6 +472,20 @@ def f32_from_tile_pair(v):
     the high vector (``f16_to_f32`` without its ``vshuff``).
     """
     return f16_to_f32_shuff(v)
+
+
+def tile_pair_max_f16(v):
+    """Each row's max of a tile row-pair vector (f16), in every lane of that row.
+
+    5 x (``V_vror_VR`` + ``Vhf_vmax_VhfVhf``) by 4, 8 ... 64 bytes: every rotation
+    moves an even number of halfwords, so even lanes (row ``2p``) only meet even
+    lanes and odd ones (row ``2p+1``) odd ones.  The result is the pair's maxima
+    interleaved as the tile holds the rows, the shape that a subtraction from the
+    tile's vectors takes (:func:`reduce_max_f32` folds all the lanes into one).
+    """
+    for width in (4, 8, 16, 32, 64):
+        v = let(H.Vhf_vmax_VhfVhf(H.V_vror_VR(v, width), v))
+    return v
 
 
 @contextlib.contextmanager
@@ -1465,6 +1481,49 @@ def neg_inf_to_lowest_f16(x):
     return let(T.reinterpret(picked, ty="float16x64"))
 
 
+#: ``c(f) = G0 + G1 f + G2 f^2`` of :func:`exp2_neg_f16`, in Q15 (llama.cpp's
+#: ``HVX_EXP2_FIXED_G0`` .. ``G2``).
+_EXP2_G = (-12573, 15210, -2645)
+
+
+def _halfwords(v: int) -> int:
+    """The int32 literal whose two halfwords are ``v``: a scalar ``Rt32.h`` operand."""
+    word = (v & 0xFFFF) * 0x10001
+    return word - (1 << 32) if word >= 1 << 31 else word
+
+
+def exp2_neg_f16(x):
+    """``2**x`` on f16 lanes for ``x <= 0``, in fixed point (llama.cpp ``hvx_vec_exp2_neg_f16``,
+    its v81 form).
+
+    ``|x|`` is clamped to 25 (``V_vand_VV``, ``Vuh_vmin_VuhVuh`` on the bits), given 10
+    fraction bits (``Vh_vadd_VhVh`` of ``10 << 10`` to its exponent, ``Vh_equals_Vhf``):
+    ``t = n + f``.  Read as a half, the bits ``(25 - t) * 1024 + c(f)`` are
+    ``2**(9 - n) (2 - f + c(f) / 1024)``: the exponent counts ``n`` down and the
+    mantissa falls linearly from 2 to 1, which ``c``, a quadratic in Q15
+    (``Vh_vmpy_VhRh_s1_rnd_sat``, ``Vh_vmpy_VhVh_s1_rnd_sat``), bends into
+    ``2**(1 - f)``.  Times ``2**-10`` (``Vqf16_vmpy_VhfVhf``, ``Vhf_equals_Vqf16``)
+    that is ``2**-t``.  15 instructions, 64 lanes; ``2**-25`` and below come out 0.
+
+    v81 rounds ``t`` (``Vh_equals_Vhf_rnd``); v79 has only ``Vh_equals_Vhf``, which
+    truncates, so ``t`` is low by less than ``2**-10`` and ``2**x`` high by less than
+    0.07%, by about as much in every lane (a softmax divides it out).  Over every
+    f16 ``x <= 0`` the result is within 0.1% of ``2**x`` (half rounding included),
+    or 0.001 absolute below ``2**-14``.
+    """
+    g0, g1, g2 = _EXP2_G
+    magnitude = H.Vuh_vmin_VuhVuh(H.V_vand_VV(x, H.Vh_vsplat_R(0x7FFF)), H.Vh_vsplat_R(0x4E40))
+    t = let(H.Vh_equals_Vhf(H.Vh_vadd_VhVh(magnitude, H.Vh_vsplat_R(0x2800))))  # |x| * 1024
+    frac = let(H.V_vand_VV(t, H.Vh_vsplat_R(0x03FF)))  # f * 1024
+    f15 = let(H.Vh_vasl_VhR(frac, 5))  # f in Q15
+    c = H.Vh_vadd_VhVh(H.Vh_vmpy_VhRh_s1_rnd_sat(f15, _halfwords(g2)), H.Vh_vsplat_R(g1))
+    c = let(H.Vh_vadd_VhVh(H.Vh_vmpy_VhVh_s1_rnd_sat(c, f15), H.Vh_vsplat_R(g0)))
+    bits = H.Vh_vadd_VhVh(
+        H.Vh_vsub_VhVh(H.Vh_vsplat_R(0x6400), t), H.Vh_vmpy_VhVh_s1_rnd_sat(c, frac)
+    )
+    return let(H.Vhf_equals_Vqf16(H.Vqf16_vmpy_VhfVhf(bits, H.Vh_vsplat_R(0x1400))))
+
+
 # ---------------------------------------------------------------------------
 # rows of VTCM: full vectors, then the last one masked; f16 and bf16 rows computed in f32
 # ---------------------------------------------------------------------------
@@ -2206,6 +2265,7 @@ __all__ = [
     "dequant_tile",
     "div_f32",
     "erf_f32",
+    "exp2_neg_f16",
     "exp_f32",
     "f16_bits",
     "f16_from_bf16",
@@ -2284,6 +2344,7 @@ __all__ = [
     "sub_f32",
     "tanh_f32",
     "tile_pair_from_f32",
+    "tile_pair_max_f16",
     "tile_pairs_from_i8",
     "tile_scales",
     "tiles_from_rows",

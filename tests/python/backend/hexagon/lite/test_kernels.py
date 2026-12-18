@@ -647,6 +647,30 @@ def test_flash_attn_device_ladder_is_clean(name):
     assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
+@pytest.mark.parametrize("name", sorted(flash_attn.HARNESS_PREFILL_CASES))
+def test_flash_attn_prefill_schedules_are_clean(name):
+    """The device's prefill kernels cut down (``HARNESS_PREFILL_CASES``): the same
+    stages, softmax regime, KV ring and query blocks, so that a change that races
+    on the phone races here.  Some rows have their first two KV blocks all -inf
+    (junk that the third wipes out), others their last ones."""
+    hs, nh, g, kv, nb, options = flash_attn.HARNESS_PREFILL_CASES[name]
+    bc, m_block = options["bc"], options["m_block"]
+    heads_kw = dict(heads=nh * g, kv_heads=nh)
+    plan = flash_attn.layout(nb, kv, hs, bc=bc, mask=True, m_block=m_block, **heads_kw)
+    heads_kw["kv_head_rows"] = 2 * kv
+    assert bc // flash_attn.TILE > flash_attn.ROW_TILES_IN_REGISTERS  # streamed rows
+    assert kv // bc >= flash_attn.DEPTH and plan.blocks == 2 and nb % m_block * g % 32
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, **options)
+    data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
+    mask = flash_attn.ggml_mask(nb, kv, blocks=4, seed=1)
+    mask[3:9, : 2 * bc] = -np.inf
+    mask[36:42, kv - bc :] = -np.inf
+    assert np.isfinite(mask).any(axis=1).all()
+    data["Mask"] = mask
+    ref = functools.partial(flash_attn.reference, scale=hs**-0.5, **heads_kw)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
 @pytest.mark.parametrize("workers", [1, 6])
 def test_flash_attn_with_test_backend_ops_masks(workers):
     """test-backend-ops' mask (U[-1, 1] with blocks of -inf), plus rows whose first two
@@ -682,6 +706,32 @@ def test_flash_attn_fixes_the_masks_minus_infinity_before_widening():
         assert fixed, v
         assert f"Wsf_vmpy_VhfVhf(T.hvx.Vh_vshuff_Vh({fixed.group(1)})" in script
         assert f"Vh_vshuff_Vh({v})" not in script
+
+
+def test_flash_attn_streamed_softmax_masks_keys_by_the_mask_bits():
+    """The fp16 softmax (bc >= 128) decides which keys are masked from the mask's bits
+    (above -16, llama.cpp's threshold) and muxes -65504 in for them, so whatever the
+    device's qf16 multiply makes of a -inf (qf16 has no infinity) never reaches S.
+    The harness computes qf16 as IEEE halves, where -inf would pass anyway."""
+    script = flash_attn.make_ggml_kernel(64, 1, 4, 256, 8, bc=128).func.script()
+    rows = re.findall(r"(v_\d+): T\.let\[T\.float16x64\] = mask\[", script)
+    assert len(rows) == 2, rows
+    pair = re.search(rf"(v_\d+): \S+ = T\.hvx\.W_vshuff_VVR\({rows[0]}, {rows[1]}, -2\)", script)
+    assert pair, "the two mask rows are not interleaved like the tile"
+    for half in ("V_lo_W", "V_hi_W"):
+        m = rf"T\.hvx\.{half}\({pair.group(1)}\)"
+        picked = re.search(
+            rf"T\.hvx\.V_vmux_QVV\(T\.hvx\.Q_vcmp_gt_VhfVhf\({m}, (v_\d+)\), "
+            rf"T\.hvx\.Vhf_equals_Vqf16\(T\.hvx\.Vqf16_vadd_Vqf16Vhf\("
+            rf"T\.hvx\.Vqf16_vmpy_VhfVhf\({m}, v_\d+\), v_\d+\)\), (v_\d+)\)",
+            script,
+        )
+        assert picked, half
+        threshold, lowest = picked.groups()
+        assert (
+            f"{threshold}: T.let[T.float16x64] = T.reinterpret(T.hvx.Vh_vsplat_R(52224)" in script
+        )
+        assert f"{lowest}: T.let[T.float16x64] = T.reinterpret(T.hvx.Vh_vsplat_R(64511)" in script
 
 
 def test_flash_attn_reference_checks_the_kv_head_rows():

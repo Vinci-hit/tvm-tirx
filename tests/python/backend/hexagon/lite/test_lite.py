@@ -733,6 +733,49 @@ def test_neg_inf_to_lowest_f16_changes_only_minus_infinity():
     np.testing.assert_array_equal(got.view(np.uint16), want)
 
 
+def exp2_neg_f16_model(x):
+    """llama.cpp's fixed-point ``2**x`` (``hvx_vec_exp2_neg_f16``, v81) in numpy, with
+    the truncating f16 -> int16 conversion of v79."""
+    g0, g1, g2 = -12573, 15210, -2645
+
+    def mpy(a, b):  # Vh_vmpy_VhVh_s1_rnd_sat
+        return np.clip((a.astype(np.int64) * b * 2 + 0x8000) >> 16, -32768, 32767)
+
+    z = np.minimum(x.view(np.uint16).astype(np.int64) & 0x7FFF, 0x4E40)
+    t = np.trunc(((z + 0x2800) & 0xFFFF).astype(np.uint16).view(np.float16).astype(np.float64))
+    t = t.astype(np.int64)
+    frac = t & 0x3FF
+    c = mpy(mpy(frac << 5, g2) + g1, frac << 5) + g0
+    bits = ((0x6400 - t + mpy(c, frac)) & 0xFFFF).astype(np.uint16)
+    return (bits.view(np.float16).astype(np.float64) * 2.0**-10).astype(np.float16)
+
+
+def test_exp2_neg_f16_is_the_fixed_point_formula_and_close_to_exp2():
+    # Every finite half x <= 0 (plus -inf), 64 lanes a vector.
+    x = np.arange(0x8000, 0x10000, dtype=np.uint32).astype(np.uint16).view(np.float16)
+    x = np.append(x[np.isfinite(x)], np.array([-np.inf, 0.0], np.float16))
+    got = run_vector_idiom(hi.exp2_neg_f16, x)
+    np.testing.assert_array_equal(got.view(np.uint16), exp2_neg_f16_model(x).view(np.uint16))
+    want = np.exp2(x.astype(np.float64))
+    assert got[-2] == 0 and got[-1] == 1
+    assert np.abs(got - want).max() < 1e-3
+    normal = want >= 2.0**-14
+    assert (np.abs(got[normal] - want[normal]) / want[normal]).max() < 1e-3
+
+
+def test_tile_pair_max_f16_keeps_the_two_rows_apart():
+    x = (np.random.default_rng(4).standard_normal(4 * 64) * 100).astype(np.float16)
+    x[64 + 5] = 30000.0  # a peak in an even lane: row 2p of the second vector
+    got = run_vector_idiom(hi.tile_pair_max_f16, x).reshape(4, 64)
+    pairs = x.reshape(4, 64)
+    np.testing.assert_array_equal(
+        got[:, 0::2], np.repeat(pairs[:, 0::2].max(1, keepdims=True), 32, 1)
+    )
+    np.testing.assert_array_equal(
+        got[:, 1::2], np.repeat(pairs[:, 1::2].max(1, keepdims=True), 32, 1)
+    )
+
+
 def test_scalar_arguments_may_be_runtime_values_of_the_kernel():
     n = 100
 
