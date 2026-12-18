@@ -2905,3 +2905,100 @@ def test_per_row_names_a_blocks_results_as_one_row(workers):
     assert report.verdict == "clean", report.format()
     pushes = re.findall(r"T\.hexagon\.dma_push\((.*)\)", k.func.script())
     assert len(pushes) == 2 and all(push.endswith(" * 4, 1") for push in pushes), pushes
+
+
+def test_copy_all_batches_windows_into_one_dma_wait():
+    @hxl.kernel()
+    def k(X: hxl.Tensor((4, 32), F32), Y: hxl.Tensor((4, 32), F32)):
+        hxl.device_entry(workers=1)
+        hi.copy_all([(hxl.rows(Y, r, 1), hxl.rows(X, 3 - r, 1)) for r in range(4)])
+
+    x = np.arange(4 * 32, dtype=F32).reshape(4, 32)
+    report = k.check({"X": x, "Y": np.zeros_like(x)}, {"Y": x[::-1]}, rtol=0, atol=0)
+    assert report.verdict == "clean", report.format()
+    script = k.func.script()
+    assert script.count("T.hexagon.dma_push(") == 4
+    assert script.count("T.hexagon.dma_wait(0)") == 1
+
+
+@pytest.mark.parametrize("n_tasks", [1, 2, 3, 5, 6])
+def test_shared_stream_per_load_early_release(n_tasks):
+    # Three-stage shared stream: A is read by the team only in stage 0 (2 slots) and B
+    # only in stage 1 (3 slots), while stage 2 consumes stage 1's VTCM output.
+    @hxl.kernel()
+    def k(
+        A: hxl.Tensor((2 * n_tasks, 32), F32),
+        B: hxl.Tensor((2 * n_tasks, 32), F32),
+        Y: hxl.Tensor((2, 32), F32),
+    ):
+        a_slots = hxl.vtcm((2, 32), F32, stages=2, name="a")
+        b_slots = hxl.vtcm((2, 32), F32, stages=3, name="b")
+        mid = hxl.vtcm((2, 32), F32, stages=3, name="mid")
+        acc = hxl.vtcm((2, 32), F32, name="acc")
+        hxl.device_entry(workers=2)
+        with hxl.parallel(2) as r:
+            acc.vstore(r, 0, hi.splat_f32(0.0))
+        hxl.barrier()
+
+        def s0(t, ins, outs):
+            with hxl.parallel(2) as r:
+                mid[t % 3].vstore(r, 0, ins[0].vload(r, 0))
+
+        def s1(t, ins, outs):
+            with hxl.parallel(2) as r:
+                mid[t % 3].vstore(r, 0, hi.add_f32(mid[t % 3].vload(r, 0), ins[1].vload(r, 0)))
+
+        def s2(t, ins, outs):
+            with hxl.parallel(2) as r:
+                acc.vstore(r, 0, hi.add_f32(acc.vload(r, 0), mid[t % 3].vload(r, 0)))
+
+        hxl.stream(
+            n_tasks,
+            loads=[
+                (a_slots, lambda t: hxl.rows(A, 2 * t, 2), 0),
+                (b_slots, lambda t: hxl.rows(B, 2 * t, 2), 1),
+            ],
+            stages=[hxl.stage(s0), hxl.stage(s1), hxl.stage(s2)],
+            depth=2,
+            shared=True,
+        )
+        with hxl.leader():
+            hi.copy(hxl.rows(Y, 0, 2), hxl.rows(acc, 0, 2))
+
+    rng = np.random.default_rng(n_tasks)
+    a = rng.integers(-5, 6, (2 * n_tasks, 32)).astype(F32)
+    b = rng.integers(-5, 6, (2 * n_tasks, 32)).astype(F32)
+    want = (a + b).reshape(n_tasks, 2, 32).sum(axis=0)
+    report = k.check({"A": a, "B": b, "Y": np.zeros((2, 32), F32)}, {"Y": want}, rtol=0)
+    assert report.verdict == "clean", report.format()
+
+
+def test_shared_stream_per_load_early_release_checks_arguments():
+    with pytest.raises(ValueError, match="non-decreasing stage order"):
+
+        @hxl.kernel()
+        def bad_order(A: hxl.Tensor((4, 32), F32), B: hxl.Tensor((4, 32), F32)):
+            a = hxl.vtcm((1, 32), F32, stages=3)
+            b = hxl.vtcm((1, 32), F32, stages=2)
+            hxl.device_entry(workers=2)
+            hxl.stream(
+                4,
+                loads=[(a, lambda t: hxl.rows(A, t, 1), 1), (b, lambda t: hxl.rows(B, t, 1), 0)],
+                stages=[hxl.stage(), hxl.stage(), hxl.stage()],
+                depth=2,
+                shared=True,
+            )
+
+    with pytest.raises(ValueError, match="shared=True"):
+
+        @hxl.kernel()
+        def not_shared(A: hxl.Tensor((4, 32), F32)):
+            hxl.device_entry(workers=1)
+            a = hxl.vtcm((1, 32), F32, stages=2)
+            hxl.stream(
+                4,
+                loads=[(a, lambda t: hxl.rows(A, t, 1), 0)],
+                stages=[hxl.stage(), hxl.stage()],
+                depth=2,
+                shared=False,
+            )

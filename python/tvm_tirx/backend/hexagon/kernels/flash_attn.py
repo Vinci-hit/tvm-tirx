@@ -46,7 +46,11 @@ Rows of at most ``ROW_TILES_IN_REGISTERS`` column tiles (``bc = 64``) go
 through the softmax in f32, held in registers.  Longer rows take llama.cpp's
 fp16 softmax: S in log2 units (the column scales carry log2 e), two passes
 over each row pair's columns, 64 scores a vector, ``P = 2**(S - m)`` in fixed
-point (:func:`hi.exp2_neg_f16`); see ``softmax_streamed``.
+point (:func:`hi.exp2_neg_f16`), written in-place over ``sp_tiles`` (3 stages
+instead of separate double-buffered S and P tiles), with per-row ``m``, ``l``
+and ``alpha`` packed 32 rows to a vector (one ``exp_f32`` and one
+``inverse_f32`` per 32-row tile) and early DMA slot release for K, V and
+mask; see ``softmax_streamed``.
 
 Stage ``k`` of block ``t`` runs in iteration ``t + k``, so HMX computes QK of
 block ``t + 1`` while HVX runs the softmax of block ``t``, and PV of block ``t``
@@ -213,30 +217,38 @@ def _sizes(
     dkp, dvp = padded(dk), padded(dv)
     rows, dkt, dvt, ct = mct * TILE, dkp // TILE, dvp // TILE, bc // TILE
     converted = kv_type != "f16"
+    streamed = ct > ROW_TILES_IN_REGISTERS
     depth = DEPTH + converted
+    k_depth = 2 if streamed else depth
+    v_depth = (2 if converted else 3) if streamed else depth
+    mask_depth = (4 if converted else 3) if streamed else depth
+    state_rows = mct if streamed else rows
     k_row, v_row = kv_row(kv_type, dk), kv_row(kv_type, dv)
     sizes = {
         "o_acc": hxl.vtcm_bytes((rows, max(dkp, dvp)), "float32"),
         "q_tiles": hxl.hmx_tiles_bytes(mct * dkt),
         "qk_scales": hxl.vtcm_bytes((128,), "float16", align=256),
         "pv_scales": hxl.vtcm_bytes((128,), "float16", align=256),
-        "m_run": hxl.vtcm_bytes((rows, 32), "float32"),
-        "l_run": hxl.vtcm_bytes((rows, 32), "float32"),
-        "alpha": hxl.vtcm_bytes((rows, 32), "float32", stages=2),
-        "k": hxl.vtcm_bytes((bc, k_row.width), k_row.dtype, stages=depth, pitch=k_row.pitch),
-        "v": hxl.vtcm_bytes((bc, v_row.width), v_row.dtype, stages=depth, pitch=v_row.pitch),
+        "m_run": hxl.vtcm_bytes((state_rows, 32), "float32"),
+        "l_run": hxl.vtcm_bytes((state_rows, 32), "float32"),
+        "alpha": hxl.vtcm_bytes((state_rows, 32), "float32", stages=2),
+        "k": hxl.vtcm_bytes((bc, k_row.width), k_row.dtype, stages=k_depth, pitch=k_row.pitch),
+        "v": hxl.vtcm_bytes((bc, v_row.width), v_row.dtype, stages=v_depth, pitch=v_row.pitch),
         "k_tiles": hxl.hmx_tiles_bytes(ct * dkt, stages=2),
         "v_tiles": hxl.hmx_tiles_bytes(dvt * ct, stages=2),
-        "s_tiles": hxl.hmx_tiles_bytes(mct * ct, stages=2),
-        "p_tiles": hxl.hmx_tiles_bytes(mct * ct, stages=2),
         "pv_tiles": hxl.hmx_tiles_bytes(mct * dvt, stages=2),
     }
+    if streamed:
+        sizes["sp_tiles"] = hxl.hmx_tiles_bytes(mct * ct, stages=3)
+    else:
+        sizes["s_tiles"] = hxl.hmx_tiles_bytes(mct * ct, stages=2)
+        sizes["p_tiles"] = hxl.hmx_tiles_bytes(mct * ct, stages=2)
     if converted:
         sizes["k16"] = hxl.vtcm_bytes((bc, dkp), "float16", stages=2)
         sizes["v16"] = hxl.vtcm_bytes((bc, dvp), "float16", stages=3)
     if mask:
         mask_rows = rows if q_rows is None else q_rows
-        sizes["mask"] = hxl.vtcm_bytes((mask_rows, bc), "float16", stages=depth)
+        sizes["mask"] = hxl.vtcm_bytes((mask_rows, bc), "float16", stages=mask_depth)
     return sizes
 
 
@@ -376,7 +388,11 @@ def make_kernel(
     depth = DEPTH + converted
     k_row, v_row = kv_row(kv_type, d), kv_row(kv_type, dv)
     width = max(dkp, dvp)  # o holds the Q rows first
-    streamed = ct > ROW_TILES_IN_REGISTERS  # the fp16 softmax over S in log2 units
+    streamed = ct > ROW_TILES_IN_REGISTERS  # fp16 softmax, packed row state, in-place S/P
+    k_depth = 2 if streamed else depth
+    v_depth = (2 if converted else 3) if streamed else depth
+    mask_depth = (4 if converted else 3) if streamed else depth
+    state_rows = mct if streamed else rows
     token_major = qkv == "token_major"
 
     def head_rows(t, head_stride, h, r0, n, w):
@@ -401,32 +417,36 @@ def make_kernel(
         Out: hxl.Tensor((nq, heads * dv), "float32"),
     ):
         # Every buffer is shared by the team: allocated before the entry.  Per query
-        # row: the f32 output (first the f32 Q rows), running max, running sum
-        # (splat vectors) and the rescale of the two KV blocks in flight.
+        # row (or packed 32 rows per vector when streamed): the f32 output (first
+        # the f32 Q rows), running max, running sum and the rescale of the two KV
+        # blocks in flight.
         o_acc = hxl.vtcm((rows, width), "float32", name="o_acc")
         q_tiles = hxl.hmx_tiles(mct * dkt, name="q_tiles")
         qk_scales = hxl.vtcm((128,), "float16", name="qk_scales", align=256)
         pv_scales = hxl.vtcm((128,), "float16", name="pv_scales", align=256)
-        m_run = hxl.vtcm((rows, 32), "float32", name="m_run")
-        l_run = hxl.vtcm((rows, 32), "float32", name="l_run")
-        alpha = hxl.vtcm((rows, 32), "float32", stages=2, name="alpha")
+        m_run = hxl.vtcm((state_rows, 32), "float32", name="m_run")
+        l_run = hxl.vtcm((state_rows, 32), "float32", name="l_run")
+        alpha = hxl.vtcm((state_rows, 32), "float32", stages=2, name="alpha")
         # DMA slots and per-block tiles (two blocks are in flight on HMX).
         k_slots = hxl.vtcm(
-            (bc, k_row.width), k_row.dtype, stages=depth, pitch=k_row.pitch, name="k"
+            (bc, k_row.width), k_row.dtype, stages=k_depth, pitch=k_row.pitch, name="k"
         )
         v_slots = hxl.vtcm(
-            (bc, v_row.width), v_row.dtype, stages=depth, pitch=v_row.pitch, name="v"
+            (bc, v_row.width), v_row.dtype, stages=v_depth, pitch=v_row.pitch, name="v"
         )
         if converted:  # fp16 rows: K read one iteration later, V two
             k16 = hxl.vtcm((bc, dkp), "float16", stages=2, name="k16")
             v16 = hxl.vtcm((bc, dvp), "float16", stages=3, name="v16")
         if mask:
             # Mask rows of the block's query positions, shared by its stacked heads.
-            mask_slots = hxl.vtcm((br, bc), "float16", stages=depth, name="mask")
+            mask_slots = hxl.vtcm((br, bc), "float16", stages=mask_depth, name="mask")
         k_tiles = hxl.hmx_tiles(ct * dkt, stages=2, name="k_tiles")  # [kv tile][d tile]
         v_tiles = hxl.hmx_tiles(dvt * ct, stages=2, name="v_tiles")  # [d tile][kv tile]
-        s_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="s_tiles")
-        p_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="p_tiles")
+        if streamed:
+            sp_tiles = hxl.hmx_tiles(mct * ct, stages=3, name="sp_tiles")
+        else:
+            s_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="s_tiles")
+            p_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="p_tiles")
         pv_tiles = hxl.hmx_tiles(mct * dvt, stages=2, name="pv_tiles")
         hxl.device_entry(workers=workers)
         zero, neg = hi.splat_f32(0.0), hi.splat_f32(NEG_BIG)
@@ -438,11 +458,17 @@ def make_kernel(
             # Slot columns that no DMA writes (head padding, room for unaligned
             # loads) and rows a short block leaves: zeros, once.
             if converted or dkp > d or dvp > dv or kv_tail:
-                with hxl.serial(depth) as st, hxl.serial(bc) as i:
-                    hi.row_map(lambda: hxl.hvx.V_vzero(), k_slots[st][i], [], n=k_row.pitch)
-                    hi.row_map(lambda: hxl.hvx.V_vzero(), v_slots[st][i], [], n=v_row.pitch)
+                if streamed:
+                    with hxl.serial(k_depth) as st, hxl.serial(bc) as i:
+                        hi.row_map(lambda: hxl.hvx.V_vzero(), k_slots[st][i], [], n=k_row.pitch)
+                    with hxl.serial(v_depth) as st, hxl.serial(bc) as i:
+                        hi.row_map(lambda: hxl.hvx.V_vzero(), v_slots[st][i], [], n=v_row.pitch)
+                else:
+                    with hxl.serial(depth) as st, hxl.serial(bc) as i:
+                        hi.row_map(lambda: hxl.hvx.V_vzero(), k_slots[st][i], [], n=k_row.pitch)
+                        hi.row_map(lambda: hxl.hvx.V_vzero(), v_slots[st][i], [], n=v_row.pitch)
             if mask and kv_tail and not n_blocks:  # the short block's columns past the keys
-                with hxl.serial(depth) as st, hxl.serial(br) as i:
+                with hxl.serial(mask_depth) as st, hxl.serial(br) as i:
                     hi.row_map(lambda: hxl.hvx.V_vzero(), mask_slots[st][i], [], n=bc)
 
         def block(qh0, kvh, row0, npos):
@@ -459,18 +485,36 @@ def make_kernel(
                 if dkp > d:  # the vectors that hold columns past d, before Q lands
                     with hxl.serial(nrows) as i, hxl.serial(d // TILE, dkt) as c:
                         o_acc.vstore(i, c * TILE, zero)
-                for g in range(group):
-                    hi.copy(
-                        hxl.rows(o_acc, g * npos, npos, cols=(0, d)),
-                        head_rows(Q, nq, qh0 + g, row0, npos, d),
+                if streamed:
+                    hi.copy_all(
+                        [
+                            (
+                                hxl.rows(o_acc, g * npos, npos, cols=(0, d)),
+                                head_rows(Q, nq, qh0 + g, row0, npos, d),
+                            )
+                            for g in range(group)
+                        ]
                     )
+                else:
+                    for g in range(group):
+                        hi.copy(
+                            hxl.rows(o_acc, g * npos, npos, cols=(0, d)),
+                            head_rows(Q, nq, qh0 + g, row0, npos, d),
+                        )
             hxl.barrier()
             hi.tiles_from_rows(q_tiles, o_acc, mt, dkt, parallel=True)  # fp16 tiles [r][d]
             hxl.barrier()
-            with hxl.parallel(mt * TILE) as i:  # the per-row state
-                m_run.vstore(i, 0, neg)
-                l_run.vstore(i, 0, zero)
-                hi.row_map(lambda: zero, o_acc[i], [], n=width)
+            if streamed:
+                with hxl.parallel(mt) as r:  # packed per-row state: 32 rows per vector
+                    m_run.vstore(r, 0, neg)
+                    l_run.vstore(r, 0, zero)
+                with hxl.parallel(mt * TILE) as i:
+                    hi.row_map(lambda: zero, o_acc[i], [], n=width)
+            else:
+                with hxl.parallel(mt * TILE) as i:  # the per-row state
+                    m_run.vstore(i, 0, neg)
+                    l_run.vstore(i, 0, zero)
+                    hi.row_map(lambda: zero, o_acc[i], [], n=width)
             hxl.barrier()
 
             def kv_blocks(count, first, valid=None):
@@ -478,30 +522,39 @@ def make_kernel(
                 ``valid`` keys in a short last block (its scores past them are
                 clamped to "minus infinity")."""
                 keys = bc if valid is None else valid
-                loads = [
-                    (
-                        k_slots,
-                        lambda t: head_rows(
-                            K, kv_head_rows, kvh, (first + t) * bc, keys, k_row.width
-                        ),
-                    ),
-                    (
-                        v_slots,
-                        lambda t: head_rows(
-                            V, kv_head_rows, kvh, (first + t) * bc, keys, v_row.width
-                        ),
-                    ),
-                ]
-                if mask:
-                    mask_row0 = row0 if mask_heads == 1 else qh0 * nq + row0
-                    loads.append(
-                        (
-                            mask_slots,
-                            lambda t: hxl.rows(
-                                Mask, mask_row0, npos, cols=((first + t) * bc, keys)
-                            ),
+                def k_src(t):
+                    return head_rows(K, kv_head_rows, kvh, (first + t) * bc, keys, k_row.width)
+
+                def v_src(t):
+                    return head_rows(V, kv_head_rows, kvh, (first + t) * bc, keys, v_row.width)
+                if streamed:
+                    loads = [
+                        (k_slots, k_src, 0),
+                        (v_slots, v_src, 0 if converted else 1),
+                    ]
+                    if mask:
+                        mask_row0 = row0 if mask_heads == 1 else qh0 * nq + row0
+                        loads.append(
+                            (
+                                mask_slots,
+                                lambda t: hxl.rows(
+                                    Mask, mask_row0, npos, cols=((first + t) * bc, keys)
+                                ),
+                                2 if converted else 1,
+                            )
                         )
-                    )
+                else:
+                    loads = [(k_slots, k_src), (v_slots, v_src)]
+                    if mask:
+                        mask_row0 = row0 if mask_heads == 1 else qh0 * nq + row0
+                        loads.append(
+                            (
+                                mask_slots,
+                                lambda t: hxl.rows(
+                                    Mask, mask_row0, npos, cols=((first + t) * bc, keys)
+                                ),
+                            )
+                        )
 
                 def convert(t, ins, outs):  # stage 0 of converted K / V, the team
                     with hxl.parallel(2 * bc) as u, hxl.if_(u < bc):
@@ -522,8 +575,9 @@ def make_kernel(
                     )
 
                 def start_qk(t, ins, outs):  # worker 0: S = Q K^T
+                    out_tiles = sp_tiles[t % 3] if streamed else s_tiles[t % 2]
                     hxl.hexagon.hmx_push(
-                        s_tiles[t % 2].ptr(0, 0),
+                        out_tiles.ptr(0, 0),
                         q_tiles.ptr(0, 0),
                         k_tiles[t % 2].ptr(0, 0),
                         qk_scales.ptr(0),
@@ -590,108 +644,117 @@ def make_kernel(
                             p.vstore(r * ct + c, 64 * pp, pair)
 
                 def softmax_streamed(t, mask_rows):
-                    """llama.cpp's fp16 softmax (``fa_softmax_quad_s_max_add``,
-                    ``fa_softmax_quad_exp_sum``) on a tile row pair, without the row
-                    buffers: the two rows stay interleaved as the tiles hold them, 64
-                    scores a vector.  S comes in log2 units (``qk_scales`` carry
-                    ``LOG2E``), so ``P = 2**(S - m)``.
+                    """llama.cpp's fp16 softmax over a 32-row tile (16 row pairs), in-place
+                    over ``sp_tiles`` with packed per-row state: one vector ``exp_f32`` and
+                    one vector ``m_run`` / ``l_run`` / ``alpha`` update per 32 rows.
 
-                    Pass 1 walks the columns, 64 at a time: the two mask rows
-                    interleaved like the tile (``W_vshuff_VVR``), times log2 e and
-                    added (IEEE half), masked keys (mask at or below -16, as there)
-                    and keys past the last one set to -65504, the result written
-                    back over S, and the running max of every lane.  Then each row's
-                    max (:func:`hi.tile_pair_max_f16`), the new running max and
-                    ``alpha = 2**(m_old - m_new)`` in f32.  Pass 2 reads S again:
-                    ``x - m`` (IEEE half, never above 0), :func:`hi.exp2_neg_f16`, the
-                    P vector stored as it is; the step's two P vectors added
-                    (``Vqf16_vadd_VhfVhf``), widened (``Wqf32_vmpy_Vqf16Vhf`` by 1.0
-                    puts row ``2p`` in the low vector, ``2p+1`` in the high one) and
-                    added to the rows' qf32 sums, which stay in registers
-                    (``test_qf_spills.py``).  As on v79 every float add, subtract and
-                    multiply is a qf operation of the shift unit (one a packet),
-                    the step is laid out to need few of them; LLVM pipelines the steps
-                    (``STREAM_STEPS``)."""
-                    s, p, a_out = s_tiles[t % 2], p_tiles[t % 2], alpha[t % 2]
+                    Pass 1 walks the 16 row pairs of tile ``r``: masked scores written back
+                    over ``sp_tiles``, each pair's maxima (:func:`hi.tile_pair_max_f16`)
+                    shifted into ``peaks_vec`` by 4 bytes (``V_valign_VVI``).  After 16
+                    pairs, halfwords 32..63 hold all 32 row maxima; ``f16_to_f32`` widens
+                    them to one f32 vector, updating ``m_run[r]`` and computing ``alpha``
+                    for all 32 rows with a single ``hi.exp_f32``.  ``m_new`` is narrowed
+                    back to f16 (``m_pack``) so Pass 2 broadcasts each pair's two maxima
+                    with ``splat_lane_f32`` and rotates by 4 bytes.  Pass 2 writes
+                    ``P = 2**(S - m)`` in-place over ``sp_tiles``, shifts each row's sum
+                    into ``sums_vec``, and updates ``l_run[r]`` in one vector op."""
+                    s, a_out = sp_tiles[t % 3], alpha[t % 2]
                     lowest = hi.splat_f16(LOWEST_F16)
-                    with hxl.parallel(mt * (TILE // 2)) as u:  # a tile row pair: two query rows
-                        r = hi.let(u // (TILE // 2), name="r")
-                        pp = hi.let(u % (TILE // 2), name="pp")
-                        pair_rows = [TILE * r + 2 * pp + half for half in (0, 1)]
-                        # The position of each row (padding rows read some mask row).
-                        pos = [row if npos == rows else row % npos for row in pair_rows]
-
-                        # Pass 1: masked scores over S, and the max of every lane.
+                    with hxl.parallel(mt) as r:
+                        peaks_vec = hxl.local((64,), "float16", name="peaks")
                         top = hxl.local((64,), "float16", name="top")
-                        top.vstore(0, lowest)
-                        with hxl.serial(ct // 2, unroll=False, annotations=STREAM_STEPS) as h:
-                            tiles = [r * ct + 2 * h + k for k in (0, 1)]
-                            x = [s.vload(tile, 64 * pp) for tile in tiles]
-                            if mask_rows is not None:
-                                both = hi.let(
-                                    hxl.hvx.W_vshuff_VVR(
-                                        mask_rows.vload(pos[1], 64 * h),
-                                        mask_rows.vload(pos[0], 64 * h),
-                                        -2,
-                                    )
-                                )
-                                for k, m in enumerate((hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both))):
-                                    # The compare reads the mask's bits, so whatever the qf16
-                                    # arithmetic makes of a -inf is muxed away.
-                                    keep = hxl.hvx.Q_vcmp_gt_VhfVhf(m, hi.splat_f16(MASKED_F16))
-                                    scaled = hxl.hvx.Vqf16_vmpy_VhfVhf(m, hi.splat_f16(LOG2E))
-                                    added = hxl.hvx.Vqf16_vadd_Vqf16Vhf(scaled, x[k])
-                                    x[k] = hi.let(
-                                        hxl.hvx.V_vmux_QVV(
-                                            keep, hxl.hvx.Vhf_equals_Vqf16(added), lowest
+                        m_pack = hxl.local((64,), "float16", name="m_pack")
+                        sums_vec = hxl.local((32,), "float32", name="sums")
+                        total = [hxl.local((32,), "int32", name=f"sum{half}") for half in (0, 1)]
+
+                        # Pass 1: masked scores over S, and 32 row maxima packed into peaks_vec.
+                        peaks_vec.vstore(0, hi.zero())
+                        with hxl.serial(TILE // 2, unroll=False) as pp:
+                            pair_rows = [TILE * r + 2 * pp + half for half in (0, 1)]
+                            # The position of each row (padding rows read some mask row).
+                            pos = [row if npos == rows else row % npos for row in pair_rows]
+                            top.vstore(0, lowest)
+                            with hxl.serial(ct // 2, unroll=False, annotations=STREAM_STEPS) as h:
+                                tiles = [r * ct + 2 * h + k for k in (0, 1)]
+                                x = [s.vload(tile, 64 * pp) for tile in tiles]
+                                if mask_rows is not None:
+                                    both = hi.let(
+                                        hxl.hvx.W_vshuff_VVR(
+                                            mask_rows.vload(pos[1], 64 * h),
+                                            mask_rows.vload(pos[0], 64 * h),
+                                            -2,
                                         )
                                     )
-                            if valid is not None:  # keys past the last one: two lanes a key
-                                for k in (0, 1):
-                                    live = hi.leading_lanes(
-                                        2 * (valid - (2 * h + k) * TILE), "float16"
-                                    )
-                                    x[k] = hi.let(hxl.hvx.V_vmux_QVV(live, x[k], lowest))
-                            for tile, v in zip(tiles, x):
-                                s.vstore(tile, 64 * pp, v)
-                                top.vstore(0, hxl.hvx.Vhf_vmax_VhfVhf(top.vload(0), v))
-                        peaks = hi.f32_from_tile_pair(hi.tile_pair_max_f16(top.vload(0)))
-                        m_new = []
-                        for half, row in enumerate(pair_rows):
-                            m_old = m_run.vload(row, 0)
-                            m_new.append(hi.max_f32(m_old, peaks[half]))
-                            # The rescale of the row's sum and output: 2**(m_old - m_new).
-                            step = hi.mul_f32(hi.sub_f32(m_old, m_new[half]), hi.splat_f32(LN2))
-                            a_out.vstore(row, 0, hi.exp_f32(step))
-                            m_run.vstore(row, 0, m_new[half])
-                        # Both maxima as the tile holds the rows (exact: halves, or -65504).
-                        m_pair = hi.tile_pair_from_f32(*m_new)
+                                    for k, m in enumerate(
+                                        (hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both))
+                                    ):
+                                        # The compare reads the mask's bits, so whatever the qf16
+                                        # arithmetic makes of a -inf is muxed away.
+                                        keep = hxl.hvx.Q_vcmp_gt_VhfVhf(m, hi.splat_f16(MASKED_F16))
+                                        scaled = hxl.hvx.Vqf16_vmpy_VhfVhf(m, hi.splat_f16(LOG2E))
+                                        added = hxl.hvx.Vqf16_vadd_Vqf16Vhf(scaled, x[k])
+                                        x[k] = hi.let(
+                                            hxl.hvx.V_vmux_QVV(
+                                                keep, hxl.hvx.Vhf_equals_Vqf16(added), lowest
+                                            )
+                                        )
+                                if valid is not None:  # keys past the last one: two lanes a key
+                                    for k in (0, 1):
+                                        live = hi.leading_lanes(
+                                            2 * (valid - (2 * h + k) * TILE), "float16"
+                                        )
+                                        x[k] = hi.let(hxl.hvx.V_vmux_QVV(live, x[k], lowest))
+                                for tile, v in zip(tiles, x):
+                                    s.vstore(tile, 64 * pp, v)
+                                    top.vstore(0, hxl.hvx.Vhf_vmax_VhfVhf(top.vload(0), v))
+                            pair_max = hi.tile_pair_max_f16(top.vload(0))
+                            peaks_vec.vstore(
+                                0, hxl.hvx.V_valign_VVI(pair_max, peaks_vec.vload(0), 4)
+                            )
 
-                        # Pass 2: P = 2**(x - m) into the P tiles, and each row's sum in
-                        # qf32 (bits in int32 lanes), held in registers from step to step.
-                        total = [hxl.local((32,), "int32", name=f"sum{half}") for half in (0, 1)]
-                        for half in (0, 1):
-                            total[half].vstore(0, hi.zero())
-                        with hxl.serial(ct // 2, unroll=False, annotations=STREAM_STEPS) as h:
-                            e = []
-                            for k in (0, 1):
-                                tile = r * ct + 2 * h + k
-                                e.append(
-                                    hi.exp2_neg_f16(hi.sub_f16(s.vload(tile, 64 * pp), m_pair))
+                        # Update all 32 rows of tile r at once: one vector max, one exp_f32.
+                        # Store m_new before exp_f32 so no other vector stays live across it.
+                        peaks = hi.f16_to_f32(peaks_vec.vload(0))[1]
+                        m_old = m_run.vload(r, 0)
+                        m_new = hi.max_f32(m_old, peaks)
+                        m_run.vstore(r, 0, m_new)
+                        step = hi.mul_f32(hi.sub_f32(m_old, m_new), hi.splat_f32(LN2))
+                        a_out.vstore(r, 0, hi.exp_f32(step))
+                        m_pack.vstore(0, hi.f32_to_f16(m_run.vload(r, 0), zero))
+
+                        # Pass 2: P = 2**(x - m) in-place over S, and 32 row sums into sums_vec.
+                        sums_vec.vstore(0, zero)
+                        with hxl.serial(TILE // 2, unroll=False) as pp:
+                            m_cur = m_pack.vload(0)
+                            m_pair = hi.splat_lane_f32(m_cur, 0)
+                            m_pack.vstore(0, hxl.hvx.V_vror_VR(m_cur, 4))
+                            for half in (0, 1):
+                                total[half].vstore(0, hi.zero())
+                            with hxl.serial(ct // 2, unroll=False, annotations=STREAM_STEPS) as h:
+                                e = []
+                                for k in (0, 1):
+                                    tile = r * ct + 2 * h + k
+                                    e.append(
+                                        hi.exp2_neg_f16(hi.sub_f16(s.vload(tile, 64 * pp), m_pair))
+                                    )
+                                    s.vstore(tile, 64 * pp, e[k])
+                                # Both column tiles' P, then even lanes (row 2p) low, odd high.
+                                both = hxl.hvx.Vqf16_vadd_VhfVhf(e[0], e[1])
+                                rows2 = hi.let(hxl.hvx.Wqf32_vmpy_Vqf16Vhf(both, hi.splat_f16(1.0)))
+                                for half, part in enumerate((hxl.hvx.V_lo_W, hxl.hvx.V_hi_W)):
+                                    kept = total[half].vload(0)
+                                    total[half].vstore(
+                                        0, hxl.hvx.Vqf32_vadd_Vqf32Vqf32(kept, part(rows2))
+                                    )
+                            sums_ieee = [hi.from_qf32(total[half].vload(0)) for half in (0, 1)]
+                            for vec in sums_ieee:
+                                row_sum = hi.reduce_sum_f32(vec)
+                                sums_vec.vstore(
+                                    0, hxl.hvx.V_valign_VVI(row_sum, sums_vec.vload(0), 4)
                                 )
-                                p.vstore(tile, 64 * pp, e[k])
-                            # Both column tiles' P, then even lanes (row 2p) low, odd high.
-                            both = hxl.hvx.Vqf16_vadd_VhfVhf(e[0], e[1])
-                            rows2 = hi.let(hxl.hvx.Wqf32_vmpy_Vqf16Vhf(both, hi.splat_f16(1.0)))
-                            for half, part in enumerate((hxl.hvx.V_lo_W, hxl.hvx.V_hi_W)):
-                                kept = total[half].vload(0)
-                                total[half].vstore(
-                                    0, hxl.hvx.Vqf32_vadd_Vqf32Vqf32(kept, part(rows2))
-                                )
-                        for half, row in enumerate(pair_rows):
-                            l_old, a = l_run.vload(row, 0), a_out.vload(row, 0)
-                            row_sum = hi.reduce_sum_f32(hi.from_qf32(total[half].vload(0)))
-                            l_run.vstore(row, 0, hi.add_f32(hi.mul_f32(l_old, a), row_sum))
+
+                        l_old, a_vec = l_run.vload(r, 0), a_out.vload(r, 0)
+                        l_run.vstore(r, 0, hi.add_f32(hi.mul_f32(l_old, a_vec), sums_vec.vload(0)))
 
                 def softmax(t, ins, outs):  # the team: P tiles and V tiles
                     online_softmax(t, ins[2] if mask else None)
@@ -701,9 +764,10 @@ def make_kernel(
                     )
 
                 def start_pv(t, ins, outs):  # worker 0: P V
+                    in_p = sp_tiles[t % 3] if streamed else p_tiles[t % 2]
                     hxl.hexagon.hmx_push(
                         pv_tiles[t % 2].ptr(0, 0),
-                        p_tiles[t % 2].ptr(0, 0),
+                        in_p.ptr(0, 0),
                         v_tiles[t % 2].ptr(0, 0),
                         pv_scales.ptr(0),
                         mt,
@@ -712,10 +776,31 @@ def make_kernel(
                     )
 
                 def accumulate(t, ins, outs):  # the team: o = alpha * o + P V
-                    a = alpha[t % 2]
+                    a, pv = alpha[t % 2], pv_tiles[t % 2]
+                    if streamed:
+                        with hxl.parallel(mt) as r:
+                            a_cur = hxl.local((32,), "float32", name="a_cur")
+                            a_cur.vstore(0, a.vload(r, 0))
+                            with hxl.serial(TILE // 2, unroll=False) as p:
+                                cur = a_cur.vload(0)
+                                a0 = hi.splat_lane_f32(cur, 0)
+                                a1 = hi.splat_lane_f32(cur, 1)
+                                a_cur.vstore(0, hxl.hvx.V_vror_VR(cur, 8))
+                                row = hi.let(TILE * r + 2 * p, name="row")
+                                with hxl.serial(dvt, unroll=False) as c:
+                                    pv0, pv1 = hi.f32_from_tile_pair(pv.vload(r * dvt + c, 64 * p))
+                                    old0 = o_acc.vload(row, TILE * c)
+                                    old1 = o_acc.vload(row + 1, TILE * c)
+                                    o_acc.vstore(
+                                        row, TILE * c, hi.add_f32(hi.mul_f32(old0, a0), pv0)
+                                    )
+                                    o_acc.vstore(
+                                        row + 1, TILE * c, hi.add_f32(hi.mul_f32(old1, a1), pv1)
+                                    )
+                        return
                     hi.rows_from_tiles(
                         o_acc,
-                        pv_tiles[t % 2],
+                        pv,
                         mt,
                         dvt,
                         combine=lambda old, new, row: hi.add_f32(
@@ -733,23 +818,50 @@ def make_kernel(
                     stages.insert(0, hxl.stage(convert))
                 # A shared stream ends at a barrier with every job retired and every DMA
                 # done, so the next query block may reuse all of its buffers.
-                hxl.stream(count, loads=loads, stages=stages, depth=depth, shared=True)
+                stream_depth = 2 if streamed else depth
+                hxl.stream(count, loads=loads, stages=stages, depth=stream_depth, shared=True)
 
             if n_blocks:
                 kv_blocks(n_blocks, 0)
             if kv_tail:
                 kv_blocks(1, n_blocks, kv_tail)
 
-            with hxl.parallel(nrows) as i:  # O = o / l
-                inv = hi.inverse_f32(l_run.vload(i, 0))
-                hi.row_map(lambda v: hi.mul_f32(v, inv), o_acc[i], [o_acc[i]], n=dv)
-            hxl.barrier()
-            with hxl.leader():  # synchronous copies: o is free when worker 0 returns
-                for g in range(group):
-                    hi.copy(
-                        hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)),
-                        hxl.rows(o_acc, g * npos, npos, cols=(0, dv)),
+            if streamed:
+                with hxl.parallel(mt) as r:  # O = o / l: one inverse_f32 per 32 rows
+                    inv_cur = hxl.local((32,), "float32", name="inv_cur")
+                    inv_cur.vstore(0, hi.inverse_f32(l_run.vload(r, 0)))
+                    with hxl.serial(TILE, unroll=False) as j:
+                        cur = inv_cur.vload(0)
+                        row = hi.let(TILE * r + j, name="row")
+                        with hxl.if_(row < nrows):
+                            with hxl.then_():
+                                inv = hi.splat_lane_f32(cur, 0)
+                                hi.row_map(
+                                    lambda v: hi.mul_f32(v, inv), o_acc[row], [o_acc[row]], n=dv
+                                )
+                        inv_cur.vstore(0, hxl.hvx.V_vror_VR(cur, 4))
+                hxl.barrier()
+                with hxl.leader():  # batched copies: o is free when worker 0 returns
+                    hi.copy_all(
+                        [
+                            (
+                                hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)),
+                                hxl.rows(o_acc, g * npos, npos, cols=(0, dv)),
+                            )
+                            for g in range(group)
+                        ]
                     )
+            else:
+                with hxl.parallel(nrows) as i:  # O = o / l
+                    inv = hi.inverse_f32(l_run.vload(i, 0))
+                    hi.row_map(lambda v: hi.mul_f32(v, inv), o_acc[i], [o_acc[i]], n=dv)
+                hxl.barrier()
+                with hxl.leader():  # synchronous copies: o is free when worker 0 returns
+                    for g in range(group):
+                        hi.copy(
+                            hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)),
+                            hxl.rows(o_acc, g * npos, npos, cols=(0, dv)),
+                        )
 
         def heads_of(j):
             """Group ``j``: its first query head and its KV head."""

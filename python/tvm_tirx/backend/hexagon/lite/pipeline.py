@@ -187,10 +187,24 @@ def _between(i, lo: int, hi):
     return upper if lo == 0 else _tx.And(i >= lo, upper)
 
 
+def _parse_load(entry_load, last: int) -> tuple[VBuf, Callable, int]:
+    """Normalize a ``loads`` entry to ``(slots, src, release_stage)``."""
+    if len(entry_load) == 2:
+        return entry_load[0], entry_load[1], last
+    if len(entry_load) == 3:
+        slots, src, release = entry_load
+        if not isinstance(release, int) or isinstance(release, bool) or not 0 <= release <= last:
+            raise ValueError(f"load release stage must be an int in 0..{last}, got {release!r}")
+        return slots, src, release
+    raise ValueError(
+        f"load entry must be (slots, src) or (slots, src, release), got {entry_load!r}"
+    )
+
+
 def stream(
     n,
     *,
-    loads: Sequence[tuple[VBuf, Callable]] = (),
+    loads: Sequence[tuple[VBuf, Callable] | tuple[VBuf, Callable, int]] = (),
     stores: Sequence[tuple[VBuf, Callable]] = (),
     compute: Callable | Stage | None = None,
     stages: Sequence[Callable | Stage] | None = None,
@@ -203,9 +217,14 @@ def stream(
     ----------
     n : int or Expr
         Number of tasks for this worker (may be a runtime value).
-    loads : [(slots, src)]
+    loads : [(slots, src)] or [(slots, src, release)]
         ``slots`` is a VTCM buffer with ``depth`` stages; ``src(t)`` returns the
-        DDR rows (``hxl.rows``) task ``t`` reads into ``slots[t % depth]``.
+        DDR rows (``hxl.rows``) task ``t`` reads into ``slots[t % depth]``.  In
+        a ``shared=True`` load-only stream, an optional ``release`` stage index
+        (``0 <= release < len(stages)``, in non-decreasing order across loads)
+        lets a buffer be refilled right after the barrier closing stage
+        ``release``, requiring only ``depth + release`` slots (default
+        ``depth=2``) instead of ``len(stages) + 1``.
     stores : [(slots, dst)]
         ``dst(t)`` returns the DDR rows that ``slots[t % depth]`` goes to.
     compute : (t, ins, outs) -> None, or hxl.stage(...)
@@ -218,7 +237,9 @@ def stream(
     depth : int
         Ring depth, at least the number of stages.  Default: one more than
         the stages (double buffering for one stage), so that a task's loads
-        run under the iteration before it.
+        run under the iteration before it.  With per-load ``release`` stages,
+        ``depth`` is the prologue fill depth (default 2, at least 2) and each
+        load needs ``depth + release`` slots.
     shared : bool
         One stream for the team (see the module docstring): team-shared
         slots, worker 0 moves the data, every worker computes, one barrier
@@ -238,25 +259,46 @@ def stream(
         raise ValueError("stages must not be empty")
     if not loads and not stores:
         raise ValueError("stream needs at least one load or store")
-    if depth is None:
-        depth = n_stages + 1
-    if not isinstance(depth, int) or depth < 1:
-        raise ValueError(f"depth must be a positive int, got {depth!r}")
-    if depth < n_stages:
-        raise ValueError(
-            f"a {n_stages}-stage stream needs depth >= {n_stages}: a task keeps its slots "
-            "from its first stage to its last"
-        )
-    if shared and depth < n_stages + 1:
-        raise ValueError(
-            f"a shared {n_stages}-stage stream needs depth >= {n_stages + 1}: worker 0 pushes "
-            "a task's stores and refills its slots one barrier after its last stage"
-        )
-    for slots, _ in loads:
-        _check_slots("load", slots, depth, shared)
-    for slots, _ in stores:
-        _check_slots("store", slots, depth, shared)
     last = n_stages - 1
+    parsed_loads = [_parse_load(entry_load, last) for entry_load in loads]
+    early_release = any(rel < last for _, _, rel in parsed_loads)
+    if early_release:
+        if not shared:
+            raise ValueError("per-load release stages are only supported for shared=True streams")
+        if stores:
+            raise ValueError("per-load release stages cannot be combined with stores")
+        releases = [rel for _, _, rel in parsed_loads]
+        if releases != sorted(releases):
+            raise ValueError(
+                f"loads with release stages must be in non-decreasing stage order, got {releases}"
+            )
+        fill_depth = 2 if depth is None else depth
+        if not isinstance(fill_depth, int) or isinstance(fill_depth, bool) or fill_depth < 2:
+            raise ValueError(f"depth must be an int >= 2 with per-load release, got {fill_depth!r}")
+        load_specs = [(slots, src, rel, fill_depth + rel) for slots, src, rel in parsed_loads]
+        for slots, _, _, slot_depth in load_specs:
+            _check_slots("load", slots, slot_depth, shared)
+    else:
+        if depth is None:
+            depth = n_stages + 1
+        if not isinstance(depth, int) or depth < 1:
+            raise ValueError(f"depth must be a positive int, got {depth!r}")
+        if depth < n_stages:
+            raise ValueError(
+                f"a {n_stages}-stage stream needs depth >= {n_stages}: a task keeps its slots "
+                "from its first stage to its last"
+            )
+        if shared and depth < n_stages + 1:
+            raise ValueError(
+                f"a shared {n_stages}-stage stream needs depth >= {n_stages + 1}: worker 0 pushes "
+                "a task's stores and refills its slots one barrier after its last stage"
+            )
+        fill_depth = depth
+        load_specs = [(slots, src, last, depth) for slots, src, _ in parsed_loads]
+        for slots, _, _, slot_depth in load_specs:
+            _check_slots("load", slots, slot_depth, shared)
+    for slots, _ in stores:
+        _check_slots("store", slots, fill_depth, shared)
 
     def push_load(slots, src, t, slot):
         ddr = src(t)
@@ -273,35 +315,36 @@ def stream(
     def call(fn, t):
         """``fn`` on task ``t``'s stage views of the load and store buffers."""
         if fn is not None:
-            slot = t % depth if depth > 1 else 0
-            fn(t, [s[slot] for s, _ in loads], [s[slot] for s, _ in stores])
+            ins = [s[t % d if d > 1 else 0] for s, _, _, d in load_specs]
+            outs = [s[t % fill_depth if fill_depth > 1 else 0] for s, _ in stores]
+            fn(t, ins, outs)
 
     def finish(t):
         """Task ``t`` is done: its stores, and the refill of its load slots."""
-        slot = t % depth if depth > 1 else 0
+        slot = t % fill_depth if fill_depth > 1 else 0
         for slots, dst in stores:
             push_store(slots, dst, t, slot)
-        if loads:
+        if load_specs and not early_release:
 
             def refill():
-                for slots, src in loads:
-                    push_load(slots, src, t + depth, slot)
+                for slots, src, _, _ in load_specs:
+                    push_load(slots, src, t + fill_depth, slot)
 
-            _guarded(t + depth < n, refill)
+            _guarded(t + fill_depth < n, refill)
 
     def fill_ring():
-        for b in range(depth):
+        for b in range(fill_depth):
 
             def fill(b=b):
                 for slots, _ in stores:
                     push_dummy(slots, b)
-                for slots, src in loads:
+                for slots, src, _, _ in load_specs:
                     push_load(slots, src, b, b)
 
             _guarded(b < n, fill)
 
     def pops():
-        for _ in range(len(stores) + len(loads)):
+        for _ in range(len(stores) + len(load_specs)):
             T.hexagon.dma_pop()
 
     if shared:
@@ -341,8 +384,22 @@ def stream(
                 if k == 0 or stages[k].before is not None:
                     _guarded(active, before)
                 _guarded(meet, entry.barrier)
-                if k == 0 or stages[k - 1].after is not None:
+                has_after = (not early_release and k == 0) or stages[k - 1].after is not None
+                if has_after:
                     _guarded(ended, after)
+                if early_release and not (isinstance(n, int) and n <= fill_depth):
+                    rel_stage = last if k == 0 else k - 1
+                    refill_loads = [spec for spec in load_specs if spec[2] == rel_stage]
+                    if refill_loads:
+                        nxt = (i - 1) + fill_depth if k == 0 else i + fill_depth
+                        cond = _tx.And(i >= 1, nxt < n) if k == 0 else nxt < n
+
+                        def refill_early(refill_loads=refill_loads, nxt=nxt):
+                            with entry.leader():
+                                for slots, src, _, slot_depth in refill_loads:
+                                    push_load(slots, src, nxt, nxt % slot_depth)
+
+                        _guarded(cond, refill_early)
                 if stages[k].work is not None:
                     _guarded(active, lambda k=k, task=task: call(stages[k].work, task))
         with entry.leader():

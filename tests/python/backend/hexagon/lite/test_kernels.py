@@ -734,6 +734,33 @@ def test_flash_attn_streamed_softmax_masks_keys_by_the_mask_bits():
         assert f"{lowest}: T.let[T.float16x64] = T.reinterpret(T.hvx.Vh_vsplat_R(64511)" in script
 
 
+def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
+    """Streamed FA (bc >= 128) packs m_run / l_run / alpha 32 rows per vector, reuses
+    sp_tiles in place (3 stages) and releases K / V / mask DMA slots early."""
+    # P1..P4 at bc=512 and bc=1024: layout() matches traced VTCM and reduces query blocks.
+    expected_blocks = {
+        ("P1", 512): 12,
+        ("P1", 1024): 25,
+        ("P2", 512): 4,
+        ("P2", 1024): 9,
+        ("P3", 512): 4,
+        ("P3", 1024): 9,
+        ("P4", 512): 18,
+        ("P4", 1024): 36,
+    }
+    for (name, bc), want_blocks in expected_blocks.items():
+        hs, nh, g, kv, nb = flash_attn.PREFILL_CASES[name]
+        plan = flash_attn.layout(nb, kv, hs, bc=bc, mask=True, heads=nh * g, kv_heads=nh)
+        assert plan.blocks == want_blocks and plan.vtcm <= hxl.vtcm_budget(), (name, bc, plan)
+        kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
+        assert kernel.session.vtcm_bytes() == plan.vtcm, (name, bc)
+    script = flash_attn.make_ggml_kernel(64, 1, 4, 256, 32, bc=128).func.script()
+    assert "sp_tiles" in script and "s_tiles" not in script and "p_tiles" not in script
+    assert "T.hvx.V_valign_VVI(" in script
+    # Q load (4 heads) and Out store (4 heads) are each batched into one dma_wait(0).
+    assert script.count("T.hexagon.dma_wait(0)") == 2
+
+
 def test_flash_attn_reference_checks_the_kv_head_rows():
     data = flash_attn.inputs(8, 64, 64, mask=True, heads=2, kv_heads=2, kv_head_rows=128)
     with pytest.raises(ValueError, match="not 2 heads x 64"):

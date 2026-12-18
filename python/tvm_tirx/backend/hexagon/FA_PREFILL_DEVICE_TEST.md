@@ -48,6 +48,39 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.16 #40 真机复测之后：打包 32 行状态、原地复用 `sp_tiles`、提前释放 DMA 槽位、批量 Q/Out DMA
+
+**#40 实测结论与瓶颈归因**
+
+- #40（`b16ef85c`）在 SM8750 / HTP0 上的 bc 扫描全部通过正确性门（clean OK、poison FAIL、回退 OK/OK）：
+  - P2 / P3 最佳均为 `bc=512`：**9,451 µs** / **35,530 µs**（比 native 快 **35.1%**，`0.649×`），但在 `bc=1024` 反弹到 12,868 / 43,959 µs。
+  - P1 / P4 最佳为 `bc=1024`：**68,700 µs**（`1.070×`）/ **112,970 µs**（`1.046×`），`bc=128` 仍慢 2.70× / 3.06×。
+- 对 20 组实测数据按 `kv / bc` 做斜率拆解并核对源码，指向三处结构性开销（详见 [STRATEGY.md](STRATEGY.md)）：
+  1. **每 `(row, kv_block)` 的 softmax 尾声开销（约 32 ns/行/块，与 `d` 基本无关）**：`softmax_streamed` 对每一行单独调一次 32-lane 的 `hi.exp_f32`（浪费 31/32 通道），且 `m_run` / `l_run` / `alpha` 每行占 128B。P4（26.2 万行）和 P1（13.1 万行）受此拖累最重。
+  2. **VTCM 约 38%–62% 可回收浪费**：`s_tiles` 与 `p_tiles` 分开双缓冲（P4 `bc=512` 合计 5.12 MiB），`k`/`v`/`mask` 统一开 4 份槽位（`DEPTH=4`），`m_run`/`l_run`/`alpha` 占 512 B/行。导致 `bc=1024` 时 `Br` 崩塌（P2/P3 `q_blocks` 从 5 暴涨到 20，P3 K/V DMA 达 1.34 GB；P1/P4 `q_blocks` 分别达 40 / 52）。
+  3. **Q/Out 的 `G` 个 head 拷贝逐个 `dma_wait(0)` 串行化**，以及 PR #31/#34 遗留的 barrier / HMX 前 `syncht` 尚未消融。
+
+**这一轮改动（只改 Python，不改 `bc=64` 路径）**
+
+1. **打包 32 行状态（`streamed`，`bc >= 128`）**：
+   - `m_run`、`l_run`、`alpha` 从 `(rows, 32)` 缩到 `(mct, 32)`（32× 压缩，每行 4B）。
+   - `softmax_streamed` 按 32 行 tile 并行（`hxl.parallel(mt)`）：Pass 1 用 `V_valign_VVI(..., 4)` 将 16 对行的最大分数打包进 1 个 HVX 向量，`f16_to_f32` 展开成 32 行 f32，**每 32 行只调 1 次 `hi.exp_f32`**（且在 `exp_f32` 前先存 `m_run`，零额外活跃向量，保证 0 `qf32` 溢出）；Pass 2 用 `splat_lane_f32` + `V_vror_VR(4)` 广播 `m_pair`，行和同样用 `V_valign_VVI(..., 4)` 打包，1 条向量指令更新 `l_run`。
+   - `accumulate` 每 32 行只读一次 `alpha` 并将 `a0`/`a1` 外提到 `dvt` 循环外；最终 `O = o / l` **每 32 行只调 1 次 `hi.inverse_f32`**。
+2. **原地复用 `sp_tiles`（`stages=3` 替换 `s_tiles(2) + p_tiles(2)`）**：保持 HMX `QK`/`PV` 重叠且无数据竞争，S/P VTCM 减少 25%。
+3. **`hxl.stream` 支持按 load 独立提前释放槽位（`k` 2 槽、`v`/`mask` 3 槽，转换型 KV 为 `k`/`v` 2 槽、`mask` 4 槽）**：P1–P4 的 `q_blocks` 大幅下降（例如 P1 `bc=512` 18→12、`bc=1024` 40→25；P2/P3 `bc=512` 5→4 且 `mt=24` 整除 6 线程、`bc=1024` 20→9；P4 `bc=512` 25→18、`bc=1024` 52→36）。
+4. **批量 Q/Out DMA（`hi.copy_all`）**：每个 Q-block 的 `G` 个 head 连续入队，只做一次 `dma_wait(0)`。
+5. **`bc=64` 保持逐字节不变**：默认 57 内核对象哈希不变，仍作为构建管线对照。
+
+**下一步（真机与本地验证）**
+
+1. 切到本分支，跑本地编译与 harness 门禁（不用重编 C++，如已含 #38）：
+   - `python -m pytest -v tests/python/backend/hexagon/codegen`（必须全绿，尤其是 `test_qf_spills.py` 确认 0 `qf32` 溢出）；
+   - `python -m pytest -v tests/python/backend/hexagon/lite/test_lite.py -k "copy_all or early_release"`；
+   - `python -m pytest -v tests/python/backend/hexagon/lite/test_kernels.py -k flash_attn`（含 `HARNESS_PREFILL_CASES` 全部 clean）。
+2. 默认 `bc=64` 核对 57 内核哈希不变（`8d3b0597…` / `274eadbb…`）。
+3. `bc` 扫描：`bc = 256, 384, 512, 1024`，照 0.15 节流程走 clean → 毒值 → 回退 → 3 轮 perf 中位数（并与 #40 和 native 同表对比）。
+4. **单独做一次 `syncht` 消融（在最佳 `bc` 上，不混入代码改动）**：在 skel 中加 `-DTIRX_HEXAGON_BARRIER_NO_SYNCHT` 先过 clean/poison/fallback，再测 perf，确认 barrier `syncht` 的真实耗时与必要性。
+
 ## 0.15 本地那份"追不平是物理约束"的总结之后：softmax 照原版改成 fp16 + exp2；harness 补上 P1–P4 的调度
 
 **结论**

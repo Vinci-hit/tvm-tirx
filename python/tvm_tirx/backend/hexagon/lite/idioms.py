@@ -2117,6 +2117,16 @@ def copy(dst: Rows, src: Rows, *, block: int = MAX_DMA_ROWS, in_flight: int = 8)
     _push_windows([(dst, src)], block, in_flight)
 
 
+def copy_all(pairs: Sequence[tuple[Rows, Rows]], *, block: int = MAX_DMA_ROWS, in_flight: int = 8):
+    """Synchronous DMA copy of several ``(dst, src)`` windows, ending in one ``dma_wait(0)``.
+
+    Pushes every window's descriptors back to back (at most ``in_flight``
+    outstanding) and waits once at the end, avoiding a stall between adjacent
+    windows such as the ``G`` stacked heads of grouped-query attention.
+    """
+    _push_windows(list(pairs), block, in_flight)
+
+
 def wrap_runs(n_dst: int, n_src: int, first: int) -> list[tuple[int, int, int]]:
     """``[(dst0, src0, count), ...]``: ``n_dst`` elements read cyclically from ``n_src``.
 
@@ -2259,6 +2269,7 @@ __all__ = [
     "clamp_f32",
     "const_vec",
     "copy",
+    "copy_all",
     "copy_shared",
     "copy_wrapped",
     "deinterleave_f32",

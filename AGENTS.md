@@ -224,8 +224,25 @@ the Rust unit tests; CUDA queries are skipped when its runtime is unavailable.
 EXTRA builds alternate GPU backends without tests. Executable entry points are
 in `tests/scripts/`.
 
+## Hexagon backend strategy
+
+Before making changes under `python/tvm_tirx/backend/hexagon/`, `src/backend/hexagon/`, or
+`rust/tirx-hexagon-harness/`, read `python/tvm_tirx/backend/hexagon/STRATEGY.md` and follow its
+guardrails:
+
+- **Freeze CPU harness expansion**: do not add new features to `backend/hexagon/harness/` or
+  `rust/tirx-hexagon-harness/` (bugfixes unblocking active kernel work only).
+- **Stop horizontal static-shape kernel sprawl**: do not add new static-shape op modules under
+  `backend/hexagon/kernels/` until `FLASH_ATTN_EXT` and HMX `MUL_MAT` (`f16`/`q4_0`/`q8_0`) beat
+  native HTP on SM8750 and support runtime dynamic shapes (`nq`, `nkv`, `m`).
+- **Hardware-first performance discipline**: every Hexagon `[PERF]` PR must target a specific
+  hardware bottleneck (VTCM layout, per-row vectorization, HMX fusion, mask skipping, sync
+  overhead), pass `test_machine_verifier.py` and `test_qf_spills.py`, and specify an ablatable
+  device verification check.
+
 ## Further reading
 
+- `python/tvm_tirx/backend/hexagon/STRATEGY.md` — Hexagon backend roadmap and guardrails.
 - `docs/README.md` — local documentation build.
 - `docs/reference/python/index.rst` — public Python API organization.
 - `pyproject.toml` — package metadata, dependency groups, and Python tooling.
