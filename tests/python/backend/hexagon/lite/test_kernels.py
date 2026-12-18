@@ -708,30 +708,87 @@ def test_flash_attn_fixes_the_masks_minus_infinity_before_widening():
         assert f"Vh_vshuff_Vh({v})" not in script
 
 
-def test_flash_attn_streamed_softmax_masks_keys_by_the_mask_bits():
+#: f16 bits of the streamed softmax's constants.
+MASKED_BITS = 52224  # -16, llama.cpp's threshold
+LOWEST_BITS = 64511  # -65504
+PREPARED_MASKED_BITS = 63488  # -32768
+LOG2E_BITS = 15813
+
+
+def _splat(script, var, bits):
+    return f"{var}: T.let[T.float16x64] = T.reinterpret(T.hvx.Vh_vsplat_R({bits})" in script
+
+
+@pytest.mark.parametrize("path", ["two rows", "shared row", "prepared"])
+def test_flash_attn_streamed_softmax_masks_keys_by_the_mask_bits(monkeypatch, path):
     """The fp16 softmax (bc >= 128) decides which keys are masked from the mask's bits
-    (above -16, llama.cpp's threshold) and muxes -65504 in for them, so whatever the
-    device's qf16 multiply makes of a -inf (qf16 has no infinity) never reaches S.
-    The harness computes qf16 as IEEE halves, where -inf would pass anyway."""
+    (above -16, llama.cpp's threshold) and muxes a finite value in for them, so whatever
+    the device's qf16 multiply makes of a -inf (qf16 has no infinity) never reaches S.
+    The harness computes qf16 as IEEE halves, where -inf would pass anyway.
+
+    ``two rows`` (heads stacked head after head): Pass 1 interleaves the mask rows of a
+    tile row pair like the tile (``vshuff``) and muxes -65504 in.  ``shared row``
+    (token-major heads, even G, ``PREPARE_MASK = False``): one row, its halves
+    interleaved, then ``vshuffe`` / ``vshuffo`` give both lanes of each key.
+    ``prepared``: ``scan_mask`` muxes -32768 in once a position and writes the row back
+    scaled and interleaved; Pass 1 only adds it."""
+    if path == "two rows":
+        monkeypatch.setattr(flash_attn, "INTERLEAVE_HEADS", False)
+    elif path == "shared row":
+        monkeypatch.setattr(flash_attn, "PREPARE_MASK", False)
     script = flash_attn.make_ggml_kernel(64, 1, 4, 256, 8, bc=128).func.script()
-    rows = re.findall(r"(v_\d+): T\.let\[T\.float16x64\] = mask\[", script)
-    assert len(rows) == 2, rows
-    pair = re.search(rf"(v_\d+): \S+ = T\.hvx\.W_vshuff_VVR\({rows[0]}, {rows[1]}, -2\)", script)
-    assert pair, "the two mask rows are not interleaved like the tile"
-    for half in ("V_lo_W", "V_hi_W"):
-        m = rf"T\.hvx\.{half}\({pair.group(1)}\)"
+    loads = re.findall(r"(v_\d+): T\.let\[T\.float16x64\] = mask\[", script)
+    if path == "two rows":
+        assert len(loads) == 2, loads
+        pair = re.search(
+            rf"(v_\d+): \S+ = T\.hvx\.W_vshuff_VVR\({loads[0]}, {loads[1]}, -2\)", script
+        )
+        assert pair, "the two mask rows are not interleaved like the tile"
+        halves = [rf"T\.hvx\.{half}\({pair.group(1)}\)" for half in ("V_lo_W", "V_hi_W")]
+    else:
+        for v in loads:
+            assert not re.search(rf"W_vshuff_VVR\([^)]*\b{v}\b", script), v
+        if path == "shared row":
+            row = re.search(
+                r"(v_\d+): T\.let\[T\.int16x64\] = T\.hvx\.Vh_vshuff_Vh\((v_\d+)\)", script
+            )
+            assert row and row.group(2) in loads, "the row's halves are not interleaved"
+            row = row.group(1)
+        else:
+            row = next(v for v in loads if f"Vh_vshuffe_VhVh({v}, {v})" in script)
+        halves = []
+        for op in ("Vh_vshuffe_VhVh", "Vh_vshuffo_VhVh"):
+            half = re.search(rf"(v_\d+): \S+ = T\.hvx\.{op}\({row}, {row}\)", script)
+            assert half, op
+            halves.append(half.group(1))
+    if path == "prepared":
+        for half in halves:  # Pass 1 adds the prepared row: no compare, no multiply
+            assert f"T.hvx.Vhf_equals_Vqf16(T.hvx.Vqf16_vadd_VhfVhf({half}, v_" in script
+            assert f"Q_vcmp_gt_VhfVhf({half}," not in script
+        written = re.findall(
+            r"mask\[[^\]]+\] = T\.reinterpret\(T\.hvx\.Vh_vshuff_Vh\(T\.hvx\.V_vmux_QVV\("
+            r"T\.hvx\.Q_vcmp_gt_VhfVhf\((v_\d+), (v_\d+)\), T\.hvx\.Vhf_equals_Vqf16\("
+            r"T\.hvx\.Vqf16_vmpy_VhfVhf\(\1, (v_\d+)\)\), (v_\d+)\)\)",
+            script,
+        )
+        assert len(written) == 2, written  # the scan: both 64-key chunks of a position
+        for load, threshold, log2e, masked in written:
+            assert load in loads
+            assert _splat(script, threshold, MASKED_BITS)
+            assert _splat(script, log2e, LOG2E_BITS)
+            assert _splat(script, masked, PREPARED_MASKED_BITS)
+        return
+    for m in halves:
         picked = re.search(
             rf"T\.hvx\.V_vmux_QVV\(T\.hvx\.Q_vcmp_gt_VhfVhf\({m}, (v_\d+)\), "
             rf"T\.hvx\.Vhf_equals_Vqf16\(T\.hvx\.Vqf16_vadd_Vqf16Vhf\("
             rf"T\.hvx\.Vqf16_vmpy_VhfVhf\({m}, v_\d+\), v_\d+\)\), (v_\d+)\)",
             script,
         )
-        assert picked, half
+        assert picked, m
         threshold, lowest = picked.groups()
-        assert (
-            f"{threshold}: T.let[T.float16x64] = T.reinterpret(T.hvx.Vh_vsplat_R(52224)" in script
-        )
-        assert f"{lowest}: T.let[T.float16x64] = T.reinterpret(T.hvx.Vh_vsplat_R(64511)" in script
+        assert _splat(script, threshold, MASKED_BITS)
+        assert _splat(script, lowest, LOWEST_BITS)
 
 
 def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
@@ -784,6 +841,81 @@ def test_flash_attn_streamed_split_batches_are_clean(workers):
     data["Mask"] = mask
     ref = functools.partial(flash_attn.reference, scale=hs**-0.5, **heads_kw)
     assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_skips_blocks_the_mask_covers_whole(monkeypatch):
+    """Keys 160.. are masked for every query, so their 32 x 32 blocks are masked whole:
+    HMX never computes their S nor reads their V, and NaN there changes nothing (a KV
+    cache's unused cells).  Without the skipping the NaN of V reaches every row."""
+    hs, nh, g, kv, nb, bc = 64, 1, 4, 256, 56, 128
+    heads_kw = dict(heads=nh * g, kv_heads=nh, kv_head_rows=2 * kv)
+    data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
+    data["Mask"] = np.triu(np.full((nb, kv), -np.inf, np.float16), 101)  # key j <= i + 100
+    clean = {name: value.copy() for name, value in data.items()}
+    for t in ("K", "V"):
+        data[t][160:kv] = np.nan  # the head's keys 160..255
+        clean[t][160:kv] = 0
+    want = flash_attn.reference(**clean, scale=hs**-0.5, **heads_kw)
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
+    assert kernel.func.script().count("hmx_push_masked") == 2
+    assert_clean(kernel.check(data, lambda **_: want, rtol=1e-2, atol=2e-3))
+    monkeypatch.setattr(flash_attn, "SKIP_MASKED_TILES", False)
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
+    assert "hmx_push_masked" not in kernel.func.script()
+    report = kernel.check(data, lambda **_: want, rtol=1e-2, atol=2e-3)
+    assert "mismatch" in {f.kind for f in report.findings}, report.format()
+
+
+@pytest.mark.parametrize("interleave", [True, False])
+def test_flash_attn_causal_prefill_is_clean(monkeypatch, interleave):
+    """A causal prompt (key j for query i <= j): half the blocks are masked whole and are
+    skipped, and the scan prepares the mask (G = 4).  Head-major stacking
+    (``INTERLEAVE_HEADS = False``) turns the skipping off for GQA."""
+    monkeypatch.setattr(flash_attn, "INTERLEAVE_HEADS", interleave)
+    hs, nh, g, kv, nb = 64, 2, 4, 256, 256
+    options = {"bc": 128, "m_block": 96}
+    assert flash_attn.skips_masked_tiles(128, True, g) == interleave
+    heads_kw = dict(heads=nh * g, kv_heads=nh, kv_head_rows=2 * kv)
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, **options)
+    data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
+    data["Mask"] = np.triu(np.full((nb, kv), -np.inf, np.float16), 1)
+    ref = functools.partial(flash_attn.reference, scale=hs**-0.5, **heads_kw)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+@pytest.mark.parametrize("group", [1, 3])
+def test_flash_attn_mask_paths_are_clean(group):
+    """G = 1: the scan prepares the mask, and Pass 1 interleaves two prepared rows a
+    pair.  G = 3: token-major heads whose positions straddle row tiles and row pairs:
+    two raw rows a pair, nothing prepared.  kv = 320: a short last block (64 keys)."""
+    hs, nh, kv, nb, bc = 64, 1, 320, 40, 128
+    assert flash_attn.skips_masked_tiles(bc, True, group)
+    assert flash_attn.prepares_mask(bc, True, group) == (group == 1)
+    heads_kw = dict(heads=nh * group, kv_heads=nh, kv_head_rows=2 * kv)
+    kernel = flash_attn.make_ggml_kernel(hs, nh, group, kv, nb, bc=bc)
+    data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
+    data["Mask"] = flash_attn.ggml_mask(nb, kv, blocks=3, seed=2)  # 55% of the short block
+    assert np.isfinite(data["Mask"]).any(axis=1).all()
+    ref = functools.partial(flash_attn.reference, scale=hs**-0.5, **heads_kw)
+    assert_clean(kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+def test_flash_attn_skipping_switches_and_vtcm():
+    # Streamed rows with a mask skip; f32 rows (bc = 64) and unmasked kernels do not.
+    assert flash_attn.skips_masked_tiles(128, True, 4)
+    assert not flash_attn.skips_masked_tiles(64, True, 4)
+    assert not flash_attn.skips_masked_tiles(128, False, 4)
+    assert flash_attn.interleaves_heads(128, 6) and not flash_attn.interleaves_heads(128, 1)
+    # G divides 32: the scan prepares the mask.  G = 6: its rows straddle row tiles.
+    assert flash_attn.prepares_mask(128, True, 4) and flash_attn.prepares_mask(128, True, 1)
+    assert not flash_attn.prepares_mask(128, True, 6)
+    # The flags are in the plan: 128 B per row tile, 3 blocks deep.
+    plan = flash_attn.layout(512, 4096, 128, bc=512, mask=True, heads=4, kv_heads=1)
+    sizes = flash_attn._sizes(plan.m_tiles, 128, 128, 512, True, "f16", plan.q_rows, skip=True)
+    assert sizes["tile_flags"] == 3 * 128 * plan.m_tiles
+    assert plan.vtcm == sum(sizes.values())
+    kernel = flash_attn.make_ggml_kernel(128, 1, 4, 4096, 512, bc=512)
+    assert kernel.session.vtcm_bytes() == plan.vtcm
 
 
 def test_flash_attn_reference_checks_the_kv_head_rows():

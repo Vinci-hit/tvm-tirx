@@ -91,7 +91,7 @@ import functools
 import numpy as np
 
 import tvm_tirx.backend.hexagon.lite as hxl
-from tvm_tirx.backend.hexagon import quant
+from tvm_tirx.backend.hexagon import hmx, quant
 from tvm_tirx.backend.hexagon.kernels import blocking
 from tvm_tirx.backend.hexagon.lite import idioms as hi
 
@@ -140,6 +140,36 @@ LOWEST_F16 = -65504.0
 #: A mask value at or below this masks its key in the streamed softmax (llama.cpp's
 #: ``v_threshold``); ``exp(-16)`` is 1e-7 of the row's largest weight.
 MASKED_F16 = -16.0
+
+#: Streamed rows with a mask skip the work of 32 x 32 blocks that the mask covers whole
+#: (llama.cpp's ``tile_cmask``): stage 0 scans each KV block's mask into flags per row
+#: tile and 32-key column tile (``scan_mask``); HMX leaves the blocks out of ``S = Q K^T``
+#: and of ``P V`` (``hmx_push_masked``).  The softmax still walks every 64-key chunk
+#: with a key: any branch around its column loops (a range per row tile, or skipping
+#: a row tile with none) makes LLVM spill exp2's constants in Pass 2 (P4, ``bc = 2048``:
+#: 16 or 17 packets per 128 scores, not 14).  With G > 1 heads it needs
+#: ``INTERLEAVE_HEADS``.  False: every block, as before (for a device A/B run).
+SKIP_MASKED_TILES = True
+#: Streamed rows of G > 1 query heads stack token-major, as llama.cpp's do: row
+#: ``i * G + g`` is position ``i`` of head ``g``.  A 32-row tile then holds 32 / G positions,
+#: so more of its 32 x 32 blocks are masked whole (``SKIP_MASKED_TILES``), and with an even
+#: G both rows of a tile row pair are one position: Pass 1 loads its mask row once.
+#: False: head after head (row ``g * npos + i``), as before.
+INTERLEAVE_HEADS = True
+#: Chunk maxima one pass of ``scan_mask`` keeps in registers (64 keys a vector).
+SCAN_CHUNKS = 8
+#: When it skips blocks and G divides 32 (each mask row then belongs to one row tile),
+#: ``scan_mask`` also writes each mask row back ready to add: ``mask * log2 e``, or
+#: ``PREPARED_MASKED_F16`` for a masked key, and with an even G its halves interleaved
+#: (``vshuff``), so that ``vshuffe`` / ``vshuffo`` of one vector give the mask of both
+#: rows of a tile row pair.  Pass 1 then only adds it: no multiply, compare or mux per
+#: row pair, once a position instead of G times (P1, ``bc = 1024``: 5 packets per 128
+#: scores instead of 7).  False: Pass 1 masks the raw rows, as before.
+PREPARE_MASK = True
+#: A masked key in a prepared mask: finite after a score is added (``LOWEST_F16`` would
+#: round to -inf for a negative score, and qf16 has no infinity), and far enough down
+#: that ``2**(x - m)`` is 0 next to any key the row keeps.
+PREPARED_MASKED_F16 = -32768.0
 
 #: How K and V may be stored.
 KV_TYPES = ("f16", "bf16", "f8_e4m3", "q8_0", "q4_0")
@@ -212,6 +242,22 @@ def kv_row(kv_type: str, d: int) -> KvRow:
     return KvRow("uint16", width, -(-(width + 64) // 64) * 64)  # room for the unaligned loads
 
 
+def interleaves_heads(bc: int, group: int) -> bool:
+    """Whether the stacked rows of ``group`` heads go token-major (``INTERLEAVE_HEADS``)."""
+    return bc // TILE > ROW_TILES_IN_REGISTERS and group > 1 and INTERLEAVE_HEADS
+
+
+def skips_masked_tiles(bc: int, mask: bool, group: int) -> bool:
+    """Whether the kernel skips fully masked 32 x 32 blocks (``SKIP_MASKED_TILES``)."""
+    streamed = bc // TILE > ROW_TILES_IN_REGISTERS
+    return streamed and mask and SKIP_MASKED_TILES and (group == 1 or interleaves_heads(bc, group))
+
+
+def prepares_mask(bc: int, mask: bool, group: int) -> bool:
+    """Whether ``scan_mask`` writes the mask back ready to add (``PREPARE_MASK``)."""
+    return skips_masked_tiles(bc, mask, group) and TILE % group == 0 and PREPARE_MASK
+
+
 def _sizes(
     mct: int,
     dk: int,
@@ -221,6 +267,7 @@ def _sizes(
     kv_type: str,
     q_rows: int | None = None,
     workers: int = 6,
+    skip: bool = False,
 ) -> dict[str, int]:
     """The VTCM buffers of :func:`make_kernel`, in bytes, by name."""
     dkp, dvp = padded(dk), padded(dv)
@@ -263,6 +310,8 @@ def _sizes(
     if mask:
         mask_rows = rows if q_rows is None else q_rows
         sizes["mask"] = hxl.vtcm_bytes((mask_rows, bc), "float16", stages=mask_depth)
+    if skip:
+        sizes["tile_flags"] = hxl.vtcm_bytes((mct, 64), "uint16", stages=3)
     return sizes
 
 
@@ -301,9 +350,11 @@ def layout(
     group = group_size(heads, heads if kv_heads is None else kv_heads, mask_heads)
     budget = hxl.vtcm_budget() if budget is None else budget
 
+    skip = skips_masked_tiles(bc, mask, group)
+
     def plan(br):  # br query positions per block
         mct = -(-group * br // TILE)
-        sizes = _sizes(mct, d, dv, bc, mask, kv_type, q_rows=br, workers=workers)
+        sizes = _sizes(mct, d, dv, bc, mask, kv_type, q_rows=br, workers=workers, skip=skip)
         return Layout(mct, -(-nq // br), sum(sizes.values()), br, group)
 
     if m_block is not None:
@@ -410,6 +461,10 @@ def make_kernel(
     mask_depth = (4 if converted else 3) if streamed else depth
     state_shape = (rows,) if streamed else (rows, 32)
     token_major = qkv == "token_major"
+    interleave = interleaves_heads(bc, group)  # stacked row i * G + g: position i of head g
+    skip = skips_masked_tiles(bc, mask, group)  # leave fully masked 32 x 32 blocks out
+    prepare = prepares_mask(bc, mask, group)  # scan_mask writes the mask back ready to add
+    shared = interleave and group % 2 == 0  # both rows of a tile row pair: one position
 
     def head_rows(t, head_stride, h, r0, n, w):
         """Rows ``r0 .. r0 + n - 1`` of head ``h`` of ``t`` (``w`` elements a row).
@@ -464,6 +519,10 @@ def make_kernel(
             s_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="s_tiles")
             p_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="p_tiles")
         pv_tiles = hxl.hmx_tiles(mct * dvt, stages=2, name="pv_tiles")
+        if skip:
+            # Per row tile of a KV block: a flag per 32-key column tile holding a key that
+            # some row of the tile keeps (read by both HMX jobs: three blocks deep).
+            tile_flags = hxl.vtcm((mct, 64), "uint16", stages=3, name="tile_flags")
         hxl.device_entry(workers=workers)
         if streamed:
             # Per-worker 1-row-pair staging buffer (disjoint TBAA from sp_tiles so LLVM
@@ -474,6 +533,12 @@ def make_kernel(
             w_alpha = hxl.vtcm((32,), "float32", name="w_alpha")
             w_tmp = hxl.vtcm((32,), "float32", name="w_tmp")
         zero, neg = hi.splat_f32(0.0), hi.splat_f32(NEG_BIG)
+        if skip:
+            # A masked S job leaves the tiles of masked blocks as they were, and the softmax
+            # reads some of them (and masks every score): zeros until a job writes them.
+            with hxl.parallel(3 * mct * ct) as i:
+                for v in range(TILE // 2):
+                    sp_tiles[i // (mct * ct)].vstore(i % (mct * ct), 64 * v, hxl.hvx.V_vzero())
 
         with hxl.leader():
             # Rows that stream take S in log2 units (their softmax is 2**x).
@@ -497,10 +562,27 @@ def make_kernel(
 
         def block(qh0, kvh, row0, npos):
             """Query positions ``row0 .. row0 + npos - 1`` of heads ``qh0 .. qh0 + group - 1``
-            (stacked: row ``g * npos + i`` is position ``row0 + i`` of head ``qh0 + g``)
-            against all of ``K`` and ``V`` of head ``kvh``."""
+            (stacked: row ``g * npos + i``, or ``i * group + g`` when ``interleave``, is
+            position ``row0 + i`` of head ``qh0 + g``) against all of ``K`` and ``V`` of head
+            ``kvh``."""
             nrows = group * npos  # stacked rows
             mt = -(-nrows // TILE)
+
+            def stacked(g, width):
+                """The ``npos`` stacked rows of head ``qh0 + g`` in ``o``."""
+                if interleave:
+                    return hxl.rows(o_acc, g, npos, cols=(0, width), step=group)
+                return hxl.rows(o_acc, g * npos, npos, cols=(0, width))
+
+            def position(row):
+                """The query position (from ``row0``) of stacked row ``row``.  Padding rows
+                read some mask row: the last one when blocks are skipped, which the scan of
+                their row tile covers."""
+                if not (skip or interleave):
+                    return row if npos == rows else row % npos
+                if group > 1:
+                    return hxl.min(row // group, npos - 1)
+                return row if npos == rows else hxl.min(row, npos - 1)
 
             with hxl.leader():  # Q: DDR -> f32 rows of o (zero padding rows and columns)
                 if nrows < mt * TILE:
@@ -512,10 +594,7 @@ def make_kernel(
                 if streamed:
                     hi.copy_all(
                         [
-                            (
-                                hxl.rows(o_acc, g * npos, npos, cols=(0, d)),
-                                head_rows(Q, nq, qh0 + g, row0, npos, d),
-                            )
+                            (stacked(g, d), head_rows(Q, nq, qh0 + g, row0, npos, d))
                             for g in range(group)
                         ]
                     )
@@ -546,11 +625,13 @@ def make_kernel(
                 ``valid`` keys in a short last block (its scores past them are
                 clamped to "minus infinity")."""
                 keys = bc if valid is None else valid
+
                 def k_src(t):
                     return head_rows(K, kv_head_rows, kvh, (first + t) * bc, keys, k_row.width)
 
                 def v_src(t):
                     return head_rows(V, kv_head_rows, kvh, (first + t) * bc, keys, v_row.width)
+
                 if streamed:
                     loads = [
                         (k_slots, k_src, 0),
@@ -593,14 +674,129 @@ def make_kernel(
                 def v_rows(t, ins):
                     return v16[t % 3] if converted else ins[1]
 
-                def transpose_k(t, ins, outs):  # the team: K^T tiles
+                def transpose_k(t, ins, outs):  # the team: K^T tiles (and the mask's flags)
                     hi.tiles_from_rows(
                         k_tiles[t % 2], k_rows(t, ins), ct, dkt, transpose=True, parallel=True
                     )
+                    if skip:
+                        scan_mask(t, ins[2])
+
+                def scan_mask(t, mask_rows):
+                    """For each row tile ``r`` of the block, which 32-key column tiles hold a key
+                    that some row of the tile keeps (``mask > MASKED_F16``, the softmax's test):
+                    ``tile_flags[t % 3][r]``, a halfword 1 or 0 per column tile.  llama.cpp's
+                    ``fa_scan_mask_strip_hvx``.
+
+                    The tile's rows are positions ``p0 .. p1`` (``32 / G`` of them when the
+                    heads interleave).  Per chunk the max over those mask rows, ``SCAN_CHUNKS``
+                    chunks a pass; then a tree of ``vdeal`` + ``vmax`` folds each 32-lane half
+                    of every chunk vector to one lane, keeping the column tiles in order.
+
+                    With ``prepare`` each mask vector also goes back ready to add
+                    (``PREPARE_MASK``): the tiles' positions do not overlap when G divides
+                    32, so no other worker reads them until the softmax stage.
+                    """
+                    flags_out = tile_flags[t % 3]
+                    lowest = hi.splat_f16(LOWEST_F16)
+                    n_chunks = ct // 2
+                    live = n_chunks if valid is None else -(-keys // 64)  # chunks with keys
+                    padded_chunks = 1
+                    while padded_chunks < n_chunks:
+                        padded_chunks *= 2
+                    with hxl.parallel(mt) as r:
+                        p0 = hi.let(TILE * r // group, name="p0")
+                        p1 = hi.let(hxl.min((TILE * r + TILE - 1) // group, npos - 1), name="p1")
+                        stack = []  # (level, vector): a binary counter over the chunk maxima
+
+                        def push(vec):
+                            level = 0
+                            while stack and stack[-1][0] == level:
+                                _, first_half = stack.pop()
+                                both = hxl.hvx.W_vdeal_VVR(vec, first_half, -(32 >> level))
+                                vec = hi.let(
+                                    hxl.hvx.Vhf_vmax_VhfVhf(
+                                        hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both)
+                                    )
+                                )
+                                level += 1
+                            stack.append((level, vec))
+
+                        for c0 in range(0, live, SCAN_CHUNKS):
+                            part = range(c0, min(live, c0 + SCAN_CHUNKS))
+                            acc = hxl.local((64 * len(part),), "float16", name="acc")
+                            for k in range(len(part)):
+                                acc.vstore(64 * k, lowest)
+                            with hxl.serial(p0, p1 + 1, unroll=False) as pos_:
+                                for k, h in enumerate(part):
+                                    m = mask_rows.vload(pos_, 64 * h)
+                                    if prepare:
+                                        m = hi.let(m)
+                                        mask_rows.vstore(pos_, 64 * h, ready_to_add(m))
+                                    acc.vstore(
+                                        64 * k, hxl.hvx.Vhf_vmax_VhfVhf(acc.vload(64 * k), m)
+                                    )
+                            for k, h in enumerate(part):
+                                vec = acc.vload(64 * k)
+                                if 64 * (h + 1) > keys:  # lanes past the last key
+                                    lanes = hi.leading_lanes(keys - 64 * h, "float16")
+                                    vec = hxl.hvx.V_vmux_QVV(lanes, vec, lowest)
+                                push(hi.let(vec))
+                        for _ in range(live, padded_chunks):
+                            push(lowest)
+                        ((level, vec),) = stack
+                        width = 32 >> level  # bytes a column tile's lanes take now
+                        while width >= 2:  # down to one lane per column tile
+                            both = hxl.hvx.W_vdeal_VVR(vec, vec, -width)
+                            vec = hi.let(
+                                hxl.hvx.Vhf_vmax_VhfVhf(hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both))
+                            )
+                            width //= 2
+                        kept = hxl.hvx.Q_and_QQ(
+                            hxl.hvx.Q_vcmp_gt_VhfVhf(vec, hi.splat_f16(MASKED_F16)),
+                            hi.leading_lanes(ct, "float16"),
+                        )
+                        flags = hi.let(
+                            hxl.hvx.V_vmux_QVV(kept, hxl.hvx.Vh_vsplat_R(1), hxl.hvx.V_vzero())
+                        )
+                        flags_out.vstore(r, 0, flags)
+
+                def ready_to_add(m):
+                    """Mask vector ``m`` as Pass 1 adds it when ``prepare``: ``m * log2 e``
+                    where ``m > MASKED_F16``, else ``PREPARED_MASKED_F16`` (the compare reads
+                    the mask's bits, so whatever qf16 makes of a -inf is muxed away); halves
+                    interleaved when the rows of a pair share it (:func:`pair_mask`)."""
+                    keep = hxl.hvx.Q_vcmp_gt_VhfVhf(m, hi.splat_f16(MASKED_F16))
+                    scaled = hxl.hvx.Vhf_equals_Vqf16(
+                        hxl.hvx.Vqf16_vmpy_VhfVhf(m, hi.splat_f16(LOG2E))
+                    )
+                    ready = hxl.hvx.V_vmux_QVV(keep, scaled, hi.splat_f16(PREPARED_MASKED_F16))
+                    return hxl.hvx.Vh_vshuff_Vh(ready) if shared else ready
+
+                def pair_mask(mask_rows, pos, h):
+                    """The mask of a tile row pair (positions ``pos``) over 64-key chunk
+                    ``h``, laid out like the pair's vectors of column tiles ``2 h`` and
+                    ``2 h + 1``: each key's mask for row ``2 p`` then for row ``2 p + 1``.
+
+                    One mask row when they share it: ``vshuffe`` / ``vshuffo`` of the row
+                    with its halves interleaved (``scan_mask`` stored it so when it prepares
+                    the mask) copy each key to both lanes.  Two rows: ``vshuff``."""
+                    if shared:
+                        m = mask_rows.vload(pos[0], 64 * h)
+                        m = hi.let(m if prepare else hxl.hvx.Vh_vshuff_Vh(m))
+                        return (
+                            hi.let(hxl.hvx.Vh_vshuffe_VhVh(m, m)),
+                            hi.let(hxl.hvx.Vh_vshuffo_VhVh(m, m)),
+                        )
+                    both = hi.let(
+                        hxl.hvx.W_vshuff_VVR(
+                            mask_rows.vload(pos[1], 64 * h), mask_rows.vload(pos[0], 64 * h), -2
+                        )
+                    )
+                    return hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both)
 
                 def start_qk(t, ins, outs):  # worker 0: S = Q K^T
                     out_tiles = sp_tiles[t % 3] if streamed else s_tiles[t % 2]
-                    hxl.hexagon.hmx_push(
+                    args = (
                         out_tiles.ptr(0, 0),
                         q_tiles.ptr(0, 0),
                         k_tiles[t % 2].ptr(0, 0),
@@ -609,6 +805,11 @@ def make_kernel(
                         ct,
                         dkt,
                     )
+                    if skip:  # no S for the blocks the mask covers whole
+                        flags = tile_flags[t % 3].ptr(0, 0)
+                        hxl.hexagon.hmx_push_masked(*args, flags, hmx.SKIP_COLUMNS)
+                    else:
+                        hxl.hexagon.hmx_push(*args)
 
                 def wait(t, ins, outs):  # worker 0: the block's oldest HMX job is done
                     hxl.hexagon.hmx_pop()
@@ -684,6 +885,7 @@ def make_kernel(
                     ``m_run``, ``alpha`` and ``l_run`` for all 32 rows at once."""
                     s, a_out = sp_tiles[t % 3], alpha[t % 2]
                     lowest = hi.splat_f16(LOWEST_F16)
+                    live_chunks = -(-(bc if valid is None else valid) // 64)  # chunks with keys
                     u_begin, u_count = hi.split(mt * (TILE // 2))
                     n_batches = hi.let((u_count + (TILE // 2 - 1)) // (TILE // 2), name="n_batches")
                     top = hxl.local((64,), "float16", name="top")
@@ -702,25 +904,22 @@ def make_kernel(
                             r = hi.let(u // (TILE // 2), name="r")
                             pp = hi.let(u % (TILE // 2), name="pp")
                             pair_rows = [TILE * r + 2 * pp + half for half in (0, 1)]
-                            # The position of each row (padding rows read some mask row).
-                            pos = [row if npos == rows else row % npos for row in pair_rows]
+                            pos = [position(row) for row in pair_rows]
+                            # The 64-key chunks with a key (blocks past the last key are
+                            # skipped, so their S and P are stale), or all of them.
+                            chunks = live_chunks if skip else ct // 2
 
                             # Pass 1: masked scores sp_tiles -> s_row, and lane maxima.
                             top.vstore(0, lowest)
-                            with hxl.serial(ct // 2, unroll=False, annotations=STREAM_STEPS) as h:
+                            with hxl.serial(chunks, unroll=False, annotations=STREAM_STEPS) as h:
                                 tiles = [r * ct + 2 * h + k for k in (0, 1)]
                                 x = [s.vload(tile, 64 * pp) for tile in tiles]
                                 if mask_rows is not None:
-                                    both = hi.let(
-                                        hxl.hvx.W_vshuff_VVR(
-                                            mask_rows.vload(pos[1], 64 * h),
-                                            mask_rows.vload(pos[0], 64 * h),
-                                            -2,
-                                        )
-                                    )
-                                    for k, m in enumerate(
-                                        (hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both))
-                                    ):
+                                    for k, m in enumerate(pair_mask(mask_rows, pos, h)):
+                                        if prepare:  # m * log2 e, or far down: add it
+                                            added = hxl.hvx.Vqf16_vadd_VhfVhf(m, x[k])
+                                            x[k] = hi.let(hxl.hvx.Vhf_equals_Vqf16(added))
+                                            continue
                                         # The compare reads the mask's bits, so whatever the qf16
                                         # arithmetic makes of a -inf is muxed away.
                                         keep = hxl.hvx.Q_vcmp_gt_VhfVhf(m, hi.splat_f16(MASKED_F16))
@@ -751,7 +950,7 @@ def make_kernel(
                             # Pass 2: P = 2**(x - m) from s_row into sp_tiles, sums in qf32 regs.
                             for half in (0, 1):
                                 total[half].vstore(0, hi.zero())
-                            with hxl.serial(ct // 2, unroll=False, annotations=STREAM_STEPS) as h:
+                            with hxl.serial(chunks, unroll=False, annotations=STREAM_STEPS) as h:
                                 e = []
                                 for k in (0, 1):
                                     tile = r * ct + 2 * h + k
@@ -817,7 +1016,7 @@ def make_kernel(
 
                 def start_pv(t, ins, outs):  # worker 0: P V
                     in_p = sp_tiles[t % 3] if streamed else p_tiles[t % 2]
-                    hxl.hexagon.hmx_push(
+                    args = (
                         pv_tiles[t % 2].ptr(0, 0),
                         in_p.ptr(0, 0),
                         v_tiles[t % 2].ptr(0, 0),
@@ -826,6 +1025,11 @@ def make_kernel(
                         dvt,
                         ct,
                     )
+                    if skip:  # P of the blocks the mask covers whole is 0: leave them out
+                        flags = tile_flags[t % 3].ptr(0, 0)
+                        hxl.hexagon.hmx_push_masked(*args, flags, hmx.SKIP_DOTS)
+                    else:
+                        hxl.hexagon.hmx_push(*args)
 
                 def accumulate(t, ins, outs):  # the team: o = alpha * o + P V
                     a, pv = alpha[t % 2], pv_tiles[t % 2]
@@ -888,10 +1092,7 @@ def make_kernel(
                 with hxl.leader():  # batched copies: o is free when worker 0 returns
                     hi.copy_all(
                         [
-                            (
-                                hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)),
-                                hxl.rows(o_acc, g * npos, npos, cols=(0, dv)),
-                            )
+                            (hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)), stacked(g, dv))
                             for g in range(group)
                         ]
                     )

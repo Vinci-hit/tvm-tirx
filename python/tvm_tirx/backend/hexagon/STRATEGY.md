@@ -66,8 +66,13 @@ working on `backend/hexagon` MUST follow these rules.
        - Expose composable HMX primitives (accumulator-preserving / fused `D*O + P*V` into fp16
          `O` tiles, plus W8A8 int8 HMX) instead of a fixed matmul-only C loop.
        - Add causal / `-inf` block and 32x32 tile skipping (2x speedup on real causal prefill).
+         HMX side done (`hmx_push_masked` + `scan_mask`, `SKIP_MASKED_TILES`); still open: the
+         softmax's column skipping (a branch around its column loops makes LLVM 23 spill exp2's
+         constants in Pass 2) and skipping whole KV blocks the mask covers.
        - Switch GQA stacking to token-outer (`r = tq * G + g`) or share mask loads across the `G`
-         heads of a token, and add an analytical `(Br, Bc)` cost model.
+         heads of a token, and add an analytical `(Br, Bc)` cost model.  Token-outer done
+         (`INTERLEAVE_HEADS`; with `G | 32` the scan prepares the mask once a position,
+         `PREPARE_MASK`); the cost model is open.
    - **Priority 2 — HMX `MUL_MAT` (`f16`, `q4_0`, `q8_0`)**:
      - Complete real-device correctness + perf closure for the repacked 576B/1088B `q4_0`/`q8_0`
        kernels against native HTP across decode (`m = 1..8`) and prefill (`m = 512`), then close

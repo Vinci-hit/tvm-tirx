@@ -759,18 +759,29 @@ class Interpreter:
                 alloc.data[s:e] = data
             self.hb.join(self.thread, entry["job"])
             return
-        self._use_hmx_queue("hmx_push", stmt)
+        masked = call.op.same_as(hmx.HMX_PUSH_MASKED)
+        self._use_hmx_queue("hmx_push_masked" if masked else "hmx_push", stmt)
         out, act, wt, scales = (self.pointer(a) for a in call.args[:4])
-        nr, nc, nd = (self.eval_int(a) for a in call.args[4:])
+        nr, nc, nd = (self.eval_int(a) for a in call.args[4:7])
         problems = []
         if min(nr, nc, nd) <= 0:
             problems.append(f"tile counts ({nr}, {nc}, {nd}) must be positive")
-        for name, ptr, align in (
+        operands = [
             ("out", out, hmx.TILE_BYTES),
             ("act", act, hmx.TILE_BYTES),
             ("wt", wt, hmx.TILE_BYTES),
             ("scales", scales, 256),
-        ):
+        ]
+        flags_ptr, mode = None, hmx.SKIP_COLUMNS
+        if masked:
+            flags_ptr, mode = self.pointer(call.args[7]), self.eval_int(call.args[8])
+            operands.append(("flags", flags_ptr, 128))
+            flagged = {hmx.SKIP_COLUMNS: nc, hmx.SKIP_DOTS: nd}.get(mode)
+            if flagged is None:
+                problems.append(f"mode {mode} is neither SKIP_COLUMNS (0) nor SKIP_DOTS (1)")
+            elif flagged > hmx.MAX_FLAGGED:
+                problems.append(f"{flagged} flagged tiles a row; the flags name {hmx.MAX_FLAGGED}")
+        for name, ptr, align in operands:
             if ptr.alloc.scope != "global.vtcm":
                 problems.append(f"{name} is {ptr.alloc.name} in {ptr.alloc.scope}, not VTCM")
             if ptr.offset % align:
@@ -782,23 +793,47 @@ class Interpreter:
         nr, nc, nd = max(nr, 0), max(nc, 0), max(nd, 0)
         job = self.hb.fork(self.thread, "hmx", f"HMX job of {self.thread.name}")
         tb = hmx.TILE_BYTES
-        spans = {
-            "act": (act, nr * nd * tb),
-            "wt": (wt, nc * nd * tb),
-            "scales": (scales, hmx.SCALES_BYTES),
-        }
-        data = {}
-        for name, (ptr, size) in spans.items():
+
+        def read(name, ptr, spans, size):
+            # The bytes the job reads (``spans``, offsets into the operand) are checked;
+            # all ``size`` bytes are handed on, the unread ones never shape the result.
             got = self._access(
-                job, ptr.alloc, [(ptr.offset, ptr.offset + size)], False, f"HMX {name} read", stmt
+                job,
+                ptr.alloc,
+                [(ptr.offset + s, ptr.offset + e) for s, e in spans],
+                False,
+                f"HMX {name} read",
+                stmt,
             )
-            if sum(e - s for s, e in got) != size:
+            if sum(e - s for s, e in got) != sum(e - s for s, e in spans):
                 raise Unsupported(f"hmx_push {name} leaves its tensor", call)
-            data[name] = ptr.alloc.data[ptr.offset : ptr.offset + size].tobytes()
-        out_span = [(out.offset, out.offset + nr * nc * tb)]
+            if ptr.offset + size > len(ptr.alloc.data):
+                raise Unsupported(f"hmx_push {name} leaves its tensor", call)
+            return ptr.alloc.data[ptr.offset : ptr.offset + size].tobytes()
+
+        flags = None
+        written = np.ones((nr, nc), dtype=bool)
+        act_read = np.ones((nr, nd), dtype=bool)
+        wt_read = np.ones((nc, nd), dtype=bool)
+        if masked:
+            size = nr * hmx.FLAGS_BYTES
+            raw = read("flags", flags_ptr, [(0, size)], size)
+            flags = np.frombuffer(raw, dtype=np.uint16).reshape(nr, hmx.MAX_FLAGGED)
+            if mode not in (hmx.SKIP_COLUMNS, hmx.SKIP_DOTS) or max(nc, nd) > 1 << 16:
+                raise Unsupported("hmx_push_masked with a bad mode or tile count", call)
+            written = hmx.written_tiles(flags, nr, nc, mode)
+            act_read, wt_read = hmx.read_dot_tiles(flags, nr, nc, nd, mode)
+        data = {
+            "act": read("act", act, _tile_runs(act_read, tb), nr * nd * tb),
+            "wt": read("wt", wt, _tile_runs(wt_read, tb), nc * nd * tb),
+            "scales": read("scales", scales, [(0, hmx.SCALES_BYTES)], hmx.SCALES_BYTES),
+        }
+        out_span = [(out.offset + s, out.offset + e) for s, e in _tile_runs(written, tb)]
         out_span = self._access(job, out.alloc, out_span, True, "HMX out write", stmt)
-        result = hmx.compute(data["act"], data["wt"], data["scales"], nr, nc, nd).view(np.uint8)
-        result = result.reshape(-1)
+        result = hmx.compute(
+            data["act"], data["wt"], data["scales"], nr, nc, nd, flags=flags, mode=mode
+        )
+        result = result.view(np.uint8).reshape(-1)
         payload, outs = [], []
         for s, e in out_span:
             outs.append((out.alloc, s, e))
@@ -1211,6 +1246,11 @@ def _runs(mask) -> list:
     padded = np.concatenate([[False], np.asarray(mask, dtype=bool), [False]])
     edges = np.flatnonzero(padded[1:] != padded[:-1])
     return list(zip(edges[0::2].tolist(), edges[1::2].tolist()))
+
+
+def _tile_runs(tiles, tile_bytes: int) -> list:
+    """Byte spans of the True entries of ``tiles`` (any shape, row-major tile order)."""
+    return [(s * tile_bytes, e * tile_bytes) for s, e in _runs(np.asarray(tiles).reshape(-1))]
 
 
 def _hvx_entries():
