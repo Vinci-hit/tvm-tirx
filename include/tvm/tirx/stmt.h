@@ -57,6 +57,13 @@ inline constexpr ffi::reflection::AttrKey<int64_t> kAutoUnrollMaxStep{"tirx.auto
 inline constexpr ffi::reflection::AttrKey<bool> kUnrollExplicit{"tirx.unroll_explicit"};
 /*! \brief Annotation key on AllocTensor marking the allocation as volatile. */
 inline constexpr ffi::reflection::AttrKey<bool> kVolatile{"tirx.volatile"};
+/*!
+ * \brief Attribute of a ``tirx.parallel_launch`` region: how many tasks it starts.
+ *
+ * Absent or 0, the runtime's thread pool decides (all of its threads). Code that splits its
+ * work by a fixed team size, or reserves memory per worker for it, needs exactly that many.
+ */
+inline constexpr ffi::reflection::AttrKey<int64_t> kParallelNumTask{"tirx.parallel_num_task"};
 
 }  // namespace attr
 

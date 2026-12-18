@@ -118,3 +118,58 @@ def test_parallel_region_lowers_to_runtime_and_private_vtcm():
     assert re.search(
         r"call ptr @tirx_hexagon_vtcm_worker\(i32 512, i32 1024, i32 %task_id, ptr %\S+\)", code
     ), code
+
+
+# fmt: off
+@T.function
+def two_tasks(A: T.Tensor((6, 128), "float32")):
+    with T.parallel_launch(attrs={"tirx.parallel_num_task": 2}):
+        for t in T.parallel(2):
+            for j in range(128):
+                A[t, j] = A[t, j] * T.float32(2)
+# fmt: on
+
+
+def launch_task_counts(code):
+    """The ``num_task`` argument of each ``TVMBackendParallelLaunch`` call (direct or through
+    the context pointer)."""
+    return re.findall(
+        r"call i32 \S+\(ptr [^,]*@__tvm_parallel_lambda[^,]*, ptr [^,]+, i32 (\d+)\)", code
+    )
+
+
+def test_parallel_region_starts_the_tasks_it_asks_for():
+    """``tirx.parallel_num_task`` becomes the launch's task count; without it the runtime's
+    pool decides (0).  A team kernel that splits its work for W workers and reserves VTCM
+    for W must not get the pool's six."""
+    assert launch_task_counts(llvm_ir(two_tasks)) == ["2"]
+    assert launch_task_counts(llvm_ir(per_worker)) == ["0"]
+
+
+def test_parallel_launch_takes_only_a_task_count():
+    with pytest.raises(ValueError, match=r"takes only the attribute tirx\.parallel_num_task"):
+
+        @T.function
+        def other_attribute(A: T.Tensor((2,), "float32")):
+            with T.parallel_launch(attrs={"tirx.something": 2}):
+                for t in T.parallel(2):
+                    A[t] = T.float32(0)
+
+    with pytest.raises(ValueError, match="must be a task count"):
+
+        @T.function
+        def negative(A: T.Tensor((2,), "float32")):
+            with T.parallel_launch(attrs={"tirx.parallel_num_task": -1}):
+                for t in T.parallel(2):
+                    A[t] = T.float32(0)
+
+
+@pytest.mark.parametrize("workers", [2, 4, 6])
+def test_lite_team_launches_exactly_its_workers(workers):
+    """``hxl.device_entry(workers=W)`` starts W tasks.  It used to start the pool's six
+    whatever W was: on the phone, workers=2 overran VTCM (six private slices) and workers=4
+    ran two tasks with no worker id."""
+    from tvm_tirx.backend.hexagon.kernels import elementwise
+
+    kernel = elementwise.make_unary("neg", 12, 64, workers=workers)
+    assert launch_task_counts(kernel.llvm_ir(tvm_tirx.target.Target(HEXAGON))) == [str(workers)]

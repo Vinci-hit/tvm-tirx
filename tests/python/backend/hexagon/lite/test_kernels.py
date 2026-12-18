@@ -776,7 +776,9 @@ def test_flash_attn_streamed_split_batches_are_clean(workers):
     kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc, workers=workers)
     heads_kw = dict(heads=nh * g, kv_heads=nh, kv_head_rows=2 * kv)
     data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
-    mask = flash_attn.ggml_mask(nb, kv, blocks=4, seed=2)
+    # Seed 2 masked rows 10 and 11 whole (its blocks cover their keys past bc), so
+    # the check below failed before the kernel ran.
+    mask = flash_attn.ggml_mask(nb, kv, blocks=4, seed=5)
     mask[4:12, :bc] = -np.inf
     assert np.isfinite(mask).any(axis=1).all()
     data["Mask"] = mask
