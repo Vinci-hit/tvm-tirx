@@ -45,6 +45,10 @@ DEFAULT_TARGET = "qcom/sm8750"
 #: Bytes ggml-hexagon keeps free at the end of VTCM (``HTP_VTCM_GUARD_SIZE``).
 VTCM_GUARD = 128
 
+#: Attribute of a ``parallel_launch`` region: the number of tasks it starts
+#: (``tvm::tirx::attr::kParallelNumTask``; absent, the runtime pool decides).
+PARALLEL_NUM_TASK = "tirx.parallel_num_task"
+
 _TLS = threading.local()
 _LITE_ROOT = Path(__file__).resolve().parent
 
@@ -197,7 +201,11 @@ class _DeviceEntry:
         self.session.vtcm_buffers = list(context.vtcm_buffers)
         self.frame = None
         if workers > 1:
-            self.frame = I.parallel_launch()
+            # Exactly ``workers`` tasks: the work is split and per-worker VTCM is reserved for
+            # that many.  Without the count the runtime starts every thread of its pool, and
+            # the extra ones run with no worker id (``T.parallel(workers)`` gives them no
+            # iteration) and take VTCM the layout never planned.
+            self.frame = I.parallel_launch(attrs={PARALLEL_NUM_TASK: workers})
             self.frame.__enter__()
         context.entry = self
         _TLS.session = self.session

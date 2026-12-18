@@ -27,7 +27,10 @@
 #include <tvm/ir/stmt.h>
 #include <tvm/tirx/op/attr.h>
 #include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/structural_mutate_with_constraint_context.h>
+
+#include <limits>
 
 namespace tvm {
 namespace tirx {
@@ -47,6 +50,21 @@ ffi::Array<Var> LaunchThreadBodyParams(const CallObj* call) {
 void ValidateBuiltinRegion(const RegionStmtObj* region) {
   TVM_FFI_CHECK(region->result_vars.empty() && region->attrs->dict.empty(), ValueError)
       << region->op->name << " expects no results or attributes";
+}
+
+/*! \brief No results; the only attribute is the task count, a non-negative int32. */
+static void ValidateParallelLaunch(const RegionStmtObj* region) {
+  TVM_FFI_CHECK(region->result_vars.empty(), ValueError)
+      << region->op->name << " expects no results";
+  for (const auto& kv : region->attrs->dict) {
+    TVM_FFI_CHECK(kv.first == attr::kParallelNumTask.name, ValueError)
+        << region->op->name << " takes only the attribute " << attr::kParallelNumTask.name
+        << ", not " << kv.first;
+  }
+  int64_t num_task = region->attrs.GetAttr(attr::kParallelNumTask, 0).value();
+  TVM_FFI_CHECK(num_task >= 0 && num_task <= std::numeric_limits<int32_t>::max(), ValueError)
+      << region->op->name << ": " << attr::kParallelNumTask.name << " must be a task count, got "
+      << num_task;
 }
 
 const Op& launch_thread_op() {
@@ -347,7 +365,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("tirx.parallel_launch", "Launch a CPU worker team around a region.")
       .signature()
       .set_native_fn_attr<&RegionNoBodyParams>(tvm::op_attr::kRegionGetBodyParams)
-      .set_native_fn_attr<&ValidateBuiltinRegion>(tvm::op_attr::kRegionValidate)
+      .set_native_fn_attr<&ValidateParallelLaunch>(tvm::op_attr::kRegionValidate)
       .expose();
 }
 

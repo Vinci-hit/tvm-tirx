@@ -62,6 +62,7 @@
 #include <tvm/tirx/op/region.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <tuple>
 #include <unordered_map>
@@ -1155,7 +1156,14 @@ void CodeGenCPU::Dispatch_(const RegionStmtObj* op) {
   if (op->op.same_as(tirx::compute_scope_op())) {
     CreateComputeScope(op);
   } else if (op->op.same_as(tirx::parallel_launch_op())) {
-    CreateParallelLaunch(op->body, 0, "pragma_parallel");
+    // 0 lets the runtime's pool decide; a region that sizes its work for a team says how many.
+    int64_t num_task = 0;
+    if (op->attrs.defined()) {
+      num_task = op->attrs.GetAttr(tirx::attr::kParallelNumTask, 0).value();
+    }
+    TVM_FFI_ICHECK(num_task >= 0 && num_task <= std::numeric_limits<int32_t>::max())
+        << "parallel_launch: " << tirx::attr::kParallelNumTask.name << " = " << num_task;
+    CreateParallelLaunch(op->body, static_cast<int>(num_task), "pragma_parallel");
   } else {
     CodeGenLLVM::Dispatch_(op);
   }
