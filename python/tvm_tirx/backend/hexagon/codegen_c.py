@@ -324,6 +324,8 @@ def _c_value_type(ty) -> str:
     """C type of a TIRx value (scalar, HVX vector/pair/pred, or pointer)."""
     if _is_ptr_type(ty):
         return "void*"
+    if _is_tensor_type(ty):
+        return f"{_c_elem_type(ty.dtype)}*"
     base, lanes = _parse_dtype(ty)
     if lanes == 1:
         if base not in _SCALAR_C_TYPES:
@@ -564,6 +566,25 @@ def _is_alloc_tensor(expr) -> bool:
     )
 
 
+def _is_decl_tensor(expr) -> bool:
+    return (
+        isinstance(expr, ir.Call)
+        and isinstance(expr.op, ir.Op)
+        and expr.op.name == "tirx.decl_tensor"
+    )
+
+
+def _tensor_data_source(expr):
+    """Unwrap ``tirx.tensor_data_ptr`` / ``tirx.reinterpret`` to find a source ``Var``, if any."""
+    cur = expr
+    while isinstance(cur, ir.Call) and isinstance(cur.op, ir.Op):
+        if cur.op.name in ("tirx.tensor_data_ptr", "tirx.reinterpret") and len(cur.args) == 1:
+            cur = cur.args[0]
+            continue
+        break
+    return cur if isinstance(cur, ir.Var) else None
+
+
 def _analyze_local_vector_tensors(stmt) -> dict[int, int]:
     """Return ``{var_key: n_vecs}`` for ``local`` tensors used solely as 128-byte HVX vectors."""
     candidates: dict[int, tuple[int, int]] = {}  # key -> (n_vecs, lanes)
@@ -583,6 +604,10 @@ def _analyze_local_vector_tensors(stmt) -> dict[int, int]:
                 nbytes = math.prod(dims) * eb
                 if nbytes > 0 and nbytes % 128 == 0:
                     candidates[_key(s.var)] = (nbytes // 128, 128 // eb)
+            elif _is_decl_tensor(s.value):
+                src = _tensor_data_source(s.value.args[0])
+                if src is not None:
+                    disqualified.add(_key(src))
             else:
                 div = _expr_divisor(s.value, var_div)
                 if div != 1:
@@ -834,17 +859,18 @@ class _FuncEmitter:
                     self.nonneg_vars.add(dk)
                     dim_by_name[dim.name] = (dname, dct)
                     self.dim_vars.append((dk, dname, dct, spec_idx, axis))
+
+        def _bind_dim_var(e):
+            if isinstance(e, ir.Var) and _key(e) not in self.var_names:
+                if e.name in dim_by_name:
+                    dname, dct = dim_by_name[e.name]
+                    self.var_names[_key(e)] = dname
+                    self.var_types[_key(e)] = dct
+                    self.nonneg_vars.add(_key(e))
+
         for p in func.params:
             if _is_tensor_type(p.ty):
                 for dim in p.ty.shape:
-                    def _bind_dim_var(e):
-                        if isinstance(e, ir.Var) and _key(e) not in self.var_names:
-                            if e.name in dim_by_name:
-                                dname, dct = dim_by_name[e.name]
-                                self.var_names[_key(e)] = dname
-                                self.var_types[_key(e)] = dct
-                                self.nonneg_vars.add(_key(e))
-
                     _walk_expr(dim, _bind_dim_var)
 
         self._scan_vtcm()
@@ -1169,6 +1195,10 @@ class _FuncEmitter:
                 out.append(f"{pad}{ct} {c_name}[{total_elems}]{align_attr};\n")
             return
 
+        if _is_decl_tensor(stmt.value):
+            self._emit_decl_tensor(stmt, out, indent)
+            return
+
         c_name = self._alloc_name(stmt.var)
         ct = _c_value_type(stmt.var.ty)
         self.var_names[k] = c_name
@@ -1180,6 +1210,61 @@ class _FuncEmitter:
         if _is_nonneg(stmt.value, self.nonneg_vars):
             self.nonneg_vars.add(k)
         out.append(f"{pad}const {ct} {c_name} = {val};\n")
+
+    def _emit_decl_tensor(self, stmt: ir.Bind, out: list[str], indent: int) -> None:
+        pad = " " * indent
+        k = _key(stmt.var)
+        call = stmt.value
+        ty = call.ty_args[0] if call.ty_args else stmt.var.ty
+        dims = tuple(_const_int(d) if _const_int(d) is not None else d for d in ty.shape)
+        ct = _c_elem_type(ty.dtype)
+        eb = _elem_bytes(ty.dtype)
+        data = call.args[0]
+        src_var = _tensor_data_source(data)
+        src_info = self.tensors.get(_key(src_var)) if src_var is not None else None
+        scope = src_info.scope if src_info is not None else str(ty.scope)
+        align = max(1, int(ty.data_alignment), src_info.align if src_info is not None else 1)
+
+        # Direct alias onto an existing tensor with the same C element type (the common
+        # flattened-parameter case): reuse its C variable name directly so __restrict__ holds.
+        is_direct_data = isinstance(data, ir.Var) or (
+            isinstance(data, ir.Call)
+            and isinstance(data.op, ir.Op)
+            and data.op.name == "tirx.tensor_data_ptr"
+        )
+        if src_info is not None and is_direct_data and src_info.elem_c_type == ct:
+            self.var_names[k] = src_info.c_name
+            self.var_types[k] = f"{ct}*"
+            self.tensors[k] = _TensorInfo(
+                var=stmt.var,
+                c_name=src_info.c_name,
+                elem_dtype=str(ty.dtype),
+                elem_c_type=ct,
+                elem_bytes=eb,
+                shape=dims,
+                strides=_row_major_strides(dims),
+                scope=scope,
+                align=align,
+                local_vecs=src_info.local_vecs,
+            )
+            return
+
+        c_name = self._alloc_name(stmt.var)
+        val_s = self._emit_expr(data, out, indent)
+        self.var_names[k] = c_name
+        self.var_types[k] = f"{ct}*"
+        self.tensors[k] = _TensorInfo(
+            var=stmt.var,
+            c_name=c_name,
+            elem_dtype=str(ty.dtype),
+            elem_c_type=ct,
+            elem_bytes=eb,
+            shape=dims,
+            strides=_row_major_strides(dims),
+            scope=scope,
+            align=align,
+        )
+        out.append(f"{pad}{ct}* {c_name} = ({ct}*)({val_s});\n")
 
     def _emit_for(self, stmt: ir.For, out: list[str], indent: int) -> None:
         pad = " " * indent
@@ -1312,7 +1397,7 @@ class _FuncEmitter:
         """Return ordered keys of outer variables referenced inside ``body_stmt``."""
         inner_defs: set[int] = set()
         captured: list[int] = []
-        seen: set[int] = set()
+        seen_names: set[str] = set()
 
         def on_stmt(s):
             if isinstance(s, ir.Bind):
@@ -1330,8 +1415,9 @@ class _FuncEmitter:
                 inner_defs.add(_key(e.var))
             elif isinstance(e, ir.Var):
                 vk = _key(e)
-                if vk in self.var_names and vk not in inner_defs and vk not in seen:
-                    seen.add(vk)
+                cname = self.var_names.get(vk)
+                if cname is not None and vk not in inner_defs and cname not in seen_names:
+                    seen_names.add(cname)
                     captured.append(vk)
 
         _walk_stmt(body_stmt, on_stmt, on_expr)
@@ -1556,7 +1642,7 @@ class _FuncEmitter:
                 addr = self._emit_expr(v.args[0], out, indent)
                 out.append(f"{pad}tirx_hexagon_scatter_release((void*)({addr}));\n")
                 return
-            if name == "prim.assume":
+            if name in ("prim.assume", "tirx.assume_always"):
                 cond = self._emit_expr(v.args[0], out, indent)
                 out.append(f"{pad}__builtin_assume({cond});\n")
                 return
@@ -1748,6 +1834,9 @@ class _FuncEmitter:
             info = self.tensors[_key(arg.source)]
             _, elem_s, _ = self._flat_elem_index(info, arg.indices, out, indent)
             return f"((void*)((uint8_t*){info.c_name} + (size_t)({elem_s}) * {info.elem_bytes}u))"
+        if name == "tirx.tensor_data_ptr":
+            (arg,) = call.args
+            return f"((void*)({self._emit_expr(arg, out, indent)}))"
         if name == "tirx.reinterpret":
             return self._emit_reinterpret(call, out, indent)
         if name == "prim.if_then_else":
@@ -1997,8 +2086,7 @@ def compile_c(
         c_path.unlink()
     if proc.returncode != 0:
         raise RuntimeError(
-            f"hexagon-clang failed (rc={proc.returncode}):\n"
-            f"cmd: {' '.join(cmd)}\n{proc.stderr}"
+            f"hexagon-clang failed (rc={proc.returncode}):\ncmd: {' '.join(cmd)}\n{proc.stderr}"
         )
     return obj
 
