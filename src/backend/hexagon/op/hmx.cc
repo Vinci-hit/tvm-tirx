@@ -108,7 +108,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           sig::arg<IntExpr>("n_col_tiles", "Column tiles of the output."),
           sig::arg<IntExpr>("n_dot_tiles", "Tiles along the reduction."),
           sig::arg("flags",
-                   "128 bytes per row tile in VTCM: 64 uint16, nonzero = tile k takes part."),
+                   "8 bytes per row tile in VTCM: one uint64 bitmask, bit k = tile k takes part."),
           sig::arg<IntExpr>("mode", "0: flags pick output column tiles; 1: dot tiles."))
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {

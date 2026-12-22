@@ -311,7 +311,7 @@ def _sizes(
         mask_rows = rows if q_rows is None else q_rows
         sizes["mask"] = hxl.vtcm_bytes((mask_rows, bc), "float16", stages=mask_depth)
     if skip:
-        sizes["tile_flags"] = hxl.vtcm_bytes((mct, 64), "uint16", stages=3)
+        sizes["tile_flags"] = hxl.vtcm_bytes((2 * mct,), "uint32", stages=3)
     return sizes
 
 
@@ -520,9 +520,10 @@ def make_kernel(
             p_tiles = hxl.hmx_tiles(mct * ct, stages=2, name="p_tiles")
         pv_tiles = hxl.hmx_tiles(mct * dvt, stages=2, name="pv_tiles")
         if skip:
-            # Per row tile of a KV block: a flag per 32-key column tile holding a key that
-            # some row of the tile keeps (read by both HMX jobs: three blocks deep).
-            tile_flags = hxl.vtcm((mct, 64), "uint16", stages=3, name="tile_flags")
+            # Per row tile of a KV block: one 64-bit bitmask (two little-endian uint32s)
+            # whose bit k is set when 32-key column tile k holds a kept key (read by both
+            # HMX jobs: three blocks deep).
+            tile_flags = hxl.vtcm((2 * mct,), "uint32", stages=3, name="tile_flags")
         hxl.device_entry(workers=workers)
         if streamed:
             # Per-worker 1-row-pair staging buffer (disjoint TBAA from sp_tiles so LLVM
@@ -684,8 +685,9 @@ def make_kernel(
                 def scan_mask(t, mask_rows):
                     """For each row tile ``r`` of the block, which 32-key column tiles hold a key
                     that some row of the tile keeps (``mask > MASKED_F16``, the softmax's test):
-                    ``tile_flags[t % 3][r]``, a halfword 1 or 0 per column tile.  llama.cpp's
-                    ``fa_scan_mask_strip_hvx``.
+                    one 64-bit bitmask stored as two little-endian ``uint32`` words at
+                    ``tile_flags[t % 3][2 * r]`` and ``[2 * r + 1]`` (bit ``k`` = column tile
+                    ``k``).  llama.cpp's ``fa_scan_mask_strip_hvx``.
 
                     The tile's rows are positions ``p0 .. p1`` (``32 / G`` of them when the
                     heads interleave).  Per chunk the max over those mask rows, ``SCAN_CHUNKS``
@@ -755,10 +757,16 @@ def make_kernel(
                             hxl.hvx.Q_vcmp_gt_VhfVhf(vec, hi.splat_f16(MASKED_F16)),
                             hi.leading_lanes(ct, "float16"),
                         )
-                        flags = hi.let(
-                            hxl.hvx.V_vmux_QVV(kept, hxl.hvx.Vh_vsplat_R(1), hxl.hvx.V_vzero())
-                        )
-                        flags_out.vstore(r, 0, flags)
+                        weights = hi.const_vec([1 << (k % 16) for k in range(64)], "uint16")
+                        bits = hi.let(hxl.hvx.V_vmux_QVV(kept, weights, hxl.hvx.V_vzero()))
+                        for shift in (2, 4, 8, 16):
+                            bits = hi.let(hxl.hvx.V_vor_VV(bits, hxl.hvx.V_vror_VR(bits, shift)))
+                        w0 = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(bits, 0), "uint32") & 0xFFFF)
+                        w1 = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(bits, 32), "uint32") & 0xFFFF)
+                        w2 = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(bits, 64), "uint32") & 0xFFFF)
+                        w3 = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(bits, 96), "uint32") & 0xFFFF)
+                        flags_out.store(2 * r, w0 | (w1 << 16))
+                        flags_out.store(2 * r + 1, w2 | (w3 << 16))
 
                 def ready_to_add(m):
                     """Mask vector ``m`` as Pass 1 adds it when ``prepare``: ``m * log2 e``
@@ -806,7 +814,7 @@ def make_kernel(
                         dkt,
                     )
                     if skip:  # no S for the blocks the mask covers whole
-                        flags = tile_flags[t % 3].ptr(0, 0)
+                        flags = tile_flags[t % 3].ptr(0)
                         hxl.hexagon.hmx_push_masked(*args, flags, hmx.SKIP_COLUMNS)
                     else:
                         hxl.hexagon.hmx_push(*args)
@@ -1026,7 +1034,7 @@ def make_kernel(
                         ct,
                     )
                     if skip:  # P of the blocks the mask covers whole is 0: leave them out
-                        flags = tile_flags[t % 3].ptr(0, 0)
+                        flags = tile_flags[t % 3].ptr(0)
                         hxl.hexagon.hmx_push_masked(*args, flags, hmx.SKIP_DOTS)
                     else:
                         hxl.hexagon.hmx_push(*args)

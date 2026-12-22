@@ -27,10 +27,11 @@
  * and store the result tile with the per-column scale and bias.
  *
  * A masked job (tirx.hexagon.hmx_push_masked, llama.cpp's tile_cmask) leaves
- * tiles out by flags, 64 halfwords per row tile: SKIP_COLUMNS computes and
- * stores out[r][c] only for a nonzero flag c of row r; SKIP_DOTS sums only the
- * dot tiles of nonzero flags, in runs of consecutive ones (one deep load per run
- * of up to 32 tile pairs), and a row with none stores bias tiles.
+ * tiles out by flags, one uint64_t bitmask per row tile (bit k set when tile k
+ * takes part): SKIP_COLUMNS computes and stores out[r][c] only when bit c of
+ * flags[r] is set; SKIP_DOTS sums only the dot tiles whose bit is set, in runs
+ * of consecutive ones (one deep load per run of up to 32 tile pairs), and a row
+ * with none stores bias tiles.
  *
  * The HMX unit must be locked by the thread that runs the jobs. In llama.cpp
  * that is the HMX queue's thread: tirx_hexagon_llamacpp_bind() routes jobs to
@@ -55,9 +56,11 @@ extern "C" {
 /*! \brief Jobs that may be outstanding at once (pushed and not yet popped). */
 #define TIRX_HEXAGON_HMX_MAX_JOBS 16
 
-/*! \brief Flags of a masked job per row tile: one halfword per column or dot tile. */
+/*! \brief Flags of a masked job per row tile: one uint64_t bitmask (up to 64 tiles). */
 #define TIRX_HEXAGON_HMX_FLAGS_PER_ROW 64
-/*! \brief Masked job modes: zero flags leave out output column tiles, or dot tiles. */
+/*! \brief Bytes of flags per row tile (sizeof(uint64_t)). */
+#define TIRX_HEXAGON_HMX_FLAGS_BYTES 8
+/*! \brief Masked job modes: zero bits leave out output column tiles, or dot tiles. */
 #define TIRX_HEXAGON_HMX_SKIP_COLUMNS 0u
 #define TIRX_HEXAGON_HMX_SKIP_DOTS 1u
 
@@ -69,8 +72,8 @@ typedef struct {
   uint32_t n_row_tiles;
   uint32_t n_col_tiles;
   uint32_t n_dot_tiles;
-  /*! \brief NULL: every tile; else TIRX_HEXAGON_HMX_FLAGS_PER_ROW halfwords per row tile. */
-  const uint16_t* flags;
+  /*! \brief NULL: every tile; else one uint64_t bitmask per row tile (8-byte aligned). */
+  const uint64_t* flags;
   /*! \brief With flags: TIRX_HEXAGON_HMX_SKIP_COLUMNS or TIRX_HEXAGON_HMX_SKIP_DOTS. */
   uint32_t mode;
 } tirx_hexagon_hmx_job;
@@ -104,7 +107,7 @@ void tirx_hexagon_hmx_push(void* out, const void* act, const void* wt, const voi
  */
 void tirx_hexagon_hmx_push_masked(void* out, const void* act, const void* wt, const void* scales,
                                   uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles,
-                                  const uint16_t* flags, uint32_t mode);
+                                  const uint64_t* flags, uint32_t mode);
 
 /*! \brief Lowered tirx.hexagon.hmx_pop. */
 void tirx_hexagon_hmx_pop(void);

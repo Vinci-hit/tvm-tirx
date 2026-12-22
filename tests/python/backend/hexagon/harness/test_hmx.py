@@ -289,7 +289,7 @@ def test_hmx_lowers_to_the_runtime_shim(monkeypatch):
 
 # -- Masked jobs (hmx_push_masked) ----------------------------------------------------
 #
-# llama.cpp's tile_cmask: per row tile, 64 halfword flags pick the output column tiles
+# llama.cpp's tile_cmask: per row tile, one uint64 bitmask picks the output column tiles
 # (SKIP_COLUMNS: the others are not written) or the dot tiles (SKIP_DOTS: the others are
 # not read) of the job.
 
@@ -303,6 +303,10 @@ FLAGS = {
 }
 
 
+def pack_mask(bits):
+    return sum(1 << k for k, b in enumerate(bits) if b)
+
+
 def make_masked_matmul(mode, *, nan_in_skipped=False, write_tile=None):
     """``write_tile``: a tile of ``VA`` that the kernel overwrites while the job is out."""
     a_elems, w_elems, o_elems = MR * MD * TILE_ELEMS, MC * MD * TILE_ELEMS, MR * MC * TILE_ELEMS
@@ -313,17 +317,17 @@ def make_masked_matmul(mode, *, nan_in_skipped=False, write_tile=None):
     def masked(AT: T.Tensor((a_elems,), "float16"),
                WT: T.Tensor((w_elems,), "float16"),
                S: T.Tensor((128,), "float16"),
-               F: T.Tensor((MR * 64,), "uint16"),
+               F: T.Tensor((MR,), "uint64"),
                OT: T.Tensor((o_elems,), "float16")):
         VA = T.alloc_tensor(ty_args=[T.Tensor((a_elems,), "float16", scope=VTCM)])
         VW = T.alloc_tensor(ty_args=[T.Tensor((w_elems,), "float16", scope=VTCM)])
         VS = T.alloc_tensor(ty_args=[T.Tensor((128,), "float16", scope=VTCM)])
-        VF = T.alloc_tensor(ty_args=[T.Tensor((MR * 64,), "uint16", scope=VTCM)])
+        VF = T.alloc_tensor(ty_args=[T.Tensor((MR,), "uint64", scope=VTCM)])
         VO = T.alloc_tensor(ty_args=[T.Tensor((o_elems,), "float16", scope=VTCM)])
         T.hexagon.dma_push(T.address_of(VA[0]), T.address_of(AT[0]), 0, 0, a_elems * 2, 1)
         T.hexagon.dma_push(T.address_of(VW[0]), T.address_of(WT[0]), 0, 0, w_elems * 2, 1)
         T.hexagon.dma_push(T.address_of(VS[0]), T.address_of(S[0]), 0, 0, 256, 1)
-        T.hexagon.dma_push(T.address_of(VF[0]), T.address_of(F[0]), 0, 0, MR * 128, 1)
+        T.hexagon.dma_push(T.address_of(VF[0]), T.address_of(F[0]), 0, 0, MR * hmx.FLAGS_BYTES, 1)
         T.hexagon.dma_push(T.address_of(VO[0]), T.address_of(OT[0]), 0, 0, o_elems * 2, 1)
         T.hexagon.dma_flush()
         T.hexagon.hmx_push_masked(T.address_of(VO[0]), T.address_of(VA[0]), T.address_of(VW[0]),
@@ -336,17 +340,15 @@ def make_masked_matmul(mode, *, nan_in_skipped=False, write_tile=None):
         T.hexagon.dma_pop()
     # fmt: on
 
-    flags = np.zeros((MR, 64), np.uint16)
-    for r, row in enumerate(FLAGS[mode]):
-        flags[r, : len(row)] = row
+    flags = np.array([pack_mask(row) for row in FLAGS[mode]], dtype=np.uint64)
     a_tiles = hmx.tiles_from_matrix(MA).reshape(MR, MD, TILE_ELEMS).copy()
     if nan_in_skipped:  # what HMX never reads may hold anything
-        a_tiles[flags[:, :MD] == 0] = np.float16(np.nan)
+        a_tiles[~hmx.flag_bits(flags, MR, MD)] = np.float16(np.nan)
     data = {
         "AT": a_tiles.reshape(-1),
         "WT": hmx.tiles_from_matrix(MW, transpose=True).reshape(-1),
         "S": hmx.column_scales().view(np.float16),
-        "F": flags.reshape(-1),
+        "F": flags,
         "OT": np.full(MR * MC * TILE_ELEMS, SENTINEL, np.float16),
     }
     return masked, data
@@ -395,8 +397,7 @@ def test_masked_job_reads_only_the_flagged_tiles():
 def test_masked_compute_skips_dot_tiles_whatever_they_hold():
     a_t = hmx.tiles_from_matrix(MA).reshape(MR, MD, TILE_ELEMS).copy()
     a_t[:, 2] = np.float16(np.inf)
-    flags = np.zeros((MR, 64), np.uint16)
-    flags[:, [0, 1, 3]] = 1
+    flags = np.full(MR, pack_mask([1, 1, 0, 1]), dtype=np.uint64)
     w_t = hmx.tiles_from_matrix(MW, transpose=True)
     out = hmx.compute(
         a_t.tobytes(), w_t.tobytes(), hmx.column_scales(), MR, MC, MD, flags, hmx.SKIP_DOTS

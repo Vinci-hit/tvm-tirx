@@ -48,6 +48,30 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.19 R10–R14 归因与修复：`tile_flags` 改为 64 位位掩码（在 HVX `scan_mask` 内打包，消除 HMX 线程标量 `memuh`）
+
+**R10–R13 SM8750 真机消融结论（workers=6，三轮交替中位数，ms）**
+
+- R10 对 #42（`bab0ddff2`）做 A/B/C/D 消融：`PREPARE_MASK`（A vs B）与 `INTERLEAVE_HEADS`（C vs D）均为净正收益；全部净回归集中在 `SKIP_MASKED_TILES`（B→C：P1 `74.68 → 66.55 ms`、P4 `141.78 → 103.67 ms`）。
+- R12 强制走无掩码 HMX 路径后，同一批 `.o` 的 P1 A 降到 `64.79 ms`、P4 A 降到 `99.04 ms`，排除 `scan_mask` 与调度因素。
+- R13 三路拆分（`D1` 只做 `pack_flags` 仍跑无掩码 HMX 循环；`D2`/`D3` 分别只开 QK/PV）：`D1` 单独就吃掉全部回归（P1 `+8.11 ms`、P4 `+32.04 ms`），`D2` 与 `D3` 各占一半；真正跳块比不跳块反而净快 `0.36 / 1.08 ms`。
+- 根因：HMX 线程在 HVX 并发读写 VTCM 时，按 `64 × uint16_t` 逐行做标量半字 `memuh` 读 VTCM（P4 共约 211 万次 `memuh`，P1 约 107 万次），在 HMX 发射前产生了严重标量访存停顿。
+
+**R14 改动（`hmx_push_masked` ABI 升级为 `const uint64_t*`）**
+
+- `tirx_hexagon_hmx.h` / `.c` / `hmx.py` / `harness/interp.py`：`flags` 从每行 tile 64 个 `uint16_t`（128 B）改为 1 个 `uint64_t` 位掩码（8 B，8 字节对齐，bit `k` = tile `k` 有效），VTCM 缩减 16×。
+- `flash_attn.py`：`tile_flags` 改为 `(2 * mct,)` `uint32`（`stages=3`）；`scan_mask` 在 HVX 内用 `V_vmux_QVV` + 4 轮 `V_vror_VR`/`V_vor_VV`（移位 2/4/8/16 字节）+ 4 次 `R_vextract_VR` 直接打包 64 位位掩码写入 `tile_flags`。
+- `tirx_hexagon_hmx.c`：删除标量半字读取逻辑，每条最多 64 行在 `hmx_bias` 之前每行用 1 条 64 位 `memd` 预加载 `flags[r0 + i] & full_mask` 到栈上 `row_masks`；全 1 / 全 0 走快路径，稀疏路径用 `__builtin_ctzll` 在寄存器内迭代；`dot_tiles` 强制内联并带 `n <= 32` 快路径；跨 64 行分条前执行 `drain_memory()`。
+
+**R14 SM8750 真机实测（独立 runner，3 轮交替中位数，ms；clean 门禁 8/8、全部 44/44 次 PASS，`bad_elements = 0`）**
+
+| 形状 | R14-A TIRx | native | 加速比（native/TIRx） | 严格胜 | vs R10-A | vs R10-C（关 skip） |
+|---|---:|---:|---:|---|---:|---:|
+| P1（`bc1024`, `budget=7567488`） | 64.508 | 63.342 | 0.982× | 否（差 1.8%） | −9.00 ms | −2.04 ms |
+| P2（`bc512`） | 9.479 | 14.512 | 1.531× | 是 | +0.10 ms | — |
+| P3（`bc512`） | 34.931 | 54.507 | 1.560× | 是 | +1.69 ms | — |
+| P4（`bc2048`） | 98.774 | 107.105 | 1.084× | 是 | −39.29 ms | −4.90 ms |
+
 ## 0.18 调优报告（R5）之后：修 workers≠6；跳过整块被 mask 的 32×32 块；GQA 改成 token-major；mask 在扫描时预处理
 
 **R5 结论**（本地，tvm-tirx `c9560f7`，3 轮中位数，ms，native / TIRx）：

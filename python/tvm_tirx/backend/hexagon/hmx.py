@@ -38,14 +38,14 @@ DMA, and pops the job later.  These operators expose exactly that:
 * ``hmx_push_masked(out, act, wt, scales, n_row_tiles, n_col_tiles,
   n_dot_tiles, flags, mode)`` queues the same job with some tiles left out
   (llama.cpp's ``tile_cmask`` of ``flash-attn-ops.c``).  ``flags`` holds
-  :data:`FLAGS_BYTES` per row tile, halfword ``k`` of row tile ``r``'s record
-  nonzero when tile ``k`` of that row takes part:
+  :data:`FLAGS_BYTES` per row tile, one ``uint64`` bitmask whose bit ``k`` is
+  set when tile ``k`` of that row takes part:
 
   - ``mode`` :data:`SKIP_COLUMNS`: output tile ``out[r][k]`` is computed;
-    with a zero flag it is not written at all (``S = Q K^T`` of a 32x32 block
+    with a zero bit it is not written at all (``S = Q K^T`` of a 32x32 block
     of the attention mask that is all ``-inf``);
   - ``mode`` :data:`SKIP_DOTS`: dot tile ``k`` is in the sums of row ``r``;
-    with a zero flag ``act[r][k]`` and ``wt[c][k]`` are not read (``P V``
+    with a zero bit ``act[r][k]`` and ``wt[c][k]`` are not read (``P V``
     with the same masked blocks); a row with no dot tile stores
     ``fp16(bias)``, zero tiles for zero biases.
 
@@ -61,7 +61,7 @@ halfword ``(i // 2) * 64 + 2 * j + (i % 2)``.  This is what llama.cpp's
 Event model, as for a DMA job: the job reads ``act``, ``wt`` and ``scales``
 (and ``flags``) and writes ``out`` asynchronously; only the ``hmx_pop`` that
 retires it orders the thread after it.  Tiles must be in VTCM and 2048-byte
-aligned, the scales 256-byte aligned, the flags 128-byte aligned.  At most
+aligned, the scales 256-byte aligned, the flags 8-byte aligned.  At most
 :data:`MAX_JOBS` jobs are outstanding.
 
 Threads: there is one unit and one queue for the chip, unlike the per-thread
@@ -95,10 +95,10 @@ PUSH_MASKED_ARGS = (*PUSH_ARGS, "flags", "mode")
 #: ``hmx_push_masked`` modes: which tiles a zero flag leaves out.
 SKIP_COLUMNS = 0
 SKIP_DOTS = 1
-#: Bytes of ``flags`` per row tile: 64 halfwords, one per column or dot tile.
-FLAGS_BYTES = 128
+#: Bytes of ``flags`` per row tile: one ``uint64`` bitmask (bit ``k`` = tile ``k``).
+FLAGS_BYTES = 8
 #: Tiles a row's flags can name.
-MAX_FLAGGED = FLAGS_BYTES // 2
+MAX_FLAGGED = FLAGS_BYTES * 8
 HMX_PUSH = ir.Op.get("tirx.hexagon.hmx_push")
 HMX_PUSH_MASKED = ir.Op.get("tirx.hexagon.hmx_push_masked")
 HMX_POP = ir.Op.get("tirx.hexagon.hmx_pop")
@@ -168,14 +168,21 @@ def column_scales(scale=1.0, bias=0.0) -> np.ndarray:
     return np.concatenate([words.view(np.uint8), np.zeros(128, np.uint8)])
 
 
+def flag_bits(flags, n_row_tiles: int, n_flagged: int) -> np.ndarray:
+    """Unpack ``n_row_tiles`` ``uint64`` bitmasks to a ``[n_row_tiles, n_flagged]`` bool mask."""
+    masks = np.asarray(flags, dtype=np.uint64).reshape(-1)[:n_row_tiles]
+    shifts = np.arange(n_flagged, dtype=np.uint64)
+    return ((masks[:, None] >> shifts) & np.uint64(1)) != 0
+
+
 def compute(
     act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags=None, mode=SKIP_COLUMNS
 ) -> np.ndarray:
     """The output tiles (fp16, HMX layout) of one job from raw operand bytes.
 
-    With ``flags`` (``n_row_tiles x`` :data:`MAX_FLAGGED`, nonzero = take part),
+    With ``flags`` (``n_row_tiles`` ``uint64`` bitmasks, bit ``k`` = take part),
     the job of ``hmx_push_masked``: in ``SKIP_COLUMNS`` mode the tiles of zero
-    flags come back as zeros, for the caller to leave unwritten
+    bits come back as zeros, for the caller to leave unwritten
     (:func:`written_tiles`); in ``SKIP_DOTS`` mode their dot tiles are left out
     of the sums, whatever their bytes hold.
     """
@@ -196,15 +203,19 @@ def compute(
         ]
     ).astype(np.float32)  # [c, K, 32]
     out = np.zeros((n_row_tiles, n_col_tiles, TILE * TILE), dtype=np.float16)
+    bits = None
+    if flags is not None:
+        flagged = n_dot_tiles if mode == SKIP_DOTS else n_col_tiles
+        bits = flag_bits(flags, n_row_tiles, flagged)
     with np.errstate(all="ignore"):
         for r in range(n_row_tiles):
             cols = np.arange(n_dot_tiles * TILE)
-            if flags is not None and mode == SKIP_DOTS:
+            if bits is not None and mode == SKIP_DOTS:
                 # Only the flagged dot tiles: a skipped tile may hold anything, even NaN.
-                keep = np.flatnonzero(np.asarray(flags[r][:n_dot_tiles]) != 0)
+                keep = np.flatnonzero(bits[r])
                 cols = (keep[:, None] * TILE + np.arange(TILE)).reshape(-1)
             for c in range(n_col_tiles):
-                if flags is not None and mode == SKIP_COLUMNS and not flags[r][c]:
+                if bits is not None and mode == SKIP_COLUMNS and not bits[r, c]:
                     continue
                 acc = a_m[r][:, cols] @ w_m[c][cols, :]
                 out[r, c] = to_tile((acc * scale + bias).astype(np.float16))
@@ -215,17 +226,16 @@ def written_tiles(flags, n_row_tiles, n_col_tiles, mode) -> np.ndarray:
     """``[r, c]``: whether ``hmx_push_masked`` writes output tile ``(r, c)``."""
     if mode == SKIP_DOTS:
         return np.ones((n_row_tiles, n_col_tiles), dtype=bool)
-    return np.asarray(flags)[:n_row_tiles, :n_col_tiles] != 0
+    return flag_bits(flags, n_row_tiles, n_col_tiles)
 
 
 def read_dot_tiles(flags, n_row_tiles, n_col_tiles, n_dot_tiles, mode):
     """``(act, wt)``: boolean ``[r, d]`` and ``[c, d]`` of the operand tiles a job reads."""
-    f = np.asarray(flags)
     if mode == SKIP_DOTS:
-        act = f[:n_row_tiles, :n_dot_tiles] != 0
+        act = flag_bits(flags, n_row_tiles, n_dot_tiles)
         wt = np.broadcast_to(act.any(axis=0), (n_col_tiles, n_dot_tiles))
         return act, wt
-    live = f[:n_row_tiles, :n_col_tiles] != 0
+    live = flag_bits(flags, n_row_tiles, n_col_tiles)
     act = np.broadcast_to(live.any(axis=1)[:, None], (n_row_tiles, n_dot_tiles))
     wt = np.broadcast_to(live.any(axis=0)[:, None], (n_col_tiles, n_dot_tiles))
     return act, wt
@@ -246,6 +256,7 @@ __all__ = [
     "TILE_BYTES",
     "column_scales",
     "compute",
+    "flag_bits",
     "from_tile",
     "is_hmx_call",
     "matrix_from_tiles",

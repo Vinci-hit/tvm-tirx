@@ -775,7 +775,7 @@ class Interpreter:
         flags_ptr, mode = None, hmx.SKIP_COLUMNS
         if masked:
             flags_ptr, mode = self.pointer(call.args[7]), self.eval_int(call.args[8])
-            operands.append(("flags", flags_ptr, 128))
+            operands.append(("flags", flags_ptr, hmx.FLAGS_BYTES))
             flagged = {hmx.SKIP_COLUMNS: nc, hmx.SKIP_DOTS: nd}.get(mode)
             if flagged is None:
                 problems.append(f"mode {mode} is neither SKIP_COLUMNS (0) nor SKIP_DOTS (1)")
@@ -818,7 +818,7 @@ class Interpreter:
         if masked:
             size = nr * hmx.FLAGS_BYTES
             raw = read("flags", flags_ptr, [(0, size)], size)
-            flags = np.frombuffer(raw, dtype=np.uint16).reshape(nr, hmx.MAX_FLAGGED)
+            flags = np.frombuffer(raw, dtype="<u8")
             if mode not in (hmx.SKIP_COLUMNS, hmx.SKIP_DOTS) or max(nc, nd) > 1 << 16:
                 raise Unsupported("hmx_push_masked with a bad mode or tile count", call)
             written = hmx.written_tiles(flags, nr, nc, mode)
