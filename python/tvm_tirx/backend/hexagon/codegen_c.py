@@ -1296,6 +1296,9 @@ class _FuncEmitter:
         if isinstance(stmt.value, prim.Shuffle):
             self.inline_consts[k] = self._emit_shuffle(stmt.value)
             return
+        if isinstance(stmt.value, ir.Var) and _key(stmt.value) in self.inline_consts:
+            self.inline_consts[k] = self.inline_consts[_key(stmt.value)]
+            return
 
         c_name = self._alloc_name(stmt.var)
         ct = _c_value_type(stmt.var.ty)
@@ -1405,7 +1408,7 @@ class _FuncEmitter:
             body_lines.append("  (void)task_id;\n")
             body_lines.append("  (void)penv;\n")
         if (
-            int(stmt.kind) == int(ir.ForKind.SERIAL)
+            int(stmt.kind) == int(ir.ForKind.DEFAULT)
             and _const_int(stmt.begin) == 0
             and _const_int(stmt.end) == 1
             and _const_int(stmt.step) == 1
@@ -1924,6 +1927,9 @@ class _FuncEmitter:
             lk = _key(expr.var)
             if isinstance(expr.value, prim.Shuffle):
                 self.inline_consts[lk] = self._emit_shuffle(expr.value)
+                return self._emit_expr(expr.body, out, indent)
+            if isinstance(expr.value, ir.Var) and _key(expr.value) in self.inline_consts:
+                self.inline_consts[lk] = self.inline_consts[_key(expr.value)]
                 return self._emit_expr(expr.body, out, indent)
             pad = " " * indent
             lname = self._alloc_name(expr.var)
