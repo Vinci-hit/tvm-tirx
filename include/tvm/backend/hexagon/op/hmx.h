@@ -62,14 +62,28 @@ TVM_TIRX_DLL const Op& hmx_push_op();
  * that are all -inf need neither S = Q K^T nor their share of P V.
  *
  * Arguments 0..6 as for hmx_push, then:
- * - args[7]: flags, 128 bytes per row tile in VTCM: 64 uint16, halfword k of row
- *   tile r nonzero when tile k of that row takes part.
+ * - args[7]: flags, 8 bytes per row tile in VTCM: one uint64 bitmask, bit k = tile k takes part.
  * - args[8]: mode. 0 (skip columns): out[r][k] is computed for a nonzero flag and
  *   left unwritten otherwise (n_col_tiles <= 64). 1 (skip dots): row r sums only
  *   the dot tiles k with nonzero flags, and a row with none stores fp16(bias)
  *   (n_dot_tiles <= 64).
  */
 TVM_TIRX_DLL const Op& hmx_push_masked_op();
+
+/*!
+ * \brief Queue a fused accumulate HMX job: out[r][c] = fp16(scale * (diag[r] @ out[r][c] +
+ *        sum_d act[r][d] @ wt[c][d]) + bias), updating out in place.
+ *
+ * Arguments: out, diag (n_row_tiles tiles), act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles.
+ */
+TVM_TIRX_DLL const Op& hmx_push_acc_op();
+
+/*!
+ * \brief Masked variant of hmx_push_acc: sums only dot tiles whose bit is set in flags[r].
+ *
+ * Arguments: out, diag, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags.
+ */
+TVM_TIRX_DLL const Op& hmx_push_acc_masked_op();
 
 /*!
  * \brief Wait for the oldest outstanding HMX job and remove it.

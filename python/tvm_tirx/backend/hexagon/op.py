@@ -35,6 +35,8 @@ dma_wait = _make_op_api(Op.get("tirx.hexagon.dma_wait"), __name__)
 scatter_release = _make_op_api(Op.get("tirx.hexagon.scatter_release"), __name__)
 hmx_push = _make_op_api(Op.get("tirx.hexagon.hmx_push"), __name__)
 hmx_push_masked = _make_op_api(Op.get("tirx.hexagon.hmx_push_masked"), __name__)
+hmx_push_acc = _make_op_api(Op.get("tirx.hexagon.hmx_push_acc"), __name__)
+hmx_push_acc_masked = _make_op_api(Op.get("tirx.hexagon.hmx_push_acc_masked"), __name__)
 hmx_pop = _make_op_api(Op.get("tirx.hexagon.hmx_pop"), __name__)
 
 __all__ = [
@@ -44,6 +46,8 @@ __all__ = [
     "dma_wait",
     "hmx_pop",
     "hmx_push",
+    "hmx_push_acc",
+    "hmx_push_acc_masked",
     "hmx_push_masked",
     "scatter_release",
 ]

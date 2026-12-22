@@ -124,7 +124,7 @@ void tirx_hexagon_hmx_trace(char op, const void* a, const void* b, uint32_t n) {
 }
 
 #define T 1024 /* halfwords per tile */
-static uint16_t act[66 * T], wt[3 * 64 * T], out[66 * T], scales[128];
+static uint16_t act[66 * T], wt[3 * 64 * T], out[66 * T], diag[66 * T], scales[128];
 static int at = 0; /* next trace entry to check */
 static void expect(char op, const void* a, const void* b, uint32_t n) {
   CHECK(at < n_trace);
@@ -242,6 +242,48 @@ static int hmx_trace(void) {
   expect('c', NULL, NULL, 0);
   expect('d', act + 65 * T, wt, 1);
   expect('s', out + 65 * T, NULL, 0);
+  /* Fused accumulate (unmasked): out[r][c] = diag[r] @ out[r][c] + act[r] @ wt[c]. */
+  tirx_hexagon_hmx_push_acc(out, diag, act, wt, scales, 1, 2, 3);
+  ++pushes;
+  expect('b', scales, NULL, 0);
+  for (int c = 0; c < 2; ++c) {
+    expect('c', NULL, NULL, 0);
+    expect('d', diag, out + c * T, 1);
+    expect('d', act, wt + c * 3 * T, 3);
+    expect('s', out + c * T, NULL, 0);
+  }
+  /* Fused accumulate (masked): row 0 sums runs {0, 1} and {3}; row 1 has mask == 0 so it
+   * still applies diag[1] @ out[1][c] without reading act/wt; verify preloaded flags. */
+  flags[0] = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) | (UINT64_C(1) << 3);
+  flags[1] = UINT64_C(1) << 5; /* past n_dot_tiles: masked off */
+  clear_on_bias = flags;
+  clear_on_bias_count = 2;
+  tirx_hexagon_hmx_push_acc_masked(out, diag, act, wt, scales, 2, 2, 5, flags);
+  ++pushes;
+  expect('b', scales, NULL, 0);
+  for (int c = 0; c < 2; ++c) {
+    expect('c', NULL, NULL, 0);
+    expect('d', diag, out + c * T, 1);
+    expect('d', act, wt + c * 5 * T, 2);
+    expect('d', act + 3 * T, wt + c * 5 * T + 3 * T, 1);
+    expect('s', out + c * T, NULL, 0);
+  }
+  for (int c = 0; c < 2; ++c) {
+    expect('c', NULL, NULL, 0);
+    expect('d', diag + T, out + (2 + c) * T, 1);
+    expect('s', out + (2 + c) * T, NULL, 0);
+  }
+  /* Fused accumulate (masked, all-ones fast path). */
+  flags[0] = (UINT64_C(1) << 3) - UINT64_C(1);
+  tirx_hexagon_hmx_push_acc_masked(out, diag, act, wt, scales, 1, 2, 3, flags);
+  ++pushes;
+  expect('b', scales, NULL, 0);
+  for (int c = 0; c < 2; ++c) {
+    expect('c', NULL, NULL, 0);
+    expect('d', diag, out + c * T, 1);
+    expect('d', act, wt + c * 3 * T, 3);
+    expect('s', out + c * T, NULL, 0);
+  }
   CHECK(at == n_trace);
   for (int i = 0; i < pushes; ++i) tirx_hexagon_hmx_pop();
   printf("OK\n");
@@ -341,8 +383,14 @@ int main(int argc, char** argv) {
   CHECK(n_submitted == 5);
   CHECK(submitted[3]->flags == flags && submitted[3]->mode == TIRX_HEXAGON_HMX_SKIP_DOTS);
   CHECK(submitted[3]->n_dot_tiles == 64 && submitted[4]->flags == NULL);
-  tirx_hexagon_hmx_pop();
-  tirx_hexagon_hmx_pop();
+  CHECK(submitted[3]->diag == NULL && submitted[4]->diag == NULL);
+  tirx_hexagon_hmx_push_acc(&tiles[0], &tiles[2], NULL, NULL, NULL, 2, 3, 4);
+  tirx_hexagon_hmx_push_acc_masked(&tiles[1], &tiles[2], NULL, NULL, NULL, 2, 3, 64, flags);
+  CHECK(n_submitted == 7);
+  CHECK(submitted[5]->diag == &tiles[2] && submitted[5]->flags == NULL);
+  CHECK(submitted[6]->diag == &tiles[2] && submitted[6]->flags == flags);
+  CHECK(submitted[6]->mode == TIRX_HEXAGON_HMX_SKIP_DOTS);
+  for (int i = 0; i < 4; ++i) tirx_hexagon_hmx_pop();
   tirx_hexagon_hmx_bind(NULL, NULL, NULL);
   printf("OK\n");
   return 0;

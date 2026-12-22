@@ -171,21 +171,75 @@ static inline void run_skip_dots_row(const uint16_t* row, const uint16_t* wt, ui
     hmx_store(out);
   }
 }
+
+/* Fused accumulate: out[r][c] = diag_tile @ out[r][c] + sum_{k in mask} row[k] @ wt[c][k]. */
+static inline void run_acc_row(const uint16_t* diag_tile, const uint16_t* row, const uint16_t* wt,
+                               uint16_t* out, uint64_t mask, uint32_t n_col_tiles,
+                               uint32_t n_dot_tiles, uint64_t full_mask) {
+  const size_t dot_stride = (size_t)n_dot_tiles * TILE_ELEMS;
+  if (mask == 0) {
+    for (uint32_t c = 0; c < n_col_tiles; ++c, out += TILE_ELEMS) {
+      hmx_clear();
+      hmx_dot(diag_tile, out, 1u);
+      hmx_store(out);
+    }
+    return;
+  }
+  if (mask == full_mask) {
+    for (uint32_t c = 0; c < n_col_tiles; ++c, out += TILE_ELEMS) {
+      hmx_clear();
+      hmx_dot(diag_tile, out, 1u);
+      dot_tiles(row, wt + (size_t)c * dot_stride, n_dot_tiles);
+      hmx_store(out);
+    }
+    return;
+  }
+  for (uint32_t c = 0; c < n_col_tiles; ++c, out += TILE_ELEMS) {
+    const uint16_t* col = wt + (size_t)c * dot_stride;
+    hmx_clear();
+    hmx_dot(diag_tile, out, 1u);
+    uint64_t m = mask;
+    while (m != 0) {
+      uint32_t start = (uint32_t)__builtin_ctzll((unsigned long long)m);
+      uint64_t inv = ~(m >> start);
+      uint32_t len = inv == 0 ? (64u - start) : (uint32_t)__builtin_ctzll((unsigned long long)inv);
+      dot_tiles(row + (size_t)start * TILE_ELEMS, col + (size_t)start * TILE_ELEMS, len);
+      uint32_t next = start + len;
+      m = next >= 64u ? 0 : (m & (~UINT64_C(0) << next));
+    }
+    hmx_store(out);
+  }
+}
 #endif
 
 void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
 #ifdef TIRX_HEXAGON_HMX_HAS_BODY
   const size_t dot_stride = (size_t)job->n_dot_tiles * TILE_ELEMS;
   const uint16_t* wt = (const uint16_t*)job->wt;
+  const uint16_t* diag = (const uint16_t*)job->diag;
   if (job->flags == NULL) {
     hmx_bias(job->scales);
-    for (uint32_t r = 0; r < job->n_row_tiles; ++r) {
-      const uint16_t* row = (const uint16_t*)job->act + (size_t)r * dot_stride;
-      uint16_t* out = (uint16_t*)job->out + (size_t)r * job->n_col_tiles * TILE_ELEMS;
-      for (uint32_t c = 0; c < job->n_col_tiles; ++c, out += TILE_ELEMS) {
-        hmx_clear();
-        dot_tiles(row, wt + (size_t)c * dot_stride, job->n_dot_tiles);
-        hmx_store(out);
+    if (diag == NULL) {
+      for (uint32_t r = 0; r < job->n_row_tiles; ++r) {
+        const uint16_t* row = (const uint16_t*)job->act + (size_t)r * dot_stride;
+        uint16_t* out = (uint16_t*)job->out + (size_t)r * job->n_col_tiles * TILE_ELEMS;
+        for (uint32_t c = 0; c < job->n_col_tiles; ++c, out += TILE_ELEMS) {
+          hmx_clear();
+          dot_tiles(row, wt + (size_t)c * dot_stride, job->n_dot_tiles);
+          hmx_store(out);
+        }
+      }
+    } else {
+      for (uint32_t r = 0; r < job->n_row_tiles; ++r) {
+        const uint16_t* diag_tile = diag + (size_t)r * TILE_ELEMS;
+        const uint16_t* row = (const uint16_t*)job->act + (size_t)r * dot_stride;
+        uint16_t* out = (uint16_t*)job->out + (size_t)r * job->n_col_tiles * TILE_ELEMS;
+        for (uint32_t c = 0; c < job->n_col_tiles; ++c, out += TILE_ELEMS) {
+          hmx_clear();
+          hmx_dot(diag_tile, out, 1u);
+          dot_tiles(row, wt + (size_t)c * dot_stride, job->n_dot_tiles);
+          hmx_store(out);
+        }
       }
     }
   } else {
@@ -205,7 +259,10 @@ void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
         uint32_t r = r0 + i;
         const uint16_t* row = (const uint16_t*)job->act + (size_t)r * dot_stride;
         uint16_t* out = (uint16_t*)job->out + (size_t)r * job->n_col_tiles * TILE_ELEMS;
-        if (job->mode == TIRX_HEXAGON_HMX_SKIP_DOTS) {
+        if (diag != NULL) {
+          run_acc_row(diag + (size_t)r * TILE_ELEMS, row, wt, out, row_masks[i], job->n_col_tiles,
+                      job->n_dot_tiles, full_mask);
+        } else if (job->mode == TIRX_HEXAGON_HMX_SKIP_DOTS) {
           run_skip_dots_row(row, wt, out, row_masks[i], job->n_col_tiles, job->n_dot_tiles,
                             full_mask);
         } else {
@@ -231,14 +288,16 @@ void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
 
 /* Inlined, so each push function drains its stores before it hands the job over. */
 static inline __attribute__((always_inline)) void enqueue(
-    void* out, const void* act, const void* wt, const void* scales, uint32_t n_row_tiles,
-    uint32_t n_col_tiles, uint32_t n_dot_tiles, const uint64_t* flags, uint32_t mode) {
+    void* out, const void* diag, const void* act, const void* wt, const void* scales,
+    uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles, const uint64_t* flags,
+    uint32_t mode) {
   if (pushed - popped >= TIRX_HEXAGON_HMX_MAX_JOBS) {
     tirx_hexagon_failf("tirx.hexagon.hmx: more than %d jobs outstanding",
                        TIRX_HEXAGON_HMX_MAX_JOBS);
   }
   tirx_hexagon_hmx_job* job = &jobs[pushed % TIRX_HEXAGON_HMX_MAX_JOBS];
   job->out = out;
+  job->diag = diag;
   job->act = act;
   job->wt = wt;
   job->scales = scales;
@@ -264,7 +323,7 @@ static inline __attribute__((always_inline)) void enqueue(
 
 void tirx_hexagon_hmx_push(void* out, const void* act, const void* wt, const void* scales,
                            uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles) {
-  enqueue(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, NULL, 0);
+  enqueue(out, NULL, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, NULL, 0);
 }
 
 void tirx_hexagon_hmx_push_masked(void* out, const void* act, const void* wt, const void* scales,
@@ -278,7 +337,26 @@ void tirx_hexagon_hmx_push_masked(void* out, const void* act, const void* wt, co
     tirx_hexagon_failf("tirx.hexagon.hmx: %u flagged tiles a row, at most %d", (unsigned)flagged,
                        TIRX_HEXAGON_HMX_FLAGS_PER_ROW);
   }
-  enqueue(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags, mode);
+  enqueue(out, NULL, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags, mode);
+}
+
+void tirx_hexagon_hmx_push_acc(void* out, const void* diag, const void* act, const void* wt,
+                               const void* scales, uint32_t n_row_tiles, uint32_t n_col_tiles,
+                               uint32_t n_dot_tiles) {
+  enqueue(out, diag, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, NULL,
+          TIRX_HEXAGON_HMX_SKIP_DOTS);
+}
+
+void tirx_hexagon_hmx_push_acc_masked(void* out, const void* diag, const void* act, const void* wt,
+                                      const void* scales, uint32_t n_row_tiles,
+                                      uint32_t n_col_tiles, uint32_t n_dot_tiles,
+                                      const uint64_t* flags) {
+  if (n_dot_tiles > TIRX_HEXAGON_HMX_FLAGS_PER_ROW) {
+    tirx_hexagon_failf("tirx.hexagon.hmx: %u flagged tiles a row, at most %d",
+                       (unsigned)n_dot_tiles, TIRX_HEXAGON_HMX_FLAGS_PER_ROW);
+  }
+  enqueue(out, diag, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags,
+          TIRX_HEXAGON_HMX_SKIP_DOTS);
 }
 
 void tirx_hexagon_hmx_pop(void) {

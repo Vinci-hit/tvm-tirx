@@ -432,8 +432,10 @@ class _TensorInfo:
     strides: tuple  # tuple of ints or PrimExprs (in elements)
     scope: str
     align: int
-    # If set, a pure-HVX local tensor stored as `HVX_Vector name[local_vecs]`.
+    # If set, a pure-HVX local tensor stored as `HVX_Vector name[local_vecs]`
+    # or scalarized SSA locals `HVX_Vector local_vec_names[0], ...`.
     local_vecs: int | None = None
+    local_vec_names: tuple[str, ...] | None = None
 
 
 @dataclasses.dataclass
@@ -585,10 +587,11 @@ def _tensor_data_source(expr):
     return cur if isinstance(cur, ir.Var) else None
 
 
-def _analyze_local_vector_tensors(stmt) -> dict[int, int]:
-    """Return ``{var_key: n_vecs}`` for ``local`` tensors used solely as 128-byte HVX vectors."""
+def _analyze_local_vector_tensors(stmt) -> dict[int, tuple[int, bool]]:
+    """Return ``{var_key: (n_vecs, all_const_idx)}`` for pure-HVX ``local`` tensors."""
     candidates: dict[int, tuple[int, int]] = {}  # key -> (n_vecs, lanes)
     disqualified: set[int] = set()
+    dynamic_idx: set[int] = set()
     var_div: dict[int, int] = {}
 
     def on_stmt(s):
@@ -624,6 +627,8 @@ def _analyze_local_vector_tensors(stmt) -> dict[int, int]:
                 _, lanes = candidates[k]
                 if not _is_aligned_vector_access(s.indices, lanes, var_div):
                     disqualified.add(k)
+                elif _const_int(s.indices[0].base) is None:
+                    dynamic_idx.add(k)
 
     def on_expr(e):
         if isinstance(e, ir.Call) and isinstance(e.op, ir.Op) and e.op.name == "tirx.address_of":
@@ -636,9 +641,13 @@ def _analyze_local_vector_tensors(stmt) -> dict[int, int]:
                 _, lanes = candidates[k]
                 if not _is_aligned_vector_access(e.indices, lanes, var_div):
                     disqualified.add(k)
+                elif _const_int(e.indices[0].base) is None:
+                    dynamic_idx.add(k)
 
     _walk_stmt(stmt, on_stmt, on_expr)
-    return {k: nv for k, (nv, _) in candidates.items() if k not in disqualified}
+    return {
+        k: (nv, k not in dynamic_idx) for k, (nv, _) in candidates.items() if k not in disqualified
+    }
 
 
 def _is_aligned_vector_access(indices, lanes: int, var_div: dict[int, int]) -> bool:
@@ -809,7 +818,9 @@ class _FuncEmitter:
         self.tensors: dict[int, _TensorInfo] = {}
         self.var_div: dict[int, int] = {}
         self.nonneg_vars: set[int] = set()
-        self.local_vec_tensors: dict[int, int] = _analyze_local_vector_tensors(func.body)
+        self.local_vec_tensors: dict[int, tuple[int, bool]] = _analyze_local_vector_tensors(
+            func.body
+        )
         self.shared_vtcm: dict[int, _VtcmAlloc] = {}
         self.shared_vtcm_bytes = 0
         self.worker_vtcm: dict[int, tuple[dict[int, _VtcmAlloc], int]] = {}
@@ -1171,7 +1182,16 @@ class _FuncEmitter:
             ct = _c_elem_type(ty.dtype)
             eb = _elem_bytes(ty.dtype)
             total_elems = math.prod(dims)
-            local_vecs = self.local_vec_tensors.get(k)
+            local_entry = self.local_vec_tensors.get(k)
+            local_vecs = local_entry[0] if local_entry is not None else None
+            local_vec_names = None
+            if local_entry is not None and local_entry[1]:
+                if local_vecs == 1:
+                    local_vec_names = (c_name,)
+                else:
+                    local_vec_names = tuple(
+                        _unique_name(f"{c_name}_{i}", self.used_names) for i in range(local_vecs)
+                    )
             info = _TensorInfo(
                 var=stmt.var,
                 c_name=c_name,
@@ -1183,10 +1203,14 @@ class _FuncEmitter:
                 scope="local",
                 align=128 if total_elems * eb >= 128 else eb,
                 local_vecs=local_vecs,
+                local_vec_names=local_vec_names,
             )
             self.var_names[k] = c_name
             self.tensors[k] = info
-            if local_vecs is not None:
+            if local_vec_names is not None:
+                self.var_types[k] = "HVX_Vector"
+                out.append(f"{pad}HVX_Vector {', '.join(local_vec_names)};\n")
+            elif local_vecs is not None:
                 self.var_types[k] = "HVX_Vector*"
                 out.append(f"{pad}HVX_Vector {c_name}[{local_vecs}];\n")
             else:
@@ -1569,6 +1593,11 @@ class _FuncEmitter:
             raise ValueError(
                 f"unsupported vector store width {lanes * info.elem_bytes} B on {info.c_name}"
             )
+        if info.local_vec_names is not None:
+            c = _const_int(elem_expr)
+            assert c is not None
+            out.append(f"{pad}{info.local_vec_names[c // lanes]} = {val_s};\n")
+            return
         if info.local_vecs is not None:
             vec_idx = self._vec_index_str(elem_expr, lanes, out, indent)
             out.append(f"{pad}{info.c_name}[{vec_idx}] = {val_s};\n")
@@ -1633,6 +1662,25 @@ class _FuncEmitter:
                     f"(const void*)({args[3]}), (uint32_t)({args[4]}), (uint32_t)({args[5]}), "
                     f"(uint32_t)({args[6]}), (const uint64_t*)({args[7]}), "
                     f"(uint32_t)({args[8]}));\n"
+                )
+                return
+            if name == "tirx.hexagon.hmx_push_acc":
+                args = [self._emit_expr(a, out, indent) for a in v.args]
+                out.append(
+                    f"{pad}tirx_hexagon_hmx_push_acc((void*)({args[0]}), "
+                    f"(const void*)({args[1]}), (const void*)({args[2]}), "
+                    f"(const void*)({args[3]}), (const void*)({args[4]}), "
+                    f"(uint32_t)({args[5]}), (uint32_t)({args[6]}), (uint32_t)({args[7]}));\n"
+                )
+                return
+            if name == "tirx.hexagon.hmx_push_acc_masked":
+                args = [self._emit_expr(a, out, indent) for a in v.args]
+                out.append(
+                    f"{pad}tirx_hexagon_hmx_push_acc_masked((void*)({args[0]}), "
+                    f"(const void*)({args[1]}), (const void*)({args[2]}), "
+                    f"(const void*)({args[3]}), (const void*)({args[4]}), "
+                    f"(uint32_t)({args[5]}), (uint32_t)({args[6]}), (uint32_t)({args[7]}), "
+                    f"(const uint64_t*)({args[8]}));\n"
                 )
                 return
             if name == "tirx.hexagon.hmx_pop":
@@ -1741,6 +1789,10 @@ class _FuncEmitter:
             raise ValueError(
                 f"unsupported vector load width {lanes * info.elem_bytes} B on {info.c_name}"
             )
+        if info.local_vec_names is not None:
+            c = _const_int(elem_expr)
+            assert c is not None
+            return info.local_vec_names[c // lanes]
         if info.local_vecs is not None:
             vec_idx = self._vec_index_str(elem_expr, lanes, out, indent)
             return f"{info.c_name}[{vec_idx}]"

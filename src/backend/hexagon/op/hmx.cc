@@ -40,16 +40,18 @@ using namespace tirx;
 
 namespace {
 
-// Arguments of hmx_push / hmx_push_masked that are pointers; the others are uint32 in the shim.
-bool IsPointerArg(int index) { return index < 4 || index == 7; }
+// Arguments of hmx_push* that are pointers; the others are uint32 in the shim.
+bool IsPointerArg(int index, bool has_diag) {
+  return has_diag ? (index < 5 || index == 8) : (index < 4 || index == 7);
+}
 
-PrimExpr LowerHmx(const PrimExpr& e, const std::string& symbol) {
+PrimExpr LowerHmx(const PrimExpr& e, const std::string& symbol, bool has_diag = false) {
   const CallObj* call = e.as<CallObj>();
   TVM_FFI_ICHECK(call != nullptr);
   ffi::Array<Expr> args = {StringImm(symbol)};
   int index = 0;
   for (const Expr& arg : call->args) {
-    if (IsPointerArg(index)) {
+    if (IsPointerArg(index, has_diag)) {
       args.push_back(arg);
     } else {
       args.push_back(prim::cast(arg.as_or_throw<PrimExpr>(), PrimType::UInt(32)));
@@ -69,6 +71,16 @@ const Op& hmx_push_op() {
 
 const Op& hmx_push_masked_op() {
   static const Op op = Op::Get("tirx.hexagon.hmx_push_masked");
+  return op;
+}
+
+const Op& hmx_push_acc_op() {
+  static const Op op = Op::Get("tirx.hexagon.hmx_push_acc");
+  return op;
+}
+
+const Op& hmx_push_acc_masked_op() {
+  static const Op op = Op::Get("tirx.hexagon.hmx_push_acc_masked");
   return op;
 }
 
@@ -113,6 +125,42 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
         return LowerHmx(e, "tirx_hexagon_hmx_push_masked");
+      });
+
+  OpDef("tirx.hexagon.hmx_push_acc",
+        "Queue a fused accumulate HMX job updating out in place: "
+        "out[r][c] = fp16(scale * (diag[r] @ out[r][c] + sum_d act[r][d] @ wt[c][d]) + bias).")
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .signature(sig::arg("out", "In-place output tiles in VTCM, n_row_tiles x n_col_tiles."),
+                 sig::arg("diag", "Per-row-tile rescale tiles in VTCM, n_row_tiles tiles."),
+                 sig::arg("act", "Activation tiles in VTCM, n_row_tiles x n_dot_tiles."),
+                 sig::arg("wt", "Weight tiles in VTCM, n_col_tiles x n_dot_tiles."),
+                 sig::arg("scales", "256 bytes in VTCM: per column an fp16 scale and bias."),
+                 sig::arg<IntExpr>("n_row_tiles", "Row tiles of the output."),
+                 sig::arg<IntExpr>("n_col_tiles", "Column tiles of the output."),
+                 sig::arg<IntExpr>("n_dot_tiles", "Tiles along the reduction."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
+        return LowerHmx(e, "tirx_hexagon_hmx_push_acc", true);
+      });
+
+  OpDef("tirx.hexagon.hmx_push_acc_masked",
+        "Masked variant of hmx_push_acc: sums only dot tiles whose bit is set in flags[r].")
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .signature(
+          sig::arg("out", "In-place output tiles in VTCM, n_row_tiles x n_col_tiles."),
+          sig::arg("diag", "Per-row-tile rescale tiles in VTCM, n_row_tiles tiles."),
+          sig::arg("act", "Activation tiles in VTCM, n_row_tiles x n_dot_tiles."),
+          sig::arg("wt", "Weight tiles in VTCM, n_col_tiles x n_dot_tiles."),
+          sig::arg("scales", "256 bytes in VTCM: per column an fp16 scale and bias."),
+          sig::arg<IntExpr>("n_row_tiles", "Row tiles of the output."),
+          sig::arg<IntExpr>("n_col_tiles", "Column tiles of the output."),
+          sig::arg<IntExpr>("n_dot_tiles", "Tiles along the reduction."),
+          sig::arg("flags",
+                   "8 bytes per row tile in VTCM: one uint64 bitmask, bit k = dot tile k."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
+        return LowerHmx(e, "tirx_hexagon_hmx_push_acc_masked", true);
       });
 
   OpDef("tirx.hexagon.hmx_pop", "Wait for the oldest outstanding HMX job and remove it.")

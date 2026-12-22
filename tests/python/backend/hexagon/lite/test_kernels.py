@@ -792,21 +792,18 @@ def test_flash_attn_streamed_softmax_masks_keys_by_the_mask_bits(monkeypatch, pa
 
 
 def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
-    """Streamed FA (bc >= 128) keeps flat 4 B/row m_run / l_run / alpha, stages each row
-    pair through private s_row so sp_tiles (3 stages) has disjoint Pass 1/2 buffers, and
-    releases K / V / mask DMA slots early."""
-    # P1..P4 at bc=512 and bc=1024: layout() matches traced VTCM and aligns multi-block
-    # query tiles to workers when that reduces total worker waves (e.g. P1 bc=1024 picks
-    # br=144, mct=18, 29 blocks, 512 tiles on the default 8 MiB budget with 0 wasted tiles).
+    """Streamed FA (bc >= 128) keeps flat 4 B/row m_run / l_run, fuses O = D*O + P*V into
+    fp16 o_tiles in a 2-stage pipeline (dropping pv_tiles and alpha, shrinking sp_tiles to
+    2 stages), stages each row pair through private s_row, and releases K / V / mask early."""
     expected_blocks = {
-        ("P1", 512): 13,
-        ("P1", 1024): 29,
-        ("P2", 512): 4,
-        ("P2", 1024): 9,
-        ("P3", 512): 4,
-        ("P3", 1024): 9,
-        ("P4", 512): 18,
-        ("P4", 1024): 36,
+        ("P1", 512): 10,
+        ("P1", 1024): 19,
+        ("P2", 512): 3,
+        ("P2", 1024): 8,
+        ("P3", 512): 3,
+        ("P3", 1024): 8,
+        ("P4", 512): 14,
+        ("P4", 1024): 26,
     }
     for (name, bc), want_blocks in expected_blocks.items():
         hs, nh, g, kv, nb = flash_attn.PREFILL_CASES[name]
@@ -815,16 +812,20 @@ def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
         kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
         assert kernel.session.vtcm_bytes() == plan.vtcm, (name, bc)
     p1_plan = flash_attn.layout(4096, 4096, 128, bc=1024, mask=True, heads=32, kv_heads=8)
-    assert (p1_plan.q_rows, p1_plan.m_tiles, p1_plan.blocks) == (144, 18, 29)
+    assert (p1_plan.q_rows, p1_plan.m_tiles, p1_plan.blocks) == (216, 27, 19)
     # Per-worker s_row/scratch accounting also matches for workers=1.
     plan1 = flash_attn.layout(64, 256, 64, bc=128, mask=True, heads=4, kv_heads=1, workers=1)
     kern1 = flash_attn.make_ggml_kernel(64, 1, 4, 256, 64, bc=128, workers=1)
     assert kern1.session.vtcm_bytes() == plan1.vtcm
     script = flash_attn.make_ggml_kernel(64, 1, 4, 256, 32, bc=128).func.script()
     assert re.search(r"\bsp_tiles\b", script)
+    assert re.search(r"\bo_tiles\b", script)
+    assert re.search(r"\bd_tiles\b", script)
+    assert not re.search(r"\bpv_tiles\b", script)
     assert not re.search(r"\bs_tiles\b", script)
     assert not re.search(r"\bp_tiles\b", script)
     assert re.search(r"\bs_row\b", script)
+    assert "hmx_push_acc_masked" in script
     # Q load (4 heads) and Out store (coalesced 4 * 64 f32) each end in one dma_wait(0).
     assert script.count("T.hexagon.dma_wait(0)") == 2
     # Out DMA coalesces all G interleaved heads into one contiguous-source 2D transfer.
@@ -873,10 +874,12 @@ def test_flash_attn_skips_blocks_the_mask_covers_whole(monkeypatch):
     want = flash_attn.reference(**clean, scale=hs**-0.5, **heads_kw)
     kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
     assert kernel.func.script().count("hmx_push_masked") == 2
+    assert kernel.func.script().count("hmx_push_acc_masked") == 1
     assert_clean(kernel.check(data, lambda **_: want, rtol=1e-2, atol=2e-3))
     monkeypatch.setattr(flash_attn, "SKIP_MASKED_TILES", False)
     kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
     assert "hmx_push_masked" not in kernel.func.script()
+    assert "hmx_push_acc_masked" not in kernel.func.script()
     report = kernel.check(data, lambda **_: want, rtol=1e-2, atol=2e-3)
     assert "mismatch" in {f.kind for f in report.findings}, report.format()
 

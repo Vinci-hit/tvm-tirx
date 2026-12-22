@@ -406,3 +406,75 @@ def test_masked_compute_skips_dot_tiles_whatever_they_hold():
     want = MA.astype(np.float32)[:, keep] @ MW.astype(np.float32)[keep]
     got = hmx.matrix_from_tiles(out, MR, MC).astype(np.float32)
     np.testing.assert_allclose(got, want, rtol=2e-3, atol=2e-2)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_hmx_push_acc_fuses_diag_rescale_and_dot(masked):
+    a_elems, w_elems, o_elems = MR * MD * TILE_ELEMS, MC * MD * TILE_ELEMS, MR * MC * TILE_ELEMS
+    d_elems = MR * TILE_ELEMS
+    alphas = RNG.uniform(0.1, 1.5, (MR * 32,)).astype(np.float16)
+    o_init = RNG.standard_normal((MR * 32, MC * 32)).astype(np.float16)
+
+    # fmt: off
+    @T.function
+    def fused_acc(AT: T.Tensor((a_elems,), "float16"),
+                  WT: T.Tensor((w_elems,), "float16"),
+                  DT: T.Tensor((d_elems,), "float16"),
+                  S: T.Tensor((128,), "float16"),
+                  F: T.Tensor((MR,), "uint64"),
+                  OT: T.Tensor((o_elems,), "float16")):
+        VA = T.alloc_tensor(ty_args=[T.Tensor((a_elems,), "float16", scope=VTCM)])
+        VW = T.alloc_tensor(ty_args=[T.Tensor((w_elems,), "float16", scope=VTCM)])
+        VD = T.alloc_tensor(ty_args=[T.Tensor((d_elems,), "float16", scope=VTCM)])
+        VS = T.alloc_tensor(ty_args=[T.Tensor((128,), "float16", scope=VTCM)])
+        VF = T.alloc_tensor(ty_args=[T.Tensor((MR,), "uint64", scope=VTCM)])
+        VO = T.alloc_tensor(ty_args=[T.Tensor((o_elems,), "float16", scope=VTCM)])
+        T.hexagon.dma_push(T.address_of(VA[0]), T.address_of(AT[0]), 0, 0, a_elems * 2, 1)
+        T.hexagon.dma_push(T.address_of(VW[0]), T.address_of(WT[0]), 0, 0, w_elems * 2, 1)
+        T.hexagon.dma_push(T.address_of(VD[0]), T.address_of(DT[0]), 0, 0, d_elems * 2, 1)
+        T.hexagon.dma_push(T.address_of(VS[0]), T.address_of(S[0]), 0, 0, 256, 1)
+        T.hexagon.dma_push(T.address_of(VF[0]), T.address_of(F[0]), 0, 0, MR * hmx.FLAGS_BYTES, 1)
+        T.hexagon.dma_push(T.address_of(VO[0]), T.address_of(OT[0]), 0, 0, o_elems * 2, 1)
+        T.hexagon.dma_flush()
+        if masked:
+            T.hexagon.hmx_push_acc_masked(
+                T.address_of(VO[0]), T.address_of(VD[0]), T.address_of(VA[0]),
+                T.address_of(VW[0]), T.address_of(VS[0]), MR, MC, MD, T.address_of(VF[0]),
+            )
+        else:
+            T.hexagon.hmx_push_acc(
+                T.address_of(VO[0]), T.address_of(VD[0]), T.address_of(VA[0]),
+                T.address_of(VW[0]), T.address_of(VS[0]), MR, MC, MD,
+            )
+        T.hexagon.hmx_pop()
+        T.hexagon.dma_push(T.address_of(OT[0]), T.address_of(VO[0]), 0, 0, o_elems * 2, 1)
+        T.hexagon.dma_pop()
+    # fmt: on
+
+    flags = np.array([pack_mask(row) for row in FLAGS[hmx.SKIP_DOTS]], dtype=np.uint64)
+    a_tiles = hmx.tiles_from_matrix(MA).reshape(MR, MD, TILE_ELEMS).copy()
+    if masked:
+        a_tiles[~hmx.flag_bits(flags, MR, MD)] = np.float16(np.nan)
+    d_tiles = np.stack([hmx.to_tile(np.diag(alphas[32 * r : 32 * (r + 1)])) for r in range(MR)])
+    data = {
+        "AT": a_tiles.reshape(-1),
+        "WT": hmx.tiles_from_matrix(MW, transpose=True).reshape(-1),
+        "DT": d_tiles.reshape(-1),
+        "S": hmx.column_scales().view(np.float16),
+        "F": flags,
+        "OT": hmx.tiles_from_matrix(o_init).reshape(-1),
+    }
+    a32, w32, o32 = MA.astype(np.float32), MW.astype(np.float32), o_init.astype(np.float32)
+    ref = alphas[:, None].astype(np.float32) * o32
+    for r in range(MR):
+        rows = slice(32 * r, 32 * r + 32)
+        if masked:
+            keep = [k for k, flag in enumerate(FLAGS[hmx.SKIP_DOTS][r]) if flag]
+            if keep:
+                dots = np.concatenate([np.arange(32 * k, 32 * k + 32) for k in keep]).astype(int)
+                ref[rows] += a32[rows][:, dots] @ w32[dots]
+        else:
+            ref[rows] += a32[rows] @ w32
+    want = {"OT": hmx.tiles_from_matrix(ref.astype(np.float16)).reshape(-1)}
+    report = harness.check(fused_acc, data, lambda **_: want, rtol=2e-3, atol=2e-2)
+    assert report.verdict == "clean", report.format()

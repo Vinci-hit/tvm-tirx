@@ -48,6 +48,7 @@ def test_emit_c_flash_attn_prefill_matches_vtcm_and_abi():
     assert "TVMBackendParallelLaunch(" in c_src
     assert "TVMBackendParallelBarrier(" in c_src
     assert "tirx_hexagon_hmx_push_masked(" in c_src
+    assert "tirx_hexagon_hmx_push_acc_masked(" in c_src
     assert "Q6_Vhf_vmax_VhfVhf(" in c_src
     assert "Q6_V_vmux_QVV(" in c_src
     assert "Q6_R_vextract_VR(" in c_src

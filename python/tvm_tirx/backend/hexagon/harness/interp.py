@@ -759,22 +759,33 @@ class Interpreter:
                 alloc.data[s:e] = data
             self.hb.join(self.thread, entry["job"])
             return
-        masked = call.op.same_as(hmx.HMX_PUSH_MASKED)
-        self._use_hmx_queue("hmx_push_masked" if masked else "hmx_push", stmt)
-        out, act, wt, scales = (self.pointer(a) for a in call.args[:4])
-        nr, nc, nd = (self.eval_int(a) for a in call.args[4:7])
+        acc = call.op.same_as(hmx.HMX_PUSH_ACC) or call.op.same_as(hmx.HMX_PUSH_ACC_MASKED)
+        masked = call.op.same_as(hmx.HMX_PUSH_MASKED) or call.op.same_as(hmx.HMX_PUSH_ACC_MASKED)
+        op_name = call.op.name.rsplit(".", 1)[-1]
+        self._use_hmx_queue(op_name, stmt)
+        if acc:
+            out, diag_ptr, act, wt, scales = (self.pointer(a) for a in call.args[:5])
+            nr, nc, nd = (self.eval_int(a) for a in call.args[5:8])
+        else:
+            diag_ptr = None
+            out, act, wt, scales = (self.pointer(a) for a in call.args[:4])
+            nr, nc, nd = (self.eval_int(a) for a in call.args[4:7])
         problems = []
         if min(nr, nc, nd) <= 0:
             problems.append(f"tile counts ({nr}, {nc}, {nd}) must be positive")
         operands = [
             ("out", out, hmx.TILE_BYTES),
+            *([] if diag_ptr is None else [("diag", diag_ptr, hmx.TILE_BYTES)]),
             ("act", act, hmx.TILE_BYTES),
             ("wt", wt, hmx.TILE_BYTES),
             ("scales", scales, 256),
         ]
-        flags_ptr, mode = None, hmx.SKIP_COLUMNS
+        flags_ptr, mode = None, hmx.SKIP_DOTS if acc else hmx.SKIP_COLUMNS
         if masked:
-            flags_ptr, mode = self.pointer(call.args[7]), self.eval_int(call.args[8])
+            if acc:
+                flags_ptr, mode = self.pointer(call.args[8]), hmx.SKIP_DOTS
+            else:
+                flags_ptr, mode = self.pointer(call.args[7]), self.eval_int(call.args[8])
             operands.append(("flags", flags_ptr, hmx.FLAGS_BYTES))
             flagged = {hmx.SKIP_COLUMNS: nc, hmx.SKIP_DOTS: nd}.get(mode)
             if flagged is None:
@@ -789,7 +800,7 @@ class Interpreter:
                     f"{name} is at byte {ptr.offset} of {ptr.alloc.name}, not {align}-byte aligned"
                 )
         if problems:
-            self._once("hmx_operand", f"hmx_push at `{_where(stmt)}`: " + "; ".join(problems))
+            self._once("hmx_operand", f"{op_name} at `{_where(stmt)}`: " + "; ".join(problems))
         nr, nc, nd = max(nr, 0), max(nc, 0), max(nd, 0)
         job = self.hb.fork(self.thread, "hmx", f"HMX job of {self.thread.name}")
         tb = hmx.TILE_BYTES
@@ -806,9 +817,9 @@ class Interpreter:
                 stmt,
             )
             if sum(e - s for s, e in got) != sum(e - s for s, e in spans):
-                raise Unsupported(f"hmx_push {name} leaves its tensor", call)
+                raise Unsupported(f"{op_name} {name} leaves its tensor", call)
             if ptr.offset + size > len(ptr.alloc.data):
-                raise Unsupported(f"hmx_push {name} leaves its tensor", call)
+                raise Unsupported(f"{op_name} {name} leaves its tensor", call)
             return ptr.alloc.data[ptr.offset : ptr.offset + size].tobytes()
 
         flags = None
@@ -820,7 +831,7 @@ class Interpreter:
             raw = read("flags", flags_ptr, [(0, size)], size)
             flags = np.frombuffer(raw, dtype="<u8")
             if mode not in (hmx.SKIP_COLUMNS, hmx.SKIP_DOTS) or max(nc, nd) > 1 << 16:
-                raise Unsupported("hmx_push_masked with a bad mode or tile count", call)
+                raise Unsupported(f"{op_name} with a bad mode or tile count", call)
             written = hmx.written_tiles(flags, nr, nc, mode)
             act_read, wt_read = hmx.read_dot_tiles(flags, nr, nc, nd, mode)
         data = {
@@ -828,10 +839,23 @@ class Interpreter:
             "wt": read("wt", wt, _tile_runs(wt_read, tb), nc * nd * tb),
             "scales": read("scales", scales, [(0, hmx.SCALES_BYTES)], hmx.SCALES_BYTES),
         }
+        diag_data = acc_in_data = None
+        if acc:
+            diag_data = read("diag", diag_ptr, [(0, nr * tb)], nr * tb)
+            acc_in_data = read("out", out, [(0, nr * nc * tb)], nr * nc * tb)
         out_span = [(out.offset + s, out.offset + e) for s, e in _tile_runs(written, tb)]
         out_span = self._access(job, out.alloc, out_span, True, "HMX out write", stmt)
         result = hmx.compute(
-            data["act"], data["wt"], data["scales"], nr, nc, nd, flags=flags, mode=mode
+            data["act"],
+            data["wt"],
+            data["scales"],
+            nr,
+            nc,
+            nd,
+            flags=flags,
+            mode=mode,
+            diag=diag_data,
+            acc_in=acc_in_data,
         )
         result = result.view(np.uint8).reshape(-1)
         payload, outs = [], []

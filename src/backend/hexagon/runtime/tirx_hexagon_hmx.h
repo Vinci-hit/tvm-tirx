@@ -76,6 +76,8 @@ typedef struct {
   const uint64_t* flags;
   /*! \brief With flags: TIRX_HEXAGON_HMX_SKIP_COLUMNS or TIRX_HEXAGON_HMX_SKIP_DOTS. */
   uint32_t mode;
+  /*! \brief NULL: overwrite out; else n_row_tiles tiles D[r] computing D[r] @ out[r][c] + P@V. */
+  const void* diag;
 } tirx_hexagon_hmx_job;
 
 /*! \brief Run one job on the calling thread, which holds the HMX lock. */
@@ -108,6 +110,21 @@ void tirx_hexagon_hmx_push(void* out, const void* act, const void* wt, const voi
 void tirx_hexagon_hmx_push_masked(void* out, const void* act, const void* wt, const void* scales,
                                   uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles,
                                   const uint64_t* flags, uint32_t mode);
+
+/*!
+ * \brief Lowered tirx.hexagon.hmx_push_acc: in-place fused out = diag @ out + act @ wt.
+ */
+void tirx_hexagon_hmx_push_acc(void* out, const void* diag, const void* act, const void* wt,
+                               const void* scales, uint32_t n_row_tiles, uint32_t n_col_tiles,
+                               uint32_t n_dot_tiles);
+
+/*!
+ * \brief Lowered tirx.hexagon.hmx_push_acc_masked: hmx_push_acc with SKIP_DOTS bitmasks.
+ */
+void tirx_hexagon_hmx_push_acc_masked(void* out, const void* diag, const void* act, const void* wt,
+                                      const void* scales, uint32_t n_row_tiles,
+                                      uint32_t n_col_tiles, uint32_t n_dot_tiles,
+                                      const uint64_t* flags);
 
 /*! \brief Lowered tirx.hexagon.hmx_pop. */
 void tirx_hexagon_hmx_pop(void);

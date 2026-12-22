@@ -178,6 +178,8 @@ def hexagon_disassembly(tmp_path, source, function):
         # the job goes to the HMX thread through the bound submit function
         ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push", "callr"),
         ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_masked", "callr"),
+        ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_acc", "callr"),
+        ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_acc_masked", "callr"),
         # a worker arrives at the barrier with an LL/SC add
         ("tirx_hexagon_parallel.c", "TVMBackendParallelBarrier", "memw_locked"),
     ],

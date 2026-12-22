@@ -101,8 +101,10 @@ FLAGS_BYTES = 8
 MAX_FLAGGED = FLAGS_BYTES * 8
 HMX_PUSH = ir.Op.get("tirx.hexagon.hmx_push")
 HMX_PUSH_MASKED = ir.Op.get("tirx.hexagon.hmx_push_masked")
+HMX_PUSH_ACC = ir.Op.get("tirx.hexagon.hmx_push_acc")
+HMX_PUSH_ACC_MASKED = ir.Op.get("tirx.hexagon.hmx_push_acc_masked")
 HMX_POP = ir.Op.get("tirx.hexagon.hmx_pop")
-HMX_OPS = (HMX_PUSH, HMX_PUSH_MASKED, HMX_POP)
+HMX_OPS = (HMX_PUSH, HMX_PUSH_MASKED, HMX_PUSH_ACC, HMX_PUSH_ACC_MASKED, HMX_POP)
 
 
 def is_hmx_call(expr) -> bool:
@@ -176,7 +178,16 @@ def flag_bits(flags, n_row_tiles: int, n_flagged: int) -> np.ndarray:
 
 
 def compute(
-    act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags=None, mode=SKIP_COLUMNS
+    act,
+    wt,
+    scales,
+    n_row_tiles,
+    n_col_tiles,
+    n_dot_tiles,
+    flags=None,
+    mode=SKIP_COLUMNS,
+    diag=None,
+    acc_in=None,
 ) -> np.ndarray:
     """The output tiles (fp16, HMX layout) of one job from raw operand bytes.
 
@@ -184,7 +195,9 @@ def compute(
     the job of ``hmx_push_masked``: in ``SKIP_COLUMNS`` mode the tiles of zero
     bits come back as zeros, for the caller to leave unwritten
     (:func:`written_tiles`); in ``SKIP_DOTS`` mode their dot tiles are left out
-    of the sums, whatever their bytes hold.
+    of the sums, whatever their bytes hold.  With ``diag`` and ``acc_in``
+    (``hmx_push_acc`` / ``hmx_push_acc_masked``), each tile accumulates
+    ``diag[r] @ acc_in[r][c]`` before adding the dot tiles.
     """
     a = np.frombuffer(bytes(act), dtype=np.float16).reshape(n_row_tiles, n_dot_tiles, -1)
     w = np.frombuffer(bytes(wt), dtype=np.float16).reshape(n_col_tiles, n_dot_tiles, -1)
@@ -202,6 +215,14 @@ def compute(
             for c in range(n_col_tiles)
         ]
     ).astype(np.float32)  # [c, K, 32]
+    d_m = o_in = None
+    if diag is not None:
+        d_raw = np.frombuffer(bytes(diag), dtype=np.float16).reshape(n_row_tiles, -1)
+        d_m = np.stack([from_tile(d_raw[r]) for r in range(n_row_tiles)]).astype(np.float32)
+        o_raw = np.frombuffer(bytes(acc_in), dtype=np.float16).reshape(n_row_tiles, n_col_tiles, -1)
+        o_in = np.stack(
+            [[from_tile(o_raw[r, c]) for c in range(n_col_tiles)] for r in range(n_row_tiles)]
+        ).astype(np.float32)
     out = np.zeros((n_row_tiles, n_col_tiles, TILE * TILE), dtype=np.float16)
     bits = None
     if flags is not None:
@@ -218,6 +239,8 @@ def compute(
                 if bits is not None and mode == SKIP_COLUMNS and not bits[r, c]:
                     continue
                 acc = a_m[r][:, cols] @ w_m[c][cols, :]
+                if d_m is not None:
+                    acc = d_m[r] @ o_in[r, c] + acc
                 out[r, c] = to_tile((acc * scale + bias).astype(np.float16))
     return out
 
@@ -245,6 +268,8 @@ __all__ = [
     "FLAGS_BYTES",
     "HMX_POP",
     "HMX_PUSH",
+    "HMX_PUSH_ACC",
+    "HMX_PUSH_ACC_MASKED",
     "HMX_PUSH_MASKED",
     "MAX_FLAGGED",
     "MAX_JOBS",
