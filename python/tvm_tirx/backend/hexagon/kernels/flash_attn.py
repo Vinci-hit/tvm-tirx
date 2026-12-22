@@ -87,6 +87,7 @@ works.
 
 import dataclasses
 import functools
+import math
 
 import numpy as np
 
@@ -94,6 +95,7 @@ import tvm_tirx.backend.hexagon.lite as hxl
 from tvm_tirx.backend.hexagon import hmx, quant
 from tvm_tirx.backend.hexagon.kernels import blocking
 from tvm_tirx.backend.hexagon.lite import idioms as hi
+from tvm_tirx.ir import IntImm, prim
 
 TILE = 32
 #: The running max starts here and keys past the last one score this: "minus
@@ -384,8 +386,12 @@ def layout(
         if not most:
             return plan(1)
         best = plan(most)
-        if streamed and workers > 1 and best.m_tiles >= workers:
-            m_aligned = (best.m_tiles // workers) * workers
+        # Align m_tiles so streamed softmax row pairs (m_tiles * 16) split evenly across workers
+        # without giving up up to (workers - 1) tiles of VTCM (e.g. step 3 for 6 workers keeps
+        # P1 at 216/27 instead of dropping to 192/24).
+        m_step = workers // math.gcd(workers, TILE // 2)
+        if streamed and m_step > 1 and best.m_tiles >= m_step:
+            m_aligned = (best.m_tiles // m_step) * m_step
             br_aligned = min(most, (m_aligned * TILE) // group)
             if br_aligned >= 1:
                 cand = plan(br_aligned)
@@ -629,7 +635,6 @@ def make_kernel(
             w_tmp = hxl.vtcm((32,), "float32", name="w_tmp")
         if block_skip:
             pv_in_flight = hxl.local((1,), "int32", name="pv_in_flight")
-            any_kept = hxl.local((1,), "uint32", name="any_kept")
         zero, neg = hi.splat_f32(0.0), hi.splat_f32(NEG_BIG)
         n_blocks = hi.let(nkv_sym // bc, name="n_blocks") if dynamic_nkv else n_blocks_static
         kv_tail = hi.let(nkv_sym % bc, name="kv_tail") if dynamic_nkv else kv_tail_static
@@ -644,6 +649,12 @@ def make_kernel(
             # Rows that stream take S in log2 units (their softmax is 2**x).
             hi.hmx_scales(qk_scales, scale * LOG2E if streamed else scale)
             hi.hmx_scales(pv_scales)
+            if block_skip:
+                # Zero padding lanes of tile_flags once so start_qk can OR whole HVX vectors.
+                n_flag_vecs = (2 * mct + 31) // 32
+                with hxl.serial(tf_stages) as st:
+                    for v in range(n_flag_vecs):
+                        tile_flags[st].vstore(32 * v, hxl.hvx.V_vzero())
 
             # Slot columns that no DMA writes (head padding, room for unaligned
             # loads) and rows a short block leaves: zeros, once.
@@ -945,11 +956,18 @@ def make_kernel(
                     )
                     if block_skip:
                         flags_buf = tile_flags[t % tf_stages]
-                        any_kept.store(0, hxl.cast(0, "uint32"))
-                        with hxl.serial(mt, unroll=False) as r:
-                            word = flags_buf.load(2 * r) | flags_buf.load(2 * r + 1)
-                            any_kept.store(0, any_kept.load(0) | word)
-                        with hxl.if_(any_kept.load(0) != hxl.cast(0, "uint32")):
+                        n_flag_vecs = (2 * mct + 31) // 32
+                        acc = None
+                        for v in range(n_flag_vecs):
+                            vec = flags_buf.vload(32 * v)
+                            if not is_static_npos or 32 * (v + 1) > 2 * mt:
+                                lanes = hi.leading_lanes(2 * mt - 32 * v, "uint32")
+                                vec = hxl.hvx.V_vmux_QVV(lanes, vec, hxl.hvx.V_vzero())
+                            acc = hi.let(vec if acc is None else hxl.hvx.V_vor_VV(acc, vec))
+                        for shift in (4, 8, 16, 32, 64):
+                            acc = hi.let(hxl.hvx.V_vor_VV(acc, hxl.hvx.V_vror_VR(acc, shift)))
+                        kept_any = hi.let(hxl.hvx.R_vextract_VR(acc, 0), name="kept_any")
+                        with hxl.if_(kept_any != 0):
                             with hxl.then_():
                                 block_state.store(t % 2, 1)
                                 hxl.hexagon.hmx_push_masked(
@@ -1085,12 +1103,34 @@ def make_kernel(
                                     hxl.hvx.V_vmux_QVV(q_p, a_rot, hxl.hvx.V_vzero()),
                                 )
 
-                    if valid is None:
-                        live_chunks = ct // 2
-                    elif isinstance(valid, int):
-                        live_chunks = -(-valid // 64)
-                    else:
-                        live_chunks = hi.let((valid + 63) // 64, name="live_chunks")
+                    def row_chunk_bounds(r_tile):
+                        """Active 64-key chunk span ``[c_begin, c_end)`` of row tile ``r_tile``
+                        from its 64-bit ``tile_flags`` bitmask (``0, 0`` when all masked)."""
+                        flags_buf = tile_flags[t % tf_stages]
+                        zero_u = hxl.cast(0, "uint32")
+                        one_u = hxl.cast(1, "uint32")
+                        zero_i = IntImm("int32", 0)
+                        lo = hi.let(flags_buf.load(2 * r_tile), name="f_lo")
+                        lo_nz = lo != zero_u
+                        lo_lsb = hi.let(lo & ((~lo) + one_u), name="f_lo_lsb")
+                        lo_c0 = (31 - prim.clz(lo_lsb)) >> 1
+                        lo_c1 = ((31 - prim.clz(lo)) >> 1) + 1
+                        if ct <= 32:
+                            c0 = hi.let(prim.if_then_else(lo_nz, lo_c0, zero_i), name="c0")
+                            c1 = hi.let(prim.if_then_else(lo_nz, lo_c1, zero_i), name="c1")
+                            return c0, c1
+                        hi_w = hi.let(flags_buf.load(2 * r_tile + 1), name="f_hi")
+                        hi_nz = hi_w != zero_u
+                        hi_lsb = hi.let(hi_w & ((~hi_w) + one_u), name="f_hi_lsb")
+                        hi_c0 = 16 + ((31 - prim.clz(hi_lsb)) >> 1)
+                        hi_c1 = 17 + ((31 - prim.clz(hi_w)) >> 1)
+                        hi_c0_or_0 = prim.if_then_else(hi_nz, hi_c0, zero_i)
+                        lo_c1_or_0 = prim.if_then_else(lo_nz, lo_c1, zero_i)
+                        c0 = hi.let(prim.if_then_else(lo_nz, lo_c0, hi_c0_or_0), name="c0")
+                        c1 = hi.let(prim.if_then_else(hi_nz, hi_c1, lo_c1_or_0), name="c1")
+                        return c0, c1
+
+                    aligned_tiles = isinstance(mt, int) and mt % workers == 0
                     u_begin, u_count = hi.split(mt * (TILE // 2))
                     n_batches = hi.let((u_count + (TILE // 2 - 1)) // (TILE // 2), name="n_batches")
                     top = hxl.local((64,), "float16", name="top")
@@ -1099,24 +1139,45 @@ def make_kernel(
                         b_pairs = hi.let(
                             hxl.min(TILE // 2, u_count - (TILE // 2) * b), name="b_pairs"
                         )
-                        row0 = hi.let(2 * (u_begin + (TILE // 2) * b), name="row0")
+                        u_batch = hi.let(u_begin + (TILE // 2) * b, name="u_batch")
+                        row0 = hi.let(2 * u_batch, name="row0")
+                        if skip:
+                            r_b0 = hi.let(u_batch // (TILE // 2), name="r_b0")
+                            cb0, ce0 = row_chunk_bounds(r_b0)
+                            if not aligned_tiles:
+                                r_b1 = hi.let(hxl.min(r_b0 + 1, mt - 1), name="r_b1")
+                                cb1, ce1 = row_chunk_bounds(r_b1)
                         with hxl.if_(b_pairs < TILE // 2):
                             with hxl.then_():
                                 w_mnew.vstore(0, zero)
                                 w_sums.vstore(0, zero)
                         with hxl.serial(b_pairs, unroll=False) as j:
-                            u = hi.let(u_begin + (TILE // 2) * b + j, name="u")
+                            u = hi.let(u_batch + j, name="u")
                             r = hi.let(u // (TILE // 2), name="r")
                             pp = hi.let(u % (TILE // 2), name="pp")
                             pair_rows = [TILE * r + 2 * pp + half for half in (0, 1)]
                             pos = [position(row) for row in pair_rows]
-                            # The 64-key chunks with a key (blocks past the last key are
-                            # skipped, so their S and P are stale), or all of them.
-                            chunks = live_chunks if skip else ct // 2
+                            # Walk only the row tile's active 64-key chunks [c_begin, c_end)
+                            # when masked tiles are skipped (skips leading/trailing masked
+                            # chunks and 100%-masked row tiles with no inner branch).
+                            if skip:
+                                if aligned_tiles:
+                                    c_begin, c_end = cb0, ce0
+                                else:
+                                    c_begin = hi.let(
+                                        prim.if_then_else(r == r_b0, cb0, cb1), name="c_begin"
+                                    )
+                                    c_end = hi.let(
+                                        prim.if_then_else(r == r_b0, ce0, ce1), name="c_end"
+                                    )
+                            else:
+                                c_begin, c_end = 0, ct // 2
 
                             # Pass 1: masked scores sp_tiles -> s_row, and lane maxima.
                             top.vstore(0, lowest)
-                            with hxl.serial(chunks, unroll=False, annotations=STREAM_STEPS) as h:
+                            with hxl.serial(
+                                c_begin, c_end, unroll=False, annotations=STREAM_STEPS
+                            ) as h:
                                 tiles = [r * ct + 2 * h + k for k in (0, 1)]
                                 x = [s.vload(tile, 64 * pp) for tile in tiles]
                                 if mask_rows is not None:
@@ -1155,7 +1216,9 @@ def make_kernel(
                             # Pass 2: P = 2**(x - m) from s_row into sp_tiles, sums in qf32 regs.
                             for half in (0, 1):
                                 total[half].vstore(0, hi.zero())
-                            with hxl.serial(chunks, unroll=False, annotations=STREAM_STEPS) as h:
+                            with hxl.serial(
+                                c_begin, c_end, unroll=False, annotations=STREAM_STEPS
+                            ) as h:
                                 e = []
                                 for k in (0, 1):
                                     tile = r * ct + 2 * h + k
@@ -1192,9 +1255,9 @@ def make_kernel(
                                 if fused:
                                     write_diag_batch(
                                         a_vec,
-                                        u_begin + (TILE // 2) * b,
+                                        u_batch,
                                         TILE // 2,
-                                        aligned=(isinstance(mt, int) and mt % workers == 0),
+                                        aligned=aligned_tiles,
                                     )
                                 else:
                                     a_out.vstoreu(row0, a_vec)
@@ -1226,7 +1289,7 @@ def make_kernel(
                                         a_out.store(row0 + k, w_alpha.load(k))
                                     l_run.store(row0 + k, w_tmp.load(k))
                                 if fused:
-                                    write_diag_batch(a_tail, u_begin + (TILE // 2) * b, b_pairs)
+                                    write_diag_batch(a_tail, u_batch, b_pairs)
 
                 def softmax(t, ins, outs):  # the team: P tiles and V tiles
                     def run_softmax():
@@ -1541,7 +1604,16 @@ def make_kernel(
             """Group ``j``: its first query head and its KV head."""
             qh0 = j * group if group > 1 else j
             kvh = j // per_kv if per_kv > 1 else j
-            blocking.for_blocks(nq_sym, br, lambda row0, npos, _more: block(qh0, kvh, row0, npos))
+            if dynamic_nq:
+                n_qblocks = hi.let((nq_sym + br - 1) // br, name="n_qblocks")
+                with hxl.serial(n_qblocks, unroll=False) as qb:
+                    q_row0 = hi.let(qb * br, name="q_row0")
+                    npos = hi.let(hxl.min(br, nq_sym - q_row0), name="npos")
+                    block(qh0, kvh, q_row0, npos)
+            else:
+                blocking.for_blocks(
+                    nq_sym, br, lambda row0, npos, _more: block(qh0, kvh, row0, npos)
+                )
 
         if n_groups == 1:
             heads_of(0)

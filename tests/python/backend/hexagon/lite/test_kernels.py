@@ -983,7 +983,28 @@ def test_flash_attn_dynamic_shapes_and_whole_block_skip():
     alt[:, 128:256] = -np.inf
     run_case(40, 384, kv_view=True, mask=alt, nan_kv_ranges=[(128, 256)])
 
-    # 6. token_major dynamic kernel across two runtime shapes.
+    # 6. Partial-row-tile masking inside an active KV block (row tile 0 all masked in block 0
+    #    and active in block 1; row tile 1 active in block 0 and all masked in block 1).
+    split_rows = np.full((16, 256), -np.inf, np.float16)
+    split_rows[0:8, 192:256] = 0.0  # row tile 0: masked in block 0, trailing chunk in block 1
+    split_rows[8:16, 64:128] = 0.0  # row tile 1: trailing chunk in block 0, masked in block 1
+    run_case(16, 256, kv_view=True, mask=split_rows)
+
+    # 7. High-word bitmask path (ct > 32: bc = 1088 -> 34 column tiles, 17 chunks):
+    #    row tile 0 hi-only (lo == 0, hi != 0), tile 1 both (lo & hi), tile 2 lo-only.
+    hi_kernel = flash_attn.make_ggml_kernel(64, 1, 4, 1088, 24, bc=1088, workers=6)
+    hi_heads_kw = dict(heads=4, kv_heads=1, kv_head_rows=2 * 1088)
+    hi_data = flash_attn.inputs(24, 1088, 64, mask=True, seed=17, **hi_heads_kw)
+    hi_mask = np.full((24, 1088), -np.inf, np.float16)
+    hi_mask[0:8, 1024:1088] = 0.0
+    hi_mask[8:16, 64:96] = 0.0
+    hi_mask[8:16, 1056:1088] = 0.0
+    hi_mask[16:24, 0:64] = 0.0
+    hi_data["Mask"] = hi_mask
+    hi_ref = functools.partial(flash_attn.reference, scale=64**-0.5, **hi_heads_kw)
+    assert_clean(hi_kernel.check(hi_data, hi_ref, rtol=1e-2, atol=2e-3))
+
+    # 8. token_major dynamic kernel across two runtime shapes.
     tm_kernel = flash_attn.make_kernel(
         None,
         None,

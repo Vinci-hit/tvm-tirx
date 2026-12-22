@@ -1033,6 +1033,11 @@ class Interpreter:
         if name == "prim.pow":
             a, b = (self.eval(x) for x in call.args)
             return self._typed(np.power(a, b), call)
+        if name == "prim.clz":
+            val = int(self.eval(call.args[0]))
+            bits = 64 if _scalar_dtype(call.args[0].ty)[0].endswith("64") else 32
+            val &= (1 << bits) - 1
+            return self._typed(bits - val.bit_length(), call)
         if name == "prim.if_then_else":
             c, t, f = call.args
             return self.eval(t) if bool(self.eval(c)) else self.eval(f)
