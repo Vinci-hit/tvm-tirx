@@ -98,6 +98,14 @@ def test_emit_c_flash_attn_dynamic_shapes():
     assert "tirx_hexagon_hmx_push_acc_masked(" in c_src
     assert "__builtin_clz(" in c_src
     assert "static __attribute__((noinline)) void __tirx_fa_p1_dyn_o0(" in c_src
+    # Outlined helpers must never take HVX_Vector params (const_vecs inline at use site), and
+    # serial helpers (run_pairs / update_batch) do not take parallel group handles.
+    helper_sigs = re.findall(
+        r"static __attribute__\(\(noinline\)\) void (__tirx_\w+)\(([^)]*)\)", c_src
+    )
+    assert helper_sigs
+    assert all("HVX_Vector" not in sig for _, sig in helper_sigs), helper_sigs
+    assert any("TVMParallelGroupEnv" not in sig for _, sig in helper_sigs), helper_sigs
     assert "any_kept" not in c_src
 
 

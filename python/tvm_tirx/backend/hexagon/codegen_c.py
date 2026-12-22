@@ -560,6 +560,25 @@ def _walk_stmt(stmt, on_stmt, on_expr):
             _walk_expr(stmt.value, on_expr)
 
 
+def _uses_parallel_env(stmt) -> bool:
+    """Return True if ``stmt`` directly uses ``task_id`` / ``penv`` (parallel loop or barrier)."""
+    found = False
+
+    def on_stmt(s):
+        nonlocal found
+        if isinstance(s, ir.For) and int(s.kind) == int(ir.ForKind.PARALLEL):
+            found = True
+        elif isinstance(s, ir.Evaluate) and isinstance(s.value, ir.Call):
+            if isinstance(s.value.op, ir.Op) and s.value.op.name == "tirx.cpu_parallel_barrier":
+                found = True
+
+    def on_expr(_e):
+        pass
+
+    _walk_stmt(stmt, on_stmt, on_expr)
+    return found
+
+
 def _is_alloc_tensor(expr) -> bool:
     return (
         isinstance(expr, ir.Call)
@@ -835,6 +854,7 @@ class _FuncEmitter:
         self.used_names: set[str] = {p.c_name for p in orig_params}
         self.var_names: dict[int, str] = {}
         self.var_types: dict[int, str] = {}
+        self.inline_consts: dict[int, str] = {}
         self.tensors: dict[int, _TensorInfo] = {}
         self.var_div: dict[int, int] = {}
         self.nonneg_vars: set[int] = set()
@@ -1273,6 +1293,10 @@ class _FuncEmitter:
             self._emit_decl_tensor(stmt, out, indent)
             return
 
+        if isinstance(stmt.value, prim.Shuffle):
+            self.inline_consts[k] = self._emit_shuffle(stmt.value)
+            return
+
         c_name = self._alloc_name(stmt.var)
         ct = _c_value_type(stmt.var.ty)
         self.var_names[k] = c_name
@@ -1351,7 +1375,8 @@ class _FuncEmitter:
         captured = self._collect_captured_vars(stmt)
         params: list[str] = []
         call_args: list[str] = []
-        if self._in_parallel:
+        needs_penv = self._in_parallel and _uses_parallel_env(stmt)
+        if needs_penv:
             params.extend(["int32_t task_id", "TVMParallelGroupEnv* penv"])
             call_args.extend(["task_id", "penv"])
         for vk in captured:
@@ -1376,10 +1401,25 @@ class _FuncEmitter:
         fn_name = f"__tirx_{self.export_name}_o{oidx}"
 
         body_lines: list[str] = []
-        if self._in_parallel:
+        if needs_penv:
             body_lines.append("  (void)task_id;\n")
             body_lines.append("  (void)penv;\n")
-        self._emit_for(stmt, body_lines, indent=2, allow_outline=False)
+        if (
+            int(stmt.kind) == int(ir.ForKind.SERIAL)
+            and _const_int(stmt.begin) == 0
+            and _const_int(stmt.end) == 1
+            and _const_int(stmt.step) == 1
+        ):
+            k = _key(stmt.var)
+            vname = self._alloc_name(stmt.var)
+            vt = _c_value_type(stmt.var.ty)
+            self.var_names[k] = vname
+            self.var_types[k] = vt
+            body_lines.append(f"  const {vt} {vname} = ({vt})0;\n")
+            body_lines.append(f"  (void){vname};\n")
+            self._emit_stmt(stmt.body, body_lines, indent=2)
+        else:
+            self._emit_for(stmt, body_lines, indent=2, allow_outline=False)
 
         sig = ",\n    ".join(params) if params else "void"
         helper = (
@@ -1834,7 +1874,10 @@ class _FuncEmitter:
             base, _ = _parse_dtype(expr.ty)
             return _format_float_imm(float(expr.value), base)
         if isinstance(expr, ir.Var):
-            return self.var_names[_key(expr)]
+            vk = _key(expr)
+            if vk in self.inline_consts:
+                return self.inline_consts[vk]
+            return self.var_names[vk]
         if isinstance(expr, ir.TensorLoad):
             return self._emit_load(expr, out, indent)
         if isinstance(expr, prim.Cast):
@@ -1878,8 +1921,11 @@ class _FuncEmitter:
         if isinstance(expr, prim.Ramp):
             return self._emit_ramp_vec(expr, out, indent)
         if isinstance(expr, prim.Let):
-            pad = " " * indent
             lk = _key(expr.var)
+            if isinstance(expr.value, prim.Shuffle):
+                self.inline_consts[lk] = self._emit_shuffle(expr.value)
+                return self._emit_expr(expr.body, out, indent)
+            pad = " " * indent
             lname = self._alloc_name(expr.var)
             lct = _c_value_type(expr.var.ty)
             self.var_names[lk] = lname

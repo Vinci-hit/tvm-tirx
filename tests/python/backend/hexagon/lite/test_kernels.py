@@ -1008,6 +1008,17 @@ def test_flash_attn_dynamic_shapes_and_whole_block_skip():
     hi_only_mask[:, 1024:1088] = 0.0
     hi_only_data["Mask"] = hi_only_mask
     assert_clean(hi_kernel.check(hi_only_data, hi_ref, rtol=1e-2, atol=2e-3))
+    # Dynamic runtime kv_tail on ct > 32 (exercises both flag_lo and flag_hi in scan_mask).
+    hi_dyn = flash_attn.make_ggml_kernel(64, 1, 4, bc=1088, m_block=32, workers=6)
+    hi_tail_kw = dict(heads=4, kv_heads=1, kv_head_rows=2 * 1070)
+    hi_tail_data = flash_attn.inputs(24, 1070, 64, mask=True, seed=23, **hi_tail_kw)
+    hi_tail_mask = np.full((24, 1070), -np.inf, np.float16)
+    hi_tail_mask[0:12, 1024:1070] = 0.0
+    hi_tail_mask[12:24, 32:96] = 0.0
+    hi_tail_mask[12:24, 1040:1070] = 0.0
+    hi_tail_data["Mask"] = hi_tail_mask
+    hi_tail_ref = functools.partial(flash_attn.reference, scale=64**-0.5, **hi_tail_kw)
+    assert_clean(hi_dyn.check(hi_tail_data, hi_tail_ref, rtol=1e-2, atol=2e-3))
 
     # 8. token_major dynamic kernel across two runtime shapes.
     tm_kernel = flash_attn.make_kernel(
