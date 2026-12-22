@@ -771,7 +771,7 @@ def test_flash_attn_streamed_softmax_masks_keys_by_the_mask_bits(monkeypatch, pa
             r"T\.hvx\.Vqf16_vmpy_VhfVhf\(\1, (v_\d+)\)\), (v_\d+)\)\)",
             script,
         )
-        assert len(written) == 2, written  # the scan: both 64-key chunks of a position
+        assert len(written) == 1, written  # prepare_mask loop over active chunks
         for load, threshold, log2e, masked in written:
             assert load in loads
             assert _splat(script, threshold, MASKED_BITS)
@@ -903,12 +903,12 @@ def test_flash_attn_causal_prefill_is_clean(monkeypatch, interleave):
 
 @pytest.mark.parametrize("group", [1, 3])
 def test_flash_attn_mask_paths_are_clean(group):
-    """G = 1: the scan prepares the mask, and Pass 1 interleaves two prepared rows a
-    pair.  G = 3: token-major heads whose positions straddle row tiles and row pairs:
-    two raw rows a pair, nothing prepared.  kv = 320: a short last block (64 keys)."""
+    """G = 1 and G = 3 (``shared = False``): ``prepare_mask`` prepares active chunks in
+    parallel over query positions (safe for any ``G``), and Pass 1 interleaves two
+    prepared rows a pair.  kv = 320: a short last block (64 keys)."""
     hs, nh, kv, nb, bc = 64, 1, 320, 40, 128
     assert flash_attn.skips_masked_tiles(bc, True, group)
-    assert flash_attn.prepares_mask(bc, True, group) == (group == 1)
+    assert flash_attn.prepares_mask(bc, True, group)
     heads_kw = dict(heads=nh * group, kv_heads=nh, kv_head_rows=2 * kv)
     kernel = flash_attn.make_ggml_kernel(hs, nh, group, kv, nb, bc=bc)
     data = flash_attn.inputs(nb, kv, hs, mask=True, **heads_kw)
@@ -924,9 +924,9 @@ def test_flash_attn_skipping_switches_and_vtcm():
     assert not flash_attn.skips_masked_tiles(64, True, 4)
     assert not flash_attn.skips_masked_tiles(128, False, 4)
     assert flash_attn.interleaves_heads(128, 6) and not flash_attn.interleaves_heads(128, 1)
-    # G divides 32: the scan prepares the mask.  G = 6: its rows straddle row tiles.
+    # Fused prepare_mask runs parallel over query positions, so any G (including G = 6) prepares.
     assert flash_attn.prepares_mask(128, True, 4) and flash_attn.prepares_mask(128, True, 1)
-    assert not flash_attn.prepares_mask(128, True, 6)
+    assert flash_attn.prepares_mask(128, True, 6)
     # The flags are in the plan: 8 B (uint64 bitmask) per row tile, 4 blocks deep when fused.
     plan = flash_attn.layout(512, 4096, 128, bc=512, mask=True, heads=4, kv_heads=1)
     sizes = flash_attn._sizes(plan.m_tiles, 128, 128, 512, True, "f16", plan.q_rows, skip=True)
@@ -958,8 +958,9 @@ def test_flash_attn_dynamic_shapes_and_whole_block_skip():
         clean = {k: v.copy() for k, v in data.items()}
         for lo, hi_ in nan_kv_ranges:
             for h in range(nh):
-                data["V"][h * kvh_rows + lo : h * kvh_rows + hi_] = np.nan
-                clean["V"][h * kvh_rows + lo : h * kvh_rows + hi_] = 0
+                for t in ("K", "V"):
+                    data[t][h * kvh_rows + lo : h * kvh_rows + hi_] = np.nan
+                    clean[t][h * kvh_rows + lo : h * kvh_rows + hi_] = 0
         want = flash_attn.reference(**clean, scale=scale, **heads_kw)
         assert_clean(kernel.check(data, lambda **_: want, rtol=1e-2, atol=2e-3))
 
@@ -1040,6 +1041,23 @@ def test_flash_attn_dynamic_shapes_and_whole_block_skip():
         data["Mask"] = np.triu(np.full((nb, kv), -np.inf, np.float16), 1)
         ref = functools.partial(flash_attn.reference, scale=scale, **heads_kw)
         assert_clean(tm_kernel.check(data, ref, rtol=1e-2, atol=2e-3))
+
+
+    # 9. 4-chunk scan_mask (ct=8, bc=256) + G=6 prepare_mask + cross-head kb_span with
+    #    causal mask, kv_tail (320 = 256 + 64), and NaN K/V in masked trailing keys.
+    g6_kernel = flash_attn.make_ggml_kernel(64, 2, 6, bc=256, m_block=32, workers=6)
+    g6_kw = dict(heads=12, kv_heads=2, kv_head_rows=2 * 320)
+    g6_data = flash_attn.inputs(40, 320, 64, mask=True, seed=29, **g6_kw)
+    g6_mask = np.triu(np.full((40, 320), -np.inf, np.float16), 1)
+    g6_mask[32:40, 256:288] = 0.0  # qb=1 activates kv_tail tile 0 only; qb=0 skips kv_tail
+    g6_data["Mask"] = g6_mask
+    g6_clean = {k: v.copy() for k, v in g6_data.items()}
+    for h in range(2):
+        for t in ("K", "V"):
+            g6_data[t][h * 640 + 288 : h * 640 + 320] = np.nan
+            g6_clean[t][h * 640 + 288 : h * 640 + 320] = 0
+    g6_want = flash_attn.reference(**g6_clean, scale=64**-0.5, **g6_kw)
+    assert_clean(g6_kernel.check(g6_data, lambda **_: g6_want, rtol=1e-2, atol=2e-3))
 
 
 def test_flash_attn_reference_checks_the_kv_head_rows():

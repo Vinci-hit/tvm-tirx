@@ -159,14 +159,17 @@ SKIP_MASKED_TILES = True
 #: False: head after head (row ``g * npos + i``), as before.
 INTERLEAVE_HEADS = True
 #: Chunk maxima one pass of ``scan_mask`` keeps in registers (64 keys a vector).
-SCAN_CHUNKS = 8
-#: When it skips blocks and G divides 32 (each mask row then belongs to one row tile),
-#: ``scan_mask`` also writes each mask row back ready to add: ``mask * log2 e``, or
-#: ``PREPARED_MASKED_F16`` for a masked key, and with an even G its halves interleaved
-#: (``vshuff``), so that ``vshuffe`` / ``vshuffo`` of one vector give the mask of both
-#: rows of a tile row pair.  Pass 1 then only adds it: no multiply, compare or mux per
-#: row pair, once a position instead of G times (P1, ``bc = 1024``: 5 packets per 128
-#: scores instead of 7).  False: Pass 1 masks the raw rows, as before.
+SCAN_CHUNKS = 4
+#: Maximum query blocks tracked in the per-worker ``kb_span`` cache (``mask_heads == 1``
+#: across multiple head groups); blocks past this fall back to scanning all KV blocks.
+MAX_SPAN_QBLOCKS = 256
+#: When it skips blocks, ``prepare_mask`` (parallel over query positions when fused, or
+#: inline in ``scan_mask`` when ``G`` divides 32) writes each active mask chunk back ready
+#: to add: ``mask * log2 e``, or ``PREPARED_MASKED_F16`` for a masked key, and with an even
+#: ``G`` its halves interleaved (``vshuff``), so that ``vshuffe`` / ``vshuffo`` of one
+#: vector give the mask of both rows of a tile row pair.  Pass 1 then only adds it: no
+#: multiply, compare or mux per row pair, once a position instead of ``G`` times (P1,
+#: ``bc = 1024``: 5 packets per 128 scores instead of 7).  False: Pass 1 masks raw rows.
 PREPARE_MASK = True
 #: A masked key in a prepared mask: finite after a score is added (``LOWEST_F16`` would
 #: round to -inf for a negative score, and qf16 has no infinity), and far enough down
@@ -261,8 +264,12 @@ def skips_masked_tiles(bc: int, mask: bool, group: int) -> bool:
 
 
 def prepares_mask(bc: int, mask: bool, group: int) -> bool:
-    """Whether ``scan_mask`` writes the mask back ready to add (``PREPARE_MASK``)."""
-    return skips_masked_tiles(bc, mask, group) and TILE % group == 0 and PREPARE_MASK
+    """Whether active mask chunks are written back ready to add (``PREPARE_MASK``)."""
+    return (
+        skips_masked_tiles(bc, mask, group)
+        and (FUSE_HMX_O or TILE % group == 0)
+        and PREPARE_MASK
+    )
 
 
 def _sizes(
@@ -542,7 +549,8 @@ def make_kernel(
     interleave = interleaves_heads(bc, group)  # stacked row i * G + g: position i of head g
     skip = skips_masked_tiles(bc, mask, group)  # leave fully masked 32 x 32 blocks out
     block_skip = fused and skip  # skip QK, softmax, V-tiles and PV on 100%-masked KV blocks
-    prepare = prepares_mask(bc, mask, group)  # scan_mask writes the mask back ready to add
+    cache_span = block_skip and mask_heads == 1 and n_groups > 1
+    prepare = prepares_mask(bc, mask, group)  # prepare active mask chunks ready to add
     shared = interleave and group % 2 == 0  # both rows of a tile row pair: one position
 
     nq_sym = hxl.dynamic("nq", "int32") if dynamic_nq else nq
@@ -621,8 +629,9 @@ def make_kernel(
             # when fused so scan_mask(t+2) never overlaps PV(t-1), else 3).
             tile_flags = hxl.vtcm((2 * mct,), "uint32", stages=tf_stages, name="tile_flags")
             if block_skip:
-                # [0], [1]: whether KV block t (t % 2) has any kept key; [2]: whether o_tiles
-                # has been initialized by a prior active KV block of this query block.
+                # 4-slot ring indexed by t % 4 (disjoint between Stage 0(i) and start_pv(i-2)):
+                # [0..3]: kept_any; [4]: o_tiles initialized for this query block;
+                # [8..11]: bt0; [12..15]: bt1; [16..19]: bc0; [20..23]: bc1.
                 block_state = hxl.vtcm((32,), "int32", name="block_state")
         hxl.device_entry(workers=workers)
         if streamed:
@@ -636,6 +645,16 @@ def make_kernel(
             w_tmp = hxl.vtcm((32,), "float32", name="w_tmp")
         if block_skip:
             pv_in_flight = hxl.local((1,), "int32", name="pv_in_flight")
+        if cache_span:
+            # Per-query-block active KV-block span learned on head group 0 (0 VTCM bytes):
+            # bit 29: valid, bit 28: tail active, bits 14..27: kb1, bits 0..13: kb0.
+            kb_span = hxl.local((MAX_SPAN_QBLOCKS,), "uint32", name="kb_span")
+            span_first = hxl.local((1,), "int32", name="span_first")
+            span_last = hxl.local((1,), "int32", name="span_last")
+            span_tail = hxl.local((1,), "int32", name="span_tail")
+            kb_first_v = hxl.local((1,), "int32", name="kb_first")
+            kb_count_v = hxl.local((1,), "int32", name="kb_count")
+            do_tail_v = hxl.local((1,), "int32", name="do_tail")
         zero, neg = hi.splat_f32(0.0), hi.splat_f32(NEG_BIG)
         n_blocks = hi.let(nkv_sym // bc, name="n_blocks") if dynamic_nkv else n_blocks_static
         kv_tail = hi.let(nkv_sym % bc, name="kv_tail") if dynamic_nkv else kv_tail_static
@@ -686,7 +705,7 @@ def make_kernel(
                     with hxl.serial(mask_depth) as st, hxl.serial(br) as i:
                         hi.row_map(lambda: hxl.hvx.V_vzero(), mask_slots[st][i], [], n=bc)
 
-        def block(qh0, kvh, row0, npos):
+        def block(qh0, kvh, row0, npos, group_idx):
             """Query positions ``row0 .. row0 + npos - 1`` of heads ``qh0 .. qh0 + group - 1``
             (stacked: row ``g * npos + i``, or ``i * group + g`` when ``interleave``, is
             position ``row0 + i`` of head ``qh0 + g``) against all of ``K`` and ``V`` of head
@@ -718,7 +737,7 @@ def make_kernel(
 
             with hxl.leader():  # Q: DDR -> f32 rows of o (zero padding rows and columns)
                 if block_skip:
-                    block_state.store(2, 0)  # o_tiles has no accumulated block yet
+                    block_state.store(4, 0)  # o_tiles has no accumulated block yet
                 if not is_static_npos or nrows < mt * TILE:
                     with hxl.serial(nrows, mt * TILE) as i:
                         hi.row_map(lambda: zero, o_acc[i], [], n=width)
@@ -815,12 +834,124 @@ def make_kernel(
                 def v_rows(t, ins):
                     return v16[t % 3] if converted else ins[1]
 
-                def transpose_k(t, ins, outs):  # the team: K^T tiles (and the mask's flags)
-                    hi.tiles_from_rows(
-                        k_tiles[t % 2], k_rows(t, ins), ct, dkt, transpose=True, parallel=True
+                def reduce_block_flags(t):
+                    """OR ``tile_flags[t % tf_stages]`` across all ``mt`` row tiles in HVX
+                    (4 ops) and return ``(kept_any, bt0, bt1, bc0, bc1)``: whether the KV
+                    block has any kept key, its active 32-key column-tile span ``[bt0, bt1)``,
+                    and its active 64-key chunk span ``[bc0, bc1)``."""
+                    flags_buf = tile_flags[t % tf_stages]
+                    n_flag_vecs = (2 * mct + 31) // 32
+                    acc = None
+                    for v in range(n_flag_vecs):
+                        vec = flags_buf.vload(32 * v)
+                        if not is_static_npos or 32 * (v + 1) > 2 * mt:
+                            lanes = hi.leading_lanes(2 * mt - 32 * v, "uint32")
+                            vec = hxl.hvx.V_vmux_QVV(lanes, vec, hxl.hvx.V_vzero())
+                        acc = hi.let(vec if acc is None else hxl.hvx.V_vor_VV(acc, vec))
+                    # Even lanes hold lo masks (tiles 0..31), odd lanes hi masks (32..63);
+                    # stride-8..64 rotates reduce both halves independently in 4 ops.
+                    for shift in (8, 16, 32, 64):
+                        acc = hi.let(hxl.hvx.V_vor_VV(acc, hxl.hvx.V_vror_VR(acc, shift)))
+                    blo = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(acc, 0), "uint32"), name="blo")
+                    zero_u = hxl.cast(0, "uint32")
+                    one_u = hxl.cast(1, "uint32")
+                    zero_i = IntImm("int32", 0)
+                    if ct <= 32:
+                        kept_any = blo != zero_u
+                        blo_lsb = hi.let(blo & ((~blo) + one_u), name="blo_lsb")
+                        bt0 = hi.let(
+                            prim.if_then_else(kept_any, 31 - prim.clz(blo_lsb), zero_i),
+                            name="bt0",
+                        )
+                        bt1 = hi.let(
+                            prim.if_then_else(kept_any, 32 - prim.clz(blo), zero_i),
+                            name="bt1",
+                        )
+                    else:
+                        bhi = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(acc, 4), "uint32"), name="bhi")
+                        blo_nz = blo != zero_u
+                        bhi_nz = bhi != zero_u
+                        kept_any = (blo | bhi) != zero_u
+                        blo_lsb = hi.let(blo & ((~blo) + one_u), name="blo_lsb")
+                        bhi_lsb = hi.let(bhi & ((~bhi) + one_u), name="bhi_lsb")
+                        bhi_t0 = prim.if_then_else(bhi_nz, 63 - prim.clz(bhi_lsb), zero_i)
+                        blo_t1 = prim.if_then_else(blo_nz, 32 - prim.clz(blo), zero_i)
+                        bt0 = hi.let(
+                            prim.if_then_else(blo_nz, 31 - prim.clz(blo_lsb), bhi_t0),
+                            name="bt0",
+                        )
+                        bt1 = hi.let(
+                            prim.if_then_else(bhi_nz, 64 - prim.clz(bhi), blo_t1),
+                            name="bt1",
+                        )
+                    bc0 = hi.let(bt0 >> 1, name="bc0")
+                    bc1 = hi.let(
+                        prim.if_then_else(kept_any, ((bt1 - 1) >> 1) + 1, zero_i),
+                        name="bc1",
                     )
-                    if skip:
-                        scan_mask(t, ins[2])
+                    return kept_any, bt0, bt1, bc0, bc1
+
+                def prepare_mask(mask_rows, c_begin, c_end):
+                    """Prepare active mask chunks ``[c_begin, c_end)`` in place so Pass 1 of
+                    ``softmax_streamed`` only adds them.  Parallel over query positions so each
+                    position has one owning worker for any ``G`` (including ``G = 6``)."""
+                    n_ch = hi.let(c_end - c_begin, name="prep_ch")
+                    with hxl.parallel(npos, annotations={"codegen_c.outline": True}) as pos_:
+                        with hxl.serial(n_ch, unroll=False) as k_ch:
+                            h = hi.let(c_begin + k_ch, name="h")
+                            m = hi.let(mask_rows.vload(pos_, 64 * h))
+                            mask_rows.vstore(pos_, 64 * h, ready_to_add(m))
+
+                def transpose_k(t, ins, outs):  # the team: mask scan, active K^T tiles & mask prep
+                    if not block_skip:
+                        hi.tiles_from_rows(
+                            k_tiles[t % 2], k_rows(t, ins), ct, dkt, transpose=True, parallel=True
+                        )
+                        if skip:
+                            scan_mask(t, ins[2])
+                        return
+                    scan_mask(t, ins[2])
+                    hxl.barrier()
+                    kept_any, bt0, bt1, bc0, bc1 = reduce_block_flags(t)
+                    slot = t % 4
+                    with hxl.leader():
+                        with hxl.if_(kept_any):
+                            with hxl.then_():
+                                block_state.store(slot, 1)
+                                block_state.store(8 + slot, bt0)
+                                block_state.store(12 + slot, bt1)
+                                block_state.store(16 + slot, bc0)
+                                block_state.store(20 + slot, bc1)
+                            with hxl.else_():
+                                block_state.store(slot, 0)
+                    if cache_span:
+                        with hxl.if_(group_idx == 0):
+                            with hxl.then_():
+                                with hxl.if_(kept_any):
+                                    with hxl.then_():
+                                        if valid is None:
+                                            kb_idx = hi.let(first + t, name="kb_idx")
+                                            with hxl.if_(kb_idx < span_first.load(0)):
+                                                with hxl.then_():
+                                                    span_first.store(0, kb_idx)
+                                            with hxl.if_(kb_idx + 1 > span_last.load(0)):
+                                                with hxl.then_():
+                                                    span_last.store(0, kb_idx + 1)
+                                        else:
+                                            span_tail.store(0, 1)
+                    with hxl.if_(kept_any):
+                        with hxl.then_():
+                            hi.tiles_from_rows(
+                                k_tiles[t % 2],
+                                k_rows(t, ins),
+                                bt1 - bt0,
+                                dkt,
+                                row_offset=bt0,
+                                transpose=True,
+                                parallel=True,
+                            )
+                            if prepare:
+                                prepare_mask(ins[2], bc0, bc1)
 
                 def scan_mask(t, mask_rows):
                     """For each row tile ``r`` of the block, which 32-key column tiles hold a key
@@ -829,55 +960,117 @@ def make_kernel(
                     ``tile_flags[t % tf_stages][2 * r]`` and ``[2 * r + 1]`` (bit ``k`` = column
                     tile ``k``).  llama.cpp's ``fa_scan_mask_strip_hvx``.
 
-                    The tile's rows are positions ``p0 .. p1`` (``32 / G`` of them when the
-                    heads interleave).  Per chunk the max over those mask rows, ``SCAN_CHUNKS``
-                    chunks a pass; then a tree of ``vdeal`` + ``vmax`` folds each 32-lane half
-                    of every chunk vector to one lane, keeping the column tiles in order.
-
-                    With ``prepare`` each mask vector also goes back ready to add
-                    (``PREPARE_MASK``): the tiles' positions do not overlap when G divides
-                    32, so no other worker reads them until the softmax stage.
-                    """
+                    Uses a non-unrolled loop over 4-chunk strips (``SCAN_CHUNKS = 4``, 8 column
+                    tiles / 256 keys per pass) when ``valid is None`` and ``ct % 8 == 0``, or a
+                    1-chunk loop otherwise, keeping peak HVX registers well under 32 with zero
+                    stack spills.  Pure read-only when ``block_skip`` (``prepare_mask`` runs
+                    separately over active chunks only)."""
                     flags_out = tile_flags[t % tf_stages]
-                    n_chunks = ct // 2
-                    live = -(-keys // 64) if isinstance(valid, int) else n_chunks
-                    padded_chunks = 1
-                    while padded_chunks < n_chunks:
-                        padded_chunks *= 2
+                    inline_prep = prepare and not block_skip
                     with hxl.parallel(mt, annotations={"codegen_c.outline": True}) as r:
                         lowest = hi.splat_f16(LOWEST_F16)
                         p0 = hi.let(TILE * r // group, name="p0")
                         p1 = hi.let(hxl.min((TILE * r + TILE - 1) // group, npos - 1), name="p1")
-                        if valid is not None and not isinstance(valid, int):
-                            # Runtime kv_tail: fold one 64-key chunk per iteration so clang does
-                            # not unroll and hoist ct/2 leading_lanes masks onto the stack.
-                            live_ch = hi.let((keys + 63) // 64, name="live_ch")
-                            flag_lo = hxl.local((1,), "uint32", name="flag_lo")
+                        flag_lo = hxl.local((1,), "uint32", name="flag_lo")
+                        flag_lo.store(0, hxl.cast(0, "uint32"))
+                        if ct > 32:
                             flag_hi = hxl.local((1,), "uint32", name="flag_hi")
-                            acc1 = hxl.local((64,), "float16", name="acc1")
-                            flag_lo.store(0, hxl.cast(0, "uint32"))
                             flag_hi.store(0, hxl.cast(0, "uint32"))
-                            pair_weights = hi.const_vec([1, 2] + [0] * 62, "uint16")
-                            with hxl.serial(live_ch, unroll=False) as h:
-                                acc1.vstore(0, lowest)
+                        if valid is None and ct % (2 * SCAN_CHUNKS) == 0:
+                            acc = hxl.local((64 * SCAN_CHUNKS,), "float16", name="acc")
+                            byte_weights = hi.const_vec(
+                                [1 << k for k in range(8)] + [0] * 56, "uint16"
+                            )
+                            with hxl.serial(ct // (2 * SCAN_CHUNKS), unroll=False) as g:
+                                for k in range(SCAN_CHUNKS):
+                                    acc.vstore(64 * k, lowest)
                                 with hxl.serial(p0, p1 + 1, unroll=False) as pos_:
-                                    m = mask_rows.vload(pos_, 64 * h)
-                                    if prepare:
-                                        m = hi.let(m)
-                                        mask_rows.vstore(pos_, 64 * h, ready_to_add(m))
-                                    acc1.vstore(0, hxl.hvx.Vhf_vmax_VhfVhf(acc1.vload(0), m))
-                                vec = acc1.vload(0)
-                                lanes = hi.leading_lanes(keys - 64 * h, "float16")
-                                vec = hi.let(hxl.hvx.V_vmux_QVV(lanes, vec, lowest))
-                                width = 32
-                                while width >= 2:
+                                    for k in range(SCAN_CHUNKS):
+                                        m = mask_rows.vload(pos_, 64 * (SCAN_CHUNKS * g + k))
+                                        if inline_prep:
+                                            m = hi.let(m)
+                                            mask_rows.vstore(
+                                                pos_, 64 * (SCAN_CHUNKS * g + k), ready_to_add(m)
+                                            )
+                                        acc.vstore(
+                                            64 * k, hxl.hvx.Vhf_vmax_VhfVhf(acc.vload(64 * k), m)
+                                        )
+                                b01 = hxl.hvx.W_vdeal_VVR(acc.vload(64), acc.vload(0), -32)
+                                v01 = hi.let(
+                                    hxl.hvx.Vhf_vmax_VhfVhf(
+                                        hxl.hvx.V_lo_W(b01), hxl.hvx.V_hi_W(b01)
+                                    )
+                                )
+                                b23 = hxl.hvx.W_vdeal_VVR(acc.vload(192), acc.vload(128), -32)
+                                v23 = hi.let(
+                                    hxl.hvx.Vhf_vmax_VhfVhf(
+                                        hxl.hvx.V_lo_W(b23), hxl.hvx.V_hi_W(b23)
+                                    )
+                                )
+                                b03 = hxl.hvx.W_vdeal_VVR(v23, v01, -16)
+                                vec = hi.let(
+                                    hxl.hvx.Vhf_vmax_VhfVhf(
+                                        hxl.hvx.V_lo_W(b03), hxl.hvx.V_hi_W(b03)
+                                    )
+                                )
+                                for width in (8, 4, 2):
                                     both = hxl.hvx.W_vdeal_VVR(vec, vec, -width)
                                     vec = hi.let(
                                         hxl.hvx.Vhf_vmax_VhfVhf(
                                             hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both)
                                         )
                                     )
-                                    width //= 2
+                                kept = hxl.hvx.Q_vcmp_gt_VhfVhf(vec, hi.splat_f16(MASKED_F16))
+                                bits = hi.let(
+                                    hxl.hvx.V_vmux_QVV(kept, byte_weights, hxl.hvx.V_vzero())
+                                )
+                                for shift in (2, 4, 8):
+                                    bits = hi.let(
+                                        hxl.hvx.V_vor_VV(bits, hxl.hvx.V_vror_VR(bits, shift))
+                                    )
+                                bm = hi.let(
+                                    hxl.cast(hxl.hvx.R_vextract_VR(bits, 0), "uint32") & 0xFF,
+                                    name="bm",
+                                )
+                                if ct <= 32:
+                                    bit = bm << hxl.cast(8 * g, "uint32")
+                                    flag_lo.store(0, flag_lo.load(0) | bit)
+                                else:
+                                    with hxl.if_(g < 4):
+                                        with hxl.then_():
+                                            bit = bm << hxl.cast(8 * g, "uint32")
+                                            flag_lo.store(0, flag_lo.load(0) | bit)
+                                        with hxl.else_():
+                                            bit = bm << hxl.cast(8 * (g - 4), "uint32")
+                                            flag_hi.store(0, flag_hi.load(0) | bit)
+                        else:
+                            if valid is None:
+                                live_ch = ct // 2
+                            elif isinstance(valid, int):
+                                live_ch = -(-keys // 64)
+                            else:
+                                live_ch = hi.let((keys + 63) // 64, name="live_ch")
+                            acc1 = hxl.local((64,), "float16", name="acc1")
+                            pair_weights = hi.const_vec([1, 2] + [0] * 62, "uint16")
+                            with hxl.serial(live_ch, unroll=False) as h:
+                                acc1.vstore(0, lowest)
+                                with hxl.serial(p0, p1 + 1, unroll=False) as pos_:
+                                    m = mask_rows.vload(pos_, 64 * h)
+                                    if inline_prep:
+                                        m = hi.let(m)
+                                        mask_rows.vstore(pos_, 64 * h, ready_to_add(m))
+                                    acc1.vstore(0, hxl.hvx.Vhf_vmax_VhfVhf(acc1.vload(0), m))
+                                vec = acc1.vload(0)
+                                if valid is not None:
+                                    lanes = hi.leading_lanes(keys - 64 * h, "float16")
+                                    vec = hi.let(hxl.hvx.V_vmux_QVV(lanes, vec, lowest))
+                                for width in (32, 16, 8, 4, 2):
+                                    both = hxl.hvx.W_vdeal_VVR(vec, vec, -width)
+                                    vec = hi.let(
+                                        hxl.hvx.Vhf_vmax_VhfVhf(
+                                            hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both)
+                                        )
+                                    )
                                 kept = hxl.hvx.Q_vcmp_gt_VhfVhf(vec, hi.splat_f16(MASKED_F16))
                                 bits = hi.let(
                                     hxl.hvx.V_vmux_QVV(kept, pair_weights, hxl.hvx.V_vzero())
@@ -898,78 +1091,10 @@ def make_kernel(
                                         with hxl.else_():
                                             bit = pb << hxl.cast(2 * (h - 16), "uint32")
                                             flag_hi.store(0, flag_hi.load(0) | bit)
-                            flags_out.store(2 * r, flag_lo.load(0))
-                            flags_out.store(2 * r + 1, flag_hi.load(0))
-                        else:
-                            stack = []  # (level, vector): a binary counter over the chunk maxima
-
-                            def push(vec):
-                                level = 0
-                                while stack and stack[-1][0] == level:
-                                    _, first_half = stack.pop()
-                                    both = hxl.hvx.W_vdeal_VVR(vec, first_half, -(32 >> level))
-                                    vec = hi.let(
-                                        hxl.hvx.Vhf_vmax_VhfVhf(
-                                            hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both)
-                                        )
-                                    )
-                                    level += 1
-                                stack.append((level, vec))
-
-                            acc = hxl.local((64 * min(live, SCAN_CHUNKS),), "float16", name="acc")
-                            for c0 in range(0, live, SCAN_CHUNKS):
-                                part = range(c0, min(live, c0 + SCAN_CHUNKS))
-                                for k in range(len(part)):
-                                    acc.vstore(64 * k, lowest)
-                                with hxl.serial(p0, p1 + 1, unroll=False) as pos_:
-                                    for k, h in enumerate(part):
-                                        m = mask_rows.vload(pos_, 64 * h)
-                                        if prepare:
-                                            m = hi.let(m)
-                                            mask_rows.vstore(pos_, 64 * h, ready_to_add(m))
-                                        acc.vstore(
-                                            64 * k, hxl.hvx.Vhf_vmax_VhfVhf(acc.vload(64 * k), m)
-                                        )
-                                for k, h in enumerate(part):
-                                    vec = acc.vload(64 * k)
-                                    if valid is not None and 64 * (h + 1) > keys:
-                                        lanes = hi.leading_lanes(keys - 64 * h, "float16")
-                                        vec = hxl.hvx.V_vmux_QVV(lanes, vec, lowest)
-                                    push(hi.let(vec))
-                            for _ in range(live, padded_chunks):
-                                push(lowest)
-                            ((level, vec),) = stack
-                            width = 32 >> level  # bytes a column tile's lanes take now
-                            while width >= 2:  # down to one lane per column tile
-                                both = hxl.hvx.W_vdeal_VVR(vec, vec, -width)
-                                vec = hi.let(
-                                    hxl.hvx.Vhf_vmax_VhfVhf(
-                                        hxl.hvx.V_lo_W(both), hxl.hvx.V_hi_W(both)
-                                    )
-                                )
-                                width //= 2
-                            kept = hxl.hvx.Q_and_QQ(
-                                hxl.hvx.Q_vcmp_gt_VhfVhf(vec, hi.splat_f16(MASKED_F16)),
-                                hi.leading_lanes(ct, "float16"),
-                            )
-                            weights = hi.const_vec([1 << (k % 16) for k in range(64)], "uint16")
-                            bits = hi.let(hxl.hvx.V_vmux_QVV(kept, weights, hxl.hvx.V_vzero()))
-                            for shift in (2, 4, 8, 16):
-                                bits = hi.let(
-                                    hxl.hvx.V_vor_VV(bits, hxl.hvx.V_vror_VR(bits, shift))
-                                )
-                            w0 = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(bits, 0), "uint32") & 0xFFFF)
-                            w1 = hi.let(
-                                hxl.cast(hxl.hvx.R_vextract_VR(bits, 32), "uint32") & 0xFFFF
-                            )
-                            w2 = hi.let(
-                                hxl.cast(hxl.hvx.R_vextract_VR(bits, 64), "uint32") & 0xFFFF
-                            )
-                            w3 = hi.let(
-                                hxl.cast(hxl.hvx.R_vextract_VR(bits, 96), "uint32") & 0xFFFF
-                            )
-                            flags_out.store(2 * r, w0 | (w1 << 16))
-                            flags_out.store(2 * r + 1, w2 | (w3 << 16))
+                        flags_out.store(2 * r, flag_lo.load(0))
+                        flags_out.store(
+                            2 * r + 1, flag_hi.load(0) if ct > 32 else hxl.cast(0, "uint32")
+                        )
 
                 def ready_to_add(m):
                     """Mask vector ``m`` as Pass 1 adds it when ``prepare``: ``m * log2 e``
@@ -989,7 +1114,7 @@ def make_kernel(
                     ``2 h + 1``: each key's mask for row ``2 p`` then for row ``2 p + 1``.
 
                     One mask row when they share it: ``vshuffe`` / ``vshuffo`` of the row
-                    with its halves interleaved (``scan_mask`` stored it so when it prepares
+                    with its halves interleaved (``prepare_mask`` stored it so when it prepares
                     the mask) copy each key to both lanes.  Two rows: ``vshuff``."""
                     if shared:
                         m = mask_rows.vload(pos[0], 64 * h)
@@ -1017,66 +1142,11 @@ def make_kernel(
                         dkt,
                     )
                     if block_skip:
-                        flags_buf = tile_flags[t % tf_stages]
-                        n_flag_vecs = (2 * mct + 31) // 32
-                        acc = None
-                        for v in range(n_flag_vecs):
-                            vec = flags_buf.vload(32 * v)
-                            if not is_static_npos or 32 * (v + 1) > 2 * mt:
-                                lanes = hi.leading_lanes(2 * mt - 32 * v, "uint32")
-                                vec = hxl.hvx.V_vmux_QVV(lanes, vec, hxl.hvx.V_vzero())
-                            acc = hi.let(vec if acc is None else hxl.hvx.V_vor_VV(acc, vec))
-                        # Even lanes hold lo masks (tiles 0..31), odd lanes hi masks (32..63);
-                        # stride-8..64 rotates reduce both halves independently in 4 ops.
-                        for shift in (8, 16, 32, 64):
-                            acc = hi.let(hxl.hvx.V_vor_VV(acc, hxl.hvx.V_vror_VR(acc, shift)))
-                        blo = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(acc, 0), "uint32"), name="blo")
-                        zero_u = hxl.cast(0, "uint32")
-                        one_u = hxl.cast(1, "uint32")
-                        zero_i = IntImm("int32", 0)
-                        if ct <= 32:
-                            kept_any = blo != zero_u
-                            blo_lsb = hi.let(blo & ((~blo) + one_u), name="blo_lsb")
-                            bt0 = hi.let(
-                                prim.if_then_else(kept_any, 31 - prim.clz(blo_lsb), zero_i),
-                                name="bt0",
-                            )
-                            bt1 = hi.let(
-                                prim.if_then_else(kept_any, 32 - prim.clz(blo), zero_i),
-                                name="bt1",
-                            )
-                        else:
-                            bhi = hi.let(
-                                hxl.cast(hxl.hvx.R_vextract_VR(acc, 4), "uint32"), name="bhi"
-                            )
-                            blo_nz = blo != zero_u
-                            bhi_nz = bhi != zero_u
-                            kept_any = (blo | bhi) != zero_u
-                            blo_lsb = hi.let(blo & ((~blo) + one_u), name="blo_lsb")
-                            bhi_lsb = hi.let(bhi & ((~bhi) + one_u), name="bhi_lsb")
-                            bhi_t0 = prim.if_then_else(bhi_nz, 63 - prim.clz(bhi_lsb), zero_i)
-                            blo_t1 = prim.if_then_else(blo_nz, 32 - prim.clz(blo), zero_i)
-                            bt0 = hi.let(
-                                prim.if_then_else(blo_nz, 31 - prim.clz(blo_lsb), bhi_t0),
-                                name="bt0",
-                            )
-                            bt1 = hi.let(
-                                prim.if_then_else(bhi_nz, 64 - prim.clz(bhi), blo_t1),
-                                name="bt1",
-                            )
-                        slot = t % 2
-                        with hxl.if_(kept_any):
+                        with hxl.if_(block_state.load(t % 4) != 0):
                             with hxl.then_():
-                                block_state.store(slot, 1)
-                                block_state.store(4 + slot, bt0)
-                                block_state.store(6 + slot, bt1)
-                                block_state.store(8 + slot, bt0 >> 1)
-                                block_state.store(10 + slot, ((bt1 - 1) >> 1) + 1)
                                 hxl.hexagon.hmx_push_masked(
-                                    *args, flags_buf.ptr(0), hmx.SKIP_COLUMNS
+                                    *args, tile_flags[t % tf_stages].ptr(0), hmx.SKIP_COLUMNS
                                 )
-                            with hxl.else_():
-                                block_state.store(slot, 0)
                         return
                     if skip:  # no S for the blocks the mask covers whole
                         flags = tile_flags[t % tf_stages].ptr(0)
@@ -1086,7 +1156,7 @@ def make_kernel(
 
                 def wait(t, ins, outs):  # worker 0: the block's oldest HMX job is done
                     if block_skip:
-                        with hxl.if_(block_state.load(t % 2) != 0):
+                        with hxl.if_(block_state.load(t % 4) != 0):
                             with hxl.then_():
                                 hxl.hexagon.hmx_pop()
                     else:
@@ -1403,10 +1473,10 @@ def make_kernel(
                                     with hxl.else_():
                                         update_batch_tail(u_batch, row0, b_pairs)
 
-                    if block_skip and valid is None:
-                        bc0 = hi.let(block_state.load(8 + (t % 2)), name="bc0")
-                        bc1 = hi.let(block_state.load(10 + (t % 2)), name="bc1")
-                        if is_static_npos:
+                    if block_skip:
+                        bc0 = hi.let(block_state.load(16 + (t % 4)), name="bc0")
+                        bc1 = hi.let(block_state.load(20 + (t % 4)), name="bc1")
+                        if valid is None and is_static_npos:
                             # Keep constant-bound Pass 1/2 loops for full blocks (preserves
                             # Hexagon software pipelining) and narrow to [bc0, bc1) on partial
                             # (e.g. causal diagonal) blocks.
@@ -1425,8 +1495,8 @@ def make_kernel(
                         online_softmax(t, ins[2] if mask else None)
                         column_major = lambda r, c: c * ct + r  # noqa: E731
                         if block_skip:
-                            bt0 = hi.let(block_state.load(4 + (t % 2)), name="bt0")
-                            bt1 = hi.let(block_state.load(6 + (t % 2)), name="bt1")
+                            bt0 = hi.let(block_state.load(8 + (t % 4)), name="bt0")
+                            bt1 = hi.let(block_state.load(12 + (t % 4)), name="bt1")
                             hi.tiles_from_rows(
                                 v_tiles[t % 2],
                                 v_rows(t, ins),
@@ -1447,7 +1517,7 @@ def make_kernel(
                             )
 
                     if block_skip:
-                        with hxl.if_(block_state.load(t % 2) != 0):
+                        with hxl.if_(block_state.load(t % 4) != 0):
                             with hxl.then_():
                                 run_softmax()
                     else:
@@ -1499,12 +1569,12 @@ def make_kernel(
                                 with hxl.then_():
                                     hxl.hexagon.hmx_pop()
                                     pv_in_flight.store(0, 0)
-                            with hxl.if_(block_state.load(t % 2) != 0):
+                            with hxl.if_(block_state.load(t % 4) != 0):
                                 with hxl.then_():
-                                    with hxl.if_(block_state.load(2) == 0):
+                                    with hxl.if_(block_state.load(4) == 0):
                                         with hxl.then_():
                                             push_first()
-                                            block_state.store(2, 1)
+                                            block_state.store(4, 1)
                                         with hxl.else_():
                                             push_acc()
                                     pv_in_flight.store(0, 1)
@@ -1642,7 +1712,87 @@ def make_kernel(
                             hxl.hexagon.hmx_pop()  # retire the stream's last fused PV job
                     hxl.barrier()
 
-            if dynamic_nkv:
+            if cache_span:
+
+                def store_packed_span(qb_idx):
+                    sf = hi.let(hxl.cast(span_first.load(0), "uint32"), name="sf")
+                    sl = hi.let(hxl.cast(span_last.load(0), "uint32"), name="sl")
+                    st = hi.let(hxl.cast(span_tail.load(0), "uint32"), name="st")
+                    kb_span.store(
+                        qb_idx,
+                        hxl.cast(0x20000000, "uint32")
+                        | (st << hxl.cast(28, "uint32"))
+                        | (sl << hxl.cast(14, "uint32"))
+                        | sf,
+                    )
+
+                qb = hi.let(row0 // br, name="qb")
+                kb_first_v.store(0, 0)
+                kb_count_v.store(0, n_blocks)
+                if dynamic_nkv:
+                    do_tail_v.store(
+                        0,
+                        prim.if_then_else(kv_tail > 0, IntImm("int32", 1), IntImm("int32", 0)),
+                    )
+                else:
+                    do_tail_v.store(0, 1 if kv_tail else 0)
+                with hxl.if_(group_idx == 0):
+                    with hxl.then_():
+                        span_first.store(0, n_blocks)
+                        span_last.store(0, 0)
+                        span_tail.store(0, 0)
+                    with hxl.else_():
+                        with hxl.if_(qb < MAX_SPAN_QBLOCKS):
+                            with hxl.then_():
+                                ent = hi.let(kb_span.load(qb), name="ent")
+                                valid_bit = hxl.cast(0x20000000, "uint32")
+                                tail_bit = hxl.cast(0x10000000, "uint32")
+                                mask14 = hxl.cast(0x3FFF, "uint32")
+                                zero_u = hxl.cast(0, "uint32")
+                                with hxl.if_((ent & valid_bit) != zero_u):
+                                    with hxl.then_():
+                                        k0 = hi.let(hxl.cast(ent & mask14, "int32"), name="k0")
+                                        k1 = hi.let(
+                                            hxl.cast(
+                                                (ent >> hxl.cast(14, "uint32")) & mask14, "int32"
+                                            ),
+                                            name="k1",
+                                        )
+                                        kb_first_v.store(0, k0)
+                                        kb_count_v.store(0, hxl.max(k1 - k0, 0))
+                                        do_tail_v.store(
+                                            0,
+                                            prim.if_then_else(
+                                                (ent & tail_bit) != zero_u,
+                                                IntImm("int32", 1),
+                                                IntImm("int32", 0),
+                                            ),
+                                        )
+                if dynamic_nkv or n_blocks:
+                    kf = hi.let(kb_first_v.load(0), name="kf")
+                    kc = hi.let(kb_count_v.load(0), name="kc")
+                    with hxl.if_(kc > 0):
+                        with hxl.then_():
+                            kv_blocks(kc, kf)
+                if dynamic_nkv or kv_tail:
+                    with hxl.if_(do_tail_v.load(0) != 0):
+                        with hxl.then_():
+                            kv_blocks(1, n_blocks, kv_tail)
+                with hxl.if_(group_idx == 0):
+                    with hxl.then_():
+                        with hxl.if_(qb < MAX_SPAN_QBLOCKS):
+                            with hxl.then_():
+                                if dynamic_nkv:
+                                    with hxl.if_(n_blocks < 16384):
+                                        with hxl.then_():
+                                            store_packed_span(qb)
+                                        with hxl.else_():
+                                            kb_span.store(qb, hxl.cast(0, "uint32"))
+                                elif n_blocks < 16384:
+                                    store_packed_span(qb)
+                                else:
+                                    kb_span.store(qb, hxl.cast(0, "uint32"))
+            elif dynamic_nkv:
                 with hxl.if_(n_blocks > 0):
                     with hxl.then_():
                         kv_blocks(n_blocks, 0)
@@ -1670,7 +1820,7 @@ def make_kernel(
                                 o_acc.vstore(row + 1, TILE * c, hi.mul_f32(o1, inv1))
 
                 if block_skip:
-                    with hxl.if_(block_state.load(2) != 0):
+                    with hxl.if_(block_state.load(4) != 0):
                         with hxl.then_():
                             finalize_fused_o()
                         with hxl.else_():
@@ -1746,7 +1896,9 @@ def make_kernel(
             """Group ``j``: its first query head and its KV head."""
             qh0 = j * group if group > 1 else j
             kvh = j // per_kv if per_kv > 1 else j
-            blocking.for_blocks(nq_sym, br, lambda row0, npos, _more: block(qh0, kvh, row0, npos))
+            blocking.for_blocks(
+                nq_sym, br, lambda row0, npos, _more: block(qh0, kvh, row0, npos, j)
+            )
 
         if n_groups == 1:
             heads_of(0)
