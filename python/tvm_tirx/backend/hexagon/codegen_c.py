@@ -845,6 +845,7 @@ class _FuncEmitter:
         self.shared_vtcm_bytes = 0
         self.worker_vtcm: dict[int, tuple[dict[int, _VtcmAlloc], int]] = {}
         self._parallel_idx = 0
+        self._outline_idx = 0
         self._tmp_idx = 0
         self._in_parallel = False
         self._static_num_task = 0
@@ -1339,9 +1340,71 @@ class _FuncEmitter:
         )
         out.append(f"{pad}{ct}* {c_name} = ({ct}*)({val_s});\n")
 
-    def _emit_for(self, stmt: ir.For, out: list[str], indent: int) -> None:
+    def _emit_outlined_for(self, stmt: ir.For, out: list[str], indent: int) -> bool:
+        """Outline a loop marked ``codegen_c.outline`` into a ``noinline`` C helper.
+
+        Keeps hot compute phases (e.g. ``softmax_streamed`` and ``scan_mask``) in
+        small independent stack frames so clang allocates registers cleanly and
+        cannot blow the Hexagon DSP worker thread stack when multiple dynamic
+        paths coexist in one kernel.
+        """
+        captured = self._collect_captured_vars(stmt)
+        params: list[str] = []
+        call_args: list[str] = []
+        if self._in_parallel:
+            params.extend(["int32_t task_id", "TVMParallelGroupEnv* penv"])
+            call_args.extend(["task_id", "penv"])
+        for vk in captured:
+            vname = self.var_names[vk]
+            if vk in self.tensors:
+                info = self.tensors[vk]
+                if info.local_vec_names is not None:
+                    return False
+                if info.local_vecs is not None:
+                    params.append(f"HVX_Vector* __restrict__ {vname}")
+                else:
+                    params.append(f"{info.elem_c_type}* __restrict__ {vname}")
+            else:
+                vt = self.var_types[vk]
+                if vt == "HVX_VectorPred":
+                    return False
+                params.append(f"{vt} {vname}")
+            call_args.append(vname)
+
+        oidx = self._outline_idx
+        self._outline_idx += 1
+        fn_name = f"__tirx_{self.export_name}_o{oidx}"
+
+        body_lines: list[str] = []
+        if self._in_parallel:
+            body_lines.append("  (void)task_id;\n")
+            body_lines.append("  (void)penv;\n")
+        self._emit_for(stmt, body_lines, indent=2, allow_outline=False)
+
+        sig = ",\n    ".join(params) if params else "void"
+        helper = (
+            f"static __attribute__((noinline)) void {fn_name}(\n    {sig}) {{\n"
+            + "".join(body_lines)
+            + "}\n"
+        )
+        self.mod.helper_defs.append(helper)
+        pad = " " * indent
+        out.append(f"{pad}{fn_name}({', '.join(call_args)});\n")
+        return True
+
+    def _emit_for(
+        self, stmt: ir.For, out: list[str], indent: int, *, allow_outline: bool = True
+    ) -> None:
         pad = " " * indent
         kind = int(stmt.kind)
+        ann = stmt.annotations if stmt.annotations is not None else {}
+        if (
+            allow_outline
+            and ann.get("codegen_c.outline")
+            and (kind != int(ir.ForKind.PARALLEL) or self._in_parallel)
+        ):
+            if self._emit_outlined_for(stmt, out, indent):
+                return
         if kind == int(ir.ForKind.PARALLEL):
             if not self._in_parallel:
                 self._emit_bare_parallel_for(stmt, out, indent)
@@ -1369,7 +1432,6 @@ class _FuncEmitter:
             if loop_div != 1:
                 self.var_div[k] = loop_div
 
-        ann = stmt.annotations if stmt.annotations is not None else {}
         if ann.get("tirx.disable_unroll"):
             out.append(f"{pad}#pragma clang loop unroll(disable)\n")
             out.append(f"{pad}#pragma clang loop interleave(disable)\n")

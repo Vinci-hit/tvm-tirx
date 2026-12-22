@@ -94,9 +94,10 @@ def test_emit_c_flash_attn_dynamic_shapes():
         or "if (__t0->shape[0] != (int64_t)(((nq) * (32)))) return -1;" in c_src
     )
     assert "if (__t4->shape[0] != (int64_t)(nq)) return -1;" in c_src
-    # Whole-KV-block skip state, fused HMX accumulate, and block-wide clz tile bounds present.
+    # Whole-KV-block skip state, fused HMX accumulate, block-wide clz, and noinline phase helpers.
     assert "tirx_hexagon_hmx_push_acc_masked(" in c_src
     assert "__builtin_clz(" in c_src
+    assert "static __attribute__((noinline)) void __tirx_fa_p1_dyn_o0(" in c_src
     assert "any_kept" not in c_src
 
 

@@ -394,7 +394,7 @@ def leader():
         session.leader_depth -= 1
 
 
-def parallel(n):
+def parallel(n, *, annotations=None):
     """``with hxl.parallel(n) as i:``: the team shares the iterations ``0 .. n-1``.
 
     Each worker runs a contiguous chunk of ``ceil(n / num_workers())``
@@ -409,5 +409,5 @@ def parallel(n):
     session = current()
     _not_in_leader(session, "hxl.parallel", "only worker 0 would run its share of the loop")
     if session.workers == 1:
-        return T.serial(n)
-    return T.parallel(n)
+        return T.serial(n, annotations=annotations)
+    return T.parallel(n, annotations=annotations)

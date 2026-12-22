@@ -839,13 +839,13 @@ def make_kernel(
                     32, so no other worker reads them until the softmax stage.
                     """
                     flags_out = tile_flags[t % tf_stages]
-                    lowest = hi.splat_f16(LOWEST_F16)
                     n_chunks = ct // 2
                     live = -(-keys // 64) if isinstance(valid, int) else n_chunks
                     padded_chunks = 1
                     while padded_chunks < n_chunks:
                         padded_chunks *= 2
-                    with hxl.parallel(mt) as r:
+                    with hxl.parallel(mt, annotations={"codegen_c.outline": True}) as r:
+                        lowest = hi.splat_f16(LOWEST_F16)
                         p0 = hi.let(TILE * r // group, name="p0")
                         p1 = hi.let(hxl.min((TILE * r + TILE - 1) // group, npos - 1), name="p1")
                         stack = []  # (level, vector): a binary counter over the chunk maxima
@@ -863,9 +863,9 @@ def make_kernel(
                                 level += 1
                             stack.append((level, vec))
 
+                        acc = hxl.local((64 * min(live, SCAN_CHUNKS),), "float16", name="acc")
                         for c0 in range(0, live, SCAN_CHUNKS):
                             part = range(c0, min(live, c0 + SCAN_CHUNKS))
-                            acc = hxl.local((64 * len(part),), "float16", name="acc")
                             for k in range(len(part)):
                                 acc.vstore(64 * k, lowest)
                             with hxl.serial(p0, p1 + 1, unroll=False) as pos_:
@@ -1107,7 +1107,6 @@ def make_kernel(
                     s = sp_tiles[t % sp_stages]
                     d_out = d_tiles[t % 2] if fused else None
                     a_out = None if fused else alpha[t % 2]
-                    lowest = hi.splat_f16(LOWEST_F16)
 
                     def write_diag_batch(a_vec, u0, n_pairs, *, aligned=False):
                         """Write ``n_pairs`` diagonal fp16 row-pair vectors from ``a_vec`` into
@@ -1153,8 +1152,6 @@ def make_kernel(
                     aligned_tiles = isinstance(mt, int) and mt % workers == 0
                     u_begin, u_count = hi.split(mt * (TILE // 2))
                     n_batches = hi.let((u_count + (TILE // 2 - 1)) // (TILE // 2), name="n_batches")
-                    top = hxl.local((64,), "float16", name="top")
-                    total = [hxl.local((32,), "int32", name=f"sum{half}") for half in (0, 1)]
 
                     def run_batches(c_begin, c_end):
                         zero_start = isinstance(c_begin, int) and c_begin == 0
@@ -1162,7 +1159,13 @@ def make_kernel(
                         n_ch = (
                             c_end - c_begin if static_span else hi.let(c_end - c_begin, name="n_ch")
                         )
-                        with hxl.serial(n_batches, unroll=False) as b:
+                        with hxl.serial(
+                            n_batches, unroll=False, annotations={"codegen_c.outline": True}
+                        ) as b:
+                            lowest_b = hi.splat_f16(LOWEST_F16)
+                            zero_b = hi.splat_f32(0.0)
+                            top = hxl.local((64,), "float16", name="top")
+                            total = [hxl.local((32,), "int32", name=f"sum{half}") for half in (0, 1)]
                             b_pairs = hi.let(
                                 hxl.min(TILE // 2, u_count - (TILE // 2) * b), name="b_pairs"
                             )
@@ -1170,8 +1173,8 @@ def make_kernel(
                             row0 = hi.let(2 * u_batch, name="row0")
                             with hxl.if_(b_pairs < TILE // 2):
                                 with hxl.then_():
-                                    w_mnew.vstore(0, zero)
-                                    w_sums.vstore(0, zero)
+                                    w_mnew.vstore(0, zero_b)
+                                    w_sums.vstore(0, zero_b)
                             with hxl.serial(b_pairs, unroll=False) as j:
                                 u = hi.let(u_batch + j, name="u")
                                 r = hi.let(u // (TILE // 2), name="r")
@@ -1180,7 +1183,7 @@ def make_kernel(
                                 pos = [position(row) for row in pair_rows]
 
                                 # Pass 1: masked scores sp_tiles -> s_row, and lane maxima.
-                                top.vstore(0, lowest)
+                                top.vstore(0, lowest_b)
                                 with hxl.serial(
                                     n_ch, unroll=False, annotations=STREAM_STEPS
                                 ) as k_ch:
@@ -1204,7 +1207,7 @@ def make_kernel(
                                             added = hxl.hvx.Vqf16_vadd_Vqf16Vhf(scaled, x[k])
                                             x[k] = hi.let(
                                                 hxl.hvx.V_vmux_QVV(
-                                                    keep, hxl.hvx.Vhf_equals_Vqf16(added), lowest
+                                                    keep, hxl.hvx.Vhf_equals_Vqf16(added), lowest_b
                                                 )
                                             )
                                     if valid is not None:  # keys past the last one: two lanes/key
@@ -1212,7 +1215,7 @@ def make_kernel(
                                             live = hi.leading_lanes(
                                                 2 * (valid - (2 * h + k) * TILE), "float16"
                                             )
-                                            x[k] = hi.let(hxl.hvx.V_vmux_QVV(live, x[k], lowest))
+                                            x[k] = hi.let(hxl.hvx.V_vmux_QVV(live, x[k], lowest_b))
                                     for k, v in enumerate(x):
                                         s_row.vstore(2 * k_ch + k, 0, v)
                                         top.vstore(0, hxl.hvx.Vhf_vmax_VhfVhf(top.vload(0), v))
@@ -1276,7 +1279,7 @@ def make_kernel(
                                     else:
                                         a_out.vstoreu(row0, a_vec)
                                 with hxl.else_():
-                                    w_tmp.vstore(0, zero)
+                                    w_tmp.vstore(0, zero_b)
                                     with hxl.serial(2 * b_pairs, unroll=False) as k:
                                         w_tmp.store(k, m_run.load(row0 + k))
                                     step = hi.mul_f32(
