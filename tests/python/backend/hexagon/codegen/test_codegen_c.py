@@ -71,6 +71,12 @@ def test_emit_c_flash_attn_prefill_matches_vtcm_and_abi():
 def test_emit_c_flash_attn_dynamic_shapes():
     p1_plan = flash_attn.layout(None, None, 128, bc=1024, mask=True, heads=32, kv_heads=8)
     assert (p1_plan.q_rows, p1_plan.m_tiles) == (216, 27)
+    p23_plan = flash_attn.layout(None, None, 256, bc=512, mask=True, heads=24, kv_heads=4)
+    assert (p23_plan.q_rows, p23_plan.m_tiles) == (192, 36)
+    p4_2048 = flash_attn.layout(None, None, 64, bc=2048, mask=True, heads=64, kv_heads=8)
+    assert (p4_2048.q_rows, p4_2048.m_tiles) == (71, 18)
+    p4_1024 = flash_attn.layout(None, None, 64, bc=1024, mask=True, heads=64, kv_heads=8)
+    assert (p4_1024.q_rows, p4_1024.m_tiles) == (144, 36)
     k_p1 = flash_attn.make_ggml_kernel(128, 8, 4, bc=1024, workers=6)
     k_p23 = flash_attn.make_ggml_kernel(256, 4, 6, bc=512, workers=6)
     c_src = codegen_c.emit_c({"fa_p1_dyn": k_p1, "fa_p23_dyn": k_p23})
@@ -88,7 +94,7 @@ def test_emit_c_flash_attn_dynamic_shapes():
         or "if (__t0->shape[0] != (int64_t)(((nq) * (32)))) return -1;" in c_src
     )
     assert "if (__t4->shape[0] != (int64_t)(nq)) return -1;" in c_src
-    # Whole-KV-block skip state, fused HMX accumulate, and per-row-tile clz chunk bounds present.
+    # Whole-KV-block skip state, fused HMX accumulate, and block-wide clz tile bounds present.
     assert "tirx_hexagon_hmx_push_acc_masked(" in c_src
     assert "__builtin_clz(" in c_src
     assert "any_kept" not in c_src

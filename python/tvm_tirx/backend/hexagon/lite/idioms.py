@@ -549,6 +549,7 @@ def tiles_from_rows(
     transpose: bool = False,
     index: Callable | None = None,
     parallel: bool = False,
+    row_offset=0,
 ):
     """Rows -> fp16 HMX tiles: block ``(r, c)`` of ``src`` (rows ``32r..``, columns
     ``32c..``) becomes tile ``index(r, c)`` (default ``r * col_tiles + c``).
@@ -572,17 +573,20 @@ def tiles_from_rows(
     over the tile row pairs, or over the tile pairs when transposing); every
     worker calls it, and a barrier must follow before HMX or another worker
     reads the tiles.  llama.cpp runs the same conversion with
-    ``work_queue_run`` over the HVX threads.
+    ``work_queue_run`` over the HVX threads.  ``row_offset`` starts at row tile
+    ``row_offset`` of ``src`` (and passes ``r + row_offset`` to ``index``).
     """
     index = index or (lambda r, c: r * col_tiles + c)
+    has_offset = not (isinstance(row_offset, int) and row_offset == 0)
     if src.dtype == "float32":
         if transpose:
             raise NotImplementedError("transposed tiles from f32 rows: convert to f16 first")
         grid = [row_tiles, col_tiles, HMX_TILE // 2]
         with _grid(grid, ["r", "c", "p"], parallel) as (r, c, p):
-            a = src.vload(HMX_TILE * r + 2 * p, HMX_TILE * c)
-            b = src.vload(HMX_TILE * r + 2 * p + 1, HMX_TILE * c)
-            tiles.vstore(index(r, c), 64 * p, tile_pair_from_f32(a, b))
+            rs = r + row_offset if has_offset else r
+            a = src.vload(HMX_TILE * rs + 2 * p, HMX_TILE * c)
+            b = src.vload(HMX_TILE * rs + 2 * p + 1, HMX_TILE * c)
+            tiles.vstore(index(rs, c), 64 * p, tile_pair_from_f32(a, b))
         return
     if src.dtype != "float16":
         raise TypeError(f"tiles_from_rows takes float32 or float16 rows, got {src.dtype}")
@@ -590,18 +594,20 @@ def tiles_from_rows(
         raise ValueError(f"f16 rows go two tiles per vector; col_tiles={col_tiles} is odd")
     if transpose:
         with _grid([row_tiles, col_tiles // 2], ["r", "h"], parallel) as (r, h):
-            cols = transpose_words_32([src.vload(HMX_TILE * r + j, 64 * h) for j in range(32)])
+            rs = r + row_offset if has_offset else r
+            cols = transpose_words_32([src.vload(HMX_TILE * rs + j, 64 * h) for j in range(32)])
             for q in range(16):
-                tiles.vstore(index(r, 2 * h), 64 * q, cols[q])
-                tiles.vstore(index(r, 2 * h + 1), 64 * q, cols[16 + q])
+                tiles.vstore(index(rs, 2 * h), 64 * q, cols[q])
+                tiles.vstore(index(rs, 2 * h + 1), 64 * q, cols[16 + q])
         return
     grid = [row_tiles, col_tiles // 2, HMX_TILE // 2]
     with _grid(grid, ["r", "h", "p"], parallel) as (r, h, p):
-        v0 = src.vload(HMX_TILE * r + 2 * p, 64 * h)
-        v1 = src.vload(HMX_TILE * r + 2 * p + 1, 64 * h)
+        rs = r + row_offset if has_offset else r
+        v0 = src.vload(HMX_TILE * rs + 2 * p, 64 * h)
+        v1 = src.vload(HMX_TILE * rs + 2 * p + 1, 64 * h)
         pair = let(H.W_vshuff_VVR(v1, v0, -2))
-        tiles.vstore(index(r, 2 * h), 64 * p, H.V_lo_W(pair))
-        tiles.vstore(index(r, 2 * h + 1), 64 * p, H.V_hi_W(pair))
+        tiles.vstore(index(rs, 2 * h), 64 * p, H.V_lo_W(pair))
+        tiles.vstore(index(rs, 2 * h + 1), 64 * p, H.V_hi_W(pair))
 
 
 def rows_from_tiles(
