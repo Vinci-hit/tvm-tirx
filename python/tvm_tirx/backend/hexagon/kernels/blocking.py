@@ -54,18 +54,28 @@ def balanced(total: int, most: int) -> int:
     return -(-total // blocks)
 
 
-def for_blocks(m: int, mb: int, block):
+def for_blocks(m, mb: int, block):
     """``block(row0, nrows, more)`` for ``m`` rows in blocks of ``mb``.
 
-    The whole blocks are one run-time loop, a short last block is traced on
-    its own (its row count is static), and ``more`` says whether another
-    block may follow.
+    For static ``m`` (``int``), the whole blocks are one run-time loop and a
+    short last block is traced on its own with a static row count.  For a
+    runtime ``m`` (``PrimExpr``), whole blocks still use static ``mb`` and a
+    guarded tail block handles ``m % mb > 0`` at run time.
     """
-    full, tail = divmod(m, mb)
-    if full == 1:
-        block(0, mb, bool(tail))
-    elif full:
-        with hxl.serial(full) as b:
-            block(hi.let(b * mb, name="row0"), mb, True)
-    if tail:
-        block(full * mb, tail, False)
+    if isinstance(m, int):
+        full, tail = divmod(m, mb)
+        if full == 1:
+            block(0, mb, bool(tail))
+        elif full:
+            with hxl.serial(full) as b:
+                block(hi.let(b * mb, name="row0"), mb, True)
+        if tail:
+            block(full * mb, tail, False)
+        return
+    full = hi.let(m // mb, name="n_blocks")
+    tail = hi.let(m % mb, name="tail")
+    with hxl.serial(full) as b:
+        block(hi.let(b * mb, name="row0"), mb, True)
+    with hxl.if_(tail > 0):
+        with hxl.then_():
+            block(hi.let(full * mb, name="row0"), tail, False)

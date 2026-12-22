@@ -931,9 +931,76 @@ def test_flash_attn_skipping_switches_and_vtcm():
     plan = flash_attn.layout(512, 4096, 128, bc=512, mask=True, heads=4, kv_heads=1)
     sizes = flash_attn._sizes(plan.m_tiles, 128, 128, 512, True, "f16", plan.q_rows, skip=True)
     assert sizes["tile_flags"] == hxl.vtcm_bytes((2 * plan.m_tiles,), "uint32", stages=4)
+    assert sizes["block_state"] == hxl.vtcm_bytes((32,), "int32")
     assert plan.vtcm == sum(sizes.values())
     kernel = flash_attn.make_ggml_kernel(128, 1, 4, 4096, 512, bc=512)
     assert kernel.session.vtcm_bytes() == plan.vtcm
+
+
+def test_flash_attn_dynamic_shapes_and_whole_block_skip():
+    """One dynamic-shape kernel (nq=None, nkv=None) serves decode, prefill, short/tail
+    KV blocks, kv_view=True/False, and skips 100%-masked KV blocks (leading, middle, and
+    trailing) without touching their V or pushing HMX jobs for them."""
+    hs, nh, g, bc = 64, 2, 4, 128
+    plan = flash_attn.layout(
+        None, None, hs, bc=bc, mask=True, m_block=32, heads=nh * g, kv_heads=nh
+    )
+    assert plan.blocks == 0 and plan.q_rows == 32
+    kernel = flash_attn.make_ggml_kernel(hs, nh, g, bc=bc, m_block=32, workers=6)
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    scale = hs**-0.5
+
+    def run_case(nb, kv, *, kv_view, mask, nan_kv_ranges=()):
+        kvh_rows = 2 * kv if kv_view else kv
+        heads_kw = dict(heads=nh * g, kv_heads=nh, kv_head_rows=kvh_rows)
+        data = flash_attn.inputs(nb, kv, hs, mask=True, seed=nb + kv, **heads_kw)
+        data["Mask"] = mask
+        clean = {k: v.copy() for k, v in data.items()}
+        for lo, hi_ in nan_kv_ranges:
+            for h in range(nh):
+                data["V"][h * kvh_rows + lo : h * kvh_rows + hi_] = np.nan
+                clean["V"][h * kvh_rows + lo : h * kvh_rows + hi_] = 0
+        want = flash_attn.reference(**clean, scale=scale, **heads_kw)
+        assert_clean(kernel.check(data, lambda **_: want, rtol=1e-2, atol=2e-3))
+
+    # 1. Decode (nq=1) + tail KV block (192 = 128 + 64), kv_view=True.
+    run_case(1, 192, kv_view=True, mask=flash_attn.ggml_mask(1, 192, blocks=0, seed=1))
+    # 2. Short KV (nkv < bc: n_blocks == 0) + full+tail Q blocks (45 = 32 + 13), kv_view=False.
+    run_case(45, 96, kv_view=False, mask=flash_attn.ggml_mask(45, 96, blocks=1, seed=2))
+    # 3. Causal prefill: trailing KV blocks 1..2 are 100%-masked for Q-block 0.
+    causal = np.triu(np.full((64, 384), -np.inf, np.float16), 1)
+    run_case(64, 384, kv_view=True, mask=causal)
+    # 4. Leading + trailing KV blocks 100%-masked (only block 1 active; block 0 skipped ->
+    #    block 1 must overwrite o_tiles via push_first, and skipped V holds NaN).
+    mid_only = np.full((40, 384), -np.inf, np.float16)
+    mid_only[:, 128:256] = 0.0
+    run_case(40, 384, kv_view=True, mask=mid_only, nan_kv_ranges=[(0, 128), (256, 384)])
+    # 5. Alternating active / skipped / active (block 1 skipped with NaN V; exercises FIFO
+    #    retirement of PV(0) ahead of QK(2)).
+    alt = np.zeros((40, 384), np.float16)
+    alt[:, 128:256] = -np.inf
+    run_case(40, 384, kv_view=True, mask=alt, nan_kv_ranges=[(128, 256)])
+
+    # 6. token_major dynamic kernel across two runtime shapes.
+    tm_kernel = flash_attn.make_kernel(
+        None,
+        None,
+        hs,
+        scale=scale,
+        bc=bc,
+        mask=True,
+        m_block=32,
+        heads=nh * g,
+        kv_heads=nh,
+        qkv="token_major",
+        workers=6,
+    )
+    for nb, kv in ((1, 160), (40, 256)):
+        heads_kw = dict(heads=nh * g, kv_heads=nh, qkv="token_major")
+        data = flash_attn.inputs(nb, kv, hs, mask=True, seed=nb, **heads_kw)
+        data["Mask"] = np.triu(np.full((nb, kv), -np.inf, np.float16), 1)
+        ref = functools.partial(flash_attn.reference, scale=scale, **heads_kw)
+        assert_clean(tm_kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
 
 def test_flash_attn_reference_checks_the_kv_head_rows():

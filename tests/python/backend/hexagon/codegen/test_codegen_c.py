@@ -68,6 +68,28 @@ def test_emit_c_flash_attn_prefill_matches_vtcm_and_abi():
     assert shared_bytes + 6 * worker_bytes <= kernel.session.vtcm_bytes()
 
 
+def test_emit_c_flash_attn_dynamic_shapes():
+    k_p1 = flash_attn.make_ggml_kernel(128, 8, 4, bc=1024, workers=6)
+    k_p23 = flash_attn.make_ggml_kernel(256, 4, 6, bc=512, workers=6)
+    c_src = codegen_c.emit_c({"fa_p1_dyn": k_p1, "fa_p23_dyn": k_p23})
+    assert "int __tvm_ffi_fa_p1_dyn(" in c_src
+    assert "int __tvm_ffi_fa_p23_dyn(" in c_src
+    # Dynamic nq, nkv, and linear kv_head_rows unpacked from DLTensor->shape.
+    assert "int32_t nq = (int32_t)__t3->shape[0];" in c_src
+    assert "int32_t nkv = (int32_t)__t3->shape[1];" in c_src
+    assert "int64_t __dim_kv_head_rows = __t1->shape[0];" in c_src
+    assert "(__dim_kv_head_rows % 8LL) != 0" in c_src
+    assert "(__dim_kv_head_rows % 4LL) != 0" in c_src
+    # Cross-tensor dynamic shape checks (Q = heads * nq, V = kv_heads * kv_head_rows, Out = nq).
+    assert re.search(
+        r"if \(__t0->shape\[0\] != \(int64_t\)\(\(\((32\) \* \(nq|nq\) \* \(32)\)\)\) return -1;",
+        c_src,
+    )
+    assert "if (__t4->shape[0] != (int64_t)(nq)) return -1;" in c_src
+    # Whole-KV-block skip state and fused HMX accumulate present.
+    assert "tirx_hexagon_hmx_push_acc_masked(" in c_src
+
+
 @pytest.mark.parametrize("weights", ["f16", "q4_0", "q8_0"])
 def test_emit_c_hmx_matmul(weights):
     kernel = matmul.make_hmx_kernel(64, 128, 64, weights=weights, workers=6)
@@ -94,6 +116,7 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         pytest.skip("hexagon-clang not available")
     kernels = {
         "fa_small": flash_attn.make_ggml_kernel(64, 1, 4, 256, 56, bc=128, workers=6),
+        "fa_dyn": flash_attn.make_ggml_kernel(64, 2, 4, bc=128, m_block=32, workers=6),
         "mm_q4": matmul.make_hmx_kernel(64, 128, 64, weights="q4_0", workers=6),
     }
     objs = linker.export_objects(
@@ -108,4 +131,5 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
     nm = subprocess.run(["nm", str(objs[0])], capture_output=True, text=True, check=False)
     if nm.returncode == 0:
         assert "__tvm_ffi_fa_small" in nm.stdout
+        assert "__tvm_ffi_fa_dyn" in nm.stdout
         assert "__tvm_ffi_mm_q4" in nm.stdout

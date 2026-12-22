@@ -477,7 +477,7 @@ class Rows:
     n: object
     c0: object
     width: object  # elements per row moved: an int, or an expression (a last, short block)
-    pitch: int  # elements between two rows of the view (``step`` rows of the tensor)
+    pitch: object  # elements between two rows of the view (``step`` rows of the tensor)
     step: int = 1  # rows of the tensor from one row of the view to the next
 
     @property
@@ -552,8 +552,8 @@ def rows(t, r0=0, n=1, *, cols=None, step=1):
         tensor, lead, left = t, (), len(_shape_of(t))
     shape = _shape_of(tensor)
     pitch = shape[-1]
-    if not isinstance(pitch, int):
-        raise TypeError("rows() needs a static row length")
+    if isinstance(t, VBuf) and not isinstance(pitch, int):
+        raise TypeError("rows() needs a static row length on VTCM views")
     data = t.width if isinstance(t, VBuf) and t.width is not None else pitch
     if left == 1:
         if lead:  # the row index is the last fixed index
@@ -563,7 +563,7 @@ def rows(t, r0=0, n=1, *, cols=None, step=1):
     elif left != 2:
         raise ValueError(f"rows() needs a 2-D view; this one has {left} axes left")
     c0, width = (0, data) if cols is None else cols
-    if _const(width) is not None:
+    if _const(width) is not None and isinstance(pitch, int):
         width = _const(width)
         if not 0 < width <= pitch:
             raise ValueError(f"a row view takes 1..{pitch} elements of a row, got {width}")

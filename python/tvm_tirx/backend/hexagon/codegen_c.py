@@ -704,6 +704,32 @@ def _is_nonneg(expr, nonneg_vars: set[int]) -> bool:
     return False
 
 
+def _match_linear_dim(expr):
+    """Match ``factor * var + offset`` (``factor > 0``) for ABI shape unpacking."""
+    offset = 0
+    cur = expr
+    if isinstance(cur, prim.Add):
+        ca, cb = _const_int(cur.a), _const_int(cur.b)
+        if cb is not None:
+            cur, offset = cur.a, cb
+        elif ca is not None:
+            cur, offset = cur.b, ca
+        else:
+            return None
+    factor = 1
+    if isinstance(cur, prim.Mul):
+        ca, cb = _const_int(cur.a), _const_int(cur.b)
+        if cb is not None and cb > 0:
+            cur, factor = cur.a, cb
+        elif ca is not None and ca > 0:
+            cur, factor = cur.b, ca
+        else:
+            return None
+    if isinstance(cur, ir.Var):
+        return (cur, factor, offset)
+    return None
+
+
 class _ModuleCodeGen:
     """Translates one or more TIRx Hexagon functions into a single C11 translation unit."""
 
@@ -737,22 +763,18 @@ class _ModuleCodeGen:
     def add_kernel(self, export_name: str, func: tirx.Function, *, simplify: bool = True) -> None:
         # Capture original multi-D parameter ABI specs before flattening.
         orig_params: list[_ParamSpec] = []
-        dim_var_sources: dict[int, tuple[int, int, str]] = {}
         used_param_names: set[str] = set()
-        for idx, p in enumerate(func.params):
+        for p in func.params:
             c_name = _unique_name(p.name, used_param_names)
             if _is_tensor_type(p.ty):
                 shape = tuple(_const_int(d) if _const_int(d) is not None else d for d in p.ty.shape)
-                for axis, dim in enumerate(shape):
-                    if isinstance(dim, ir.Var) and _key(dim) not in dim_var_sources:
-                        dim_var_sources[_key(dim)] = (idx, axis, _c_value_type(dim.ty))
                 orig_params.append(_ParamSpec(p.name, c_name, True, str(p.ty.dtype), shape, p))
             else:
                 orig_params.append(_ParamSpec(p.name, c_name, False, str(p.ty.dtype), (), p))
 
         lowered = _prepare_func(func, self.target) if simplify else func
         # Match lowered params by position to original ABI specs.
-        emitter = _FuncEmitter(self, export_name, lowered, orig_params, dim_var_sources)
+        emitter = _FuncEmitter(self, export_name, lowered, orig_params)
         emitter.emit()
 
     def finish(self) -> str:
@@ -805,13 +827,11 @@ class _FuncEmitter:
         export_name: str,
         func: tirx.Function,
         orig_params: list[_ParamSpec],
-        dim_var_sources: dict[int, tuple[int, int, str]],
     ):
         self.mod = mod
         self.export_name = export_name
         self.func = func
         self.orig_params = orig_params
-        self.dim_var_sources = dim_var_sources
         self.used_names: set[str] = {p.c_name for p in orig_params}
         self.var_names: dict[int, str] = {}
         self.var_types: dict[int, str] = {}
@@ -855,21 +875,38 @@ class _FuncEmitter:
                 if str(p.ty.dtype).startswith("uint"):
                     self.nonneg_vars.add(k)
 
-        # Bind symbolic dimension variables from original tensor shapes (and match any
-        # narrowed copies that NarrowDataType may have created in lowered.params).
-        self.dim_vars: list[tuple[int, str, str, int, int]] = []
+        # Bind symbolic dimension variables from original tensor shapes (3-pass like
+        # TVMFFIABIBuilder: bare vars first, then linear `factor * var + offset`), and match
+        # any narrowed copies that NarrowDataType may have created in lowered.params.
+        self.dim_vars: list[tuple[int, str, str, int, int, int, int]] = []
+        self.bound_dim_axes: set[tuple[int, int]] = set()
         dim_by_name: dict[str, tuple[str, str]] = {}
+
+        def _register_dim(var, spec_idx: int, axis: int, factor: int, offset: int) -> None:
+            dk = _key(var)
+            dname = self._alloc_name(var)
+            dct = _c_value_type(var.ty)
+            self.var_names[dk] = dname
+            self.var_types[dk] = dct
+            self.nonneg_vars.add(dk)
+            dim_by_name[var.name] = (dname, dct)
+            self.dim_vars.append((dk, dname, dct, spec_idx, axis, factor, offset))
+            self.bound_dim_axes.add((spec_idx, axis))
+
         for spec_idx, spec in enumerate(orig_params):
             for axis, dim in enumerate(spec.shape):
                 if isinstance(dim, ir.Var) and _key(dim) not in self.var_names:
-                    dk = _key(dim)
-                    dname = self._alloc_name(dim)
-                    dct = _c_value_type(dim.ty)
-                    self.var_names[dk] = dname
-                    self.var_types[dk] = dct
-                    self.nonneg_vars.add(dk)
-                    dim_by_name[dim.name] = (dname, dct)
-                    self.dim_vars.append((dk, dname, dct, spec_idx, axis))
+                    _register_dim(dim, spec_idx, axis, 1, 0)
+
+        for spec_idx, spec in enumerate(orig_params):
+            for axis, dim in enumerate(spec.shape):
+                if (spec_idx, axis) in self.bound_dim_axes or isinstance(dim, int):
+                    continue
+                lin = _match_linear_dim(dim)
+                if lin is not None:
+                    var, factor, offset = lin
+                    if _key(var) not in self.var_names:
+                        _register_dim(var, spec_idx, axis, factor, offset)
 
         def _bind_dim_var(e):
             if isinstance(e, ir.Var) and _key(e) not in self.var_names:
@@ -985,7 +1022,7 @@ class _FuncEmitter:
             else:
                 body_params.append(f"{self.var_types[k]} {spec.c_name}")
             body_call_args.append(spec.c_name)
-        for _, dname, dct, _, _ in self.dim_vars:
+        for _, dname, dct, _, _, _, _ in self.dim_vars:
             body_params.append(f"{dct} {dname}")
             body_call_args.append(dname)
         for info in shared_infos:
@@ -1060,17 +1097,29 @@ class _FuncEmitter:
                 else:
                     raise ValueError(f"unsupported scalar parameter dtype {spec.dtype!r}")
 
-        for _, dname, dct, p_idx, axis in self.dim_vars:
-            w.append(f"  {dct} {dname} = ({dct})__t{p_idx}->shape[{axis}];\n")
+        for _, dname, dct, p_idx, axis, factor, offset in self.dim_vars:
+            if factor == 1 and offset == 0:
+                w.append(f"  {dct} {dname} = ({dct})__t{p_idx}->shape[{axis}];\n")
+            else:
+                tmp = f"__dim_{dname}"
+                rhs = f"__t{p_idx}->shape[{axis}]"
+                if offset != 0:
+                    rhs = f"({rhs} - ({offset}LL))"
+                w.append(f"  int64_t {tmp} = {rhs};\n")
+                if factor != 1:
+                    w.append(f"  if ({tmp} < 0 || ({tmp} % {factor}LL) != 0) return -1;\n")
+                    w.append(f"  {dct} {dname} = ({dct})({tmp} / {factor}LL);\n")
+                else:
+                    w.append(f"  if ({tmp} < 0) return -1;\n")
+                    w.append(f"  {dct} {dname} = ({dct}){tmp};\n")
         for idx, spec in enumerate(self.orig_params):
             if not spec.is_tensor:
                 continue
             for axis, dim in enumerate(spec.shape):
-                if isinstance(dim, ir.Var):
-                    src = self.dim_var_sources.get(_key(dim))
-                    if src is not None and (src[0], src[1]) != (idx, axis):
-                        dname = self.var_names[_key(dim)]
-                        w.append(f"  if (__t{idx}->shape[{axis}] != (int64_t){dname}) return -1;\n")
+                if isinstance(dim, int) or (idx, axis) in self.bound_dim_axes:
+                    continue
+                dim_s = self._emit_expr(dim, w, indent=2)
+                w.append(f"  if (__t{idx}->shape[{axis}] != (int64_t)({dim_s})) return -1;\n")
 
         if self.shared_vtcm_bytes > 0:
             w.append(

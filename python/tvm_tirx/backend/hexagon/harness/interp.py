@@ -395,8 +395,56 @@ class Interpreter:
 
     # -- running -------------------------------------------------------------
 
+    def _match_linear_dim(self, expr):
+        offset, cur = 0, expr
+        if isinstance(cur, prim.Add):
+            if isinstance(cur.b, ir.IntImm):
+                cur, offset = cur.a, int(cur.b.value)
+            elif isinstance(cur.a, ir.IntImm):
+                cur, offset = cur.b, int(cur.a.value)
+            else:
+                return None
+        factor = 1
+        if isinstance(cur, prim.Mul):
+            if isinstance(cur.b, ir.IntImm) and int(cur.b.value) > 0:
+                cur, factor = cur.a, int(cur.b.value)
+            elif isinstance(cur.a, ir.IntImm) and int(cur.a.value) > 0:
+                cur, factor = cur.b, int(cur.a.value)
+            else:
+                return None
+        if isinstance(cur, ir.Var):
+            return cur, factor, offset
+        return None
+
     def run(self, inputs: dict):
+        # 3-pass binding like TVMFFIABIBuilder: scalars + bare shape Vars first, then
+        # linear `factor * var + offset` shape dimensions, then full tensor validation.
+        tensor_params = []
         for param in self.func.params:
+            if param.name not in inputs:
+                raise ValueError(f"missing input for parameter {param.name!r}")
+            if hasattr(param.ty, "shape") and hasattr(param.ty, "scope"):
+                tensor_params.append((param, np.asarray(inputs[param.name])))
+            else:
+                self.env[_key(param)] = inputs[param.name]
+        for param, array in tensor_params:
+            for dim, extent in zip(param.ty.shape, array.shape):
+                if isinstance(dim, ir.Var) and _key(dim) not in self.env:
+                    self.env[_key(dim)] = np_dtype(dim.ty.dtype).type(extent)
+        for param, array in tensor_params:
+            for dim, extent in zip(param.ty.shape, array.shape):
+                lin = self._match_linear_dim(dim)
+                if lin is None:
+                    continue
+                var, factor, offset = lin
+                if _key(var) not in self.env:
+                    rem = int(extent) - offset
+                    if rem < 0 or rem % factor != 0:
+                        raise ValueError(
+                            f"input {param.name!r} extent {extent} cannot satisfy {dim}"
+                        )
+                    self.env[_key(var)] = np_dtype(var.ty.dtype).type(rem // factor)
+        for param, _ in tensor_params:
             self.bind_param(param, inputs)
         try:
             self.exec(self.func.body)

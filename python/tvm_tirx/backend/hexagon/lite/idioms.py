@@ -505,10 +505,10 @@ def _grid(extents: Sequence[int], names: Sequence[str], parallel: bool):
     total = math.prod(extents)
     with entry.parallel(total) as u:
         IRBuilder.name("u", u)
-        index, stride = [], total
+        index = []
         for k, (name, extent) in enumerate(zip(names, extents)):
-            stride //= extent
-            value = u // stride if stride > 1 else u
+            stride = math.prod(extents[k + 1 :])
+            value = u if isinstance(stride, int) and stride == 1 else u // stride
             index.append(let(value % extent if k else value, name=name))
         yield index
 
