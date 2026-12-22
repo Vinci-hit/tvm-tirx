@@ -147,17 +147,16 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("tirx.hexagon.hmx_push_acc_masked",
         "Masked variant of hmx_push_acc: sums only dot tiles whose bit is set in flags[r].")
       .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
-      .signature(
-          sig::arg("out", "In-place output tiles in VTCM, n_row_tiles x n_col_tiles."),
-          sig::arg("diag", "Per-row-tile rescale tiles in VTCM, n_row_tiles tiles."),
-          sig::arg("act", "Activation tiles in VTCM, n_row_tiles x n_dot_tiles."),
-          sig::arg("wt", "Weight tiles in VTCM, n_col_tiles x n_dot_tiles."),
-          sig::arg("scales", "256 bytes in VTCM: per column an fp16 scale and bias."),
-          sig::arg<IntExpr>("n_row_tiles", "Row tiles of the output."),
-          sig::arg<IntExpr>("n_col_tiles", "Column tiles of the output."),
-          sig::arg<IntExpr>("n_dot_tiles", "Tiles along the reduction."),
-          sig::arg("flags",
-                   "8 bytes per row tile in VTCM: one uint64 bitmask, bit k = dot tile k."))
+      .signature(sig::arg("out", "In-place output tiles in VTCM, n_row_tiles x n_col_tiles."),
+                 sig::arg("diag", "Per-row-tile rescale tiles in VTCM, n_row_tiles tiles."),
+                 sig::arg("act", "Activation tiles in VTCM, n_row_tiles x n_dot_tiles."),
+                 sig::arg("wt", "Weight tiles in VTCM, n_col_tiles x n_dot_tiles."),
+                 sig::arg("scales", "256 bytes in VTCM: per column an fp16 scale and bias."),
+                 sig::arg<IntExpr>("n_row_tiles", "Row tiles of the output."),
+                 sig::arg<IntExpr>("n_col_tiles", "Column tiles of the output."),
+                 sig::arg<IntExpr>("n_dot_tiles", "Tiles along the reduction."),
+                 sig::arg("flags",
+                          "8 bytes per row tile in VTCM: one uint64 bitmask, bit k = dot tile k."))
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
         return LowerHmx(e, "tirx_hexagon_hmx_push_acc_masked", true);

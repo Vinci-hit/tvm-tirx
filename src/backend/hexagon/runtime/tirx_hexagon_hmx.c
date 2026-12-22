@@ -287,25 +287,13 @@ void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
 }
 
 /* Inlined, so each push function drains its stores before it hands the job over. */
-static inline __attribute__((always_inline)) void enqueue(
-    void* out, const void* diag, const void* act, const void* wt, const void* scales,
-    uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles, const uint64_t* flags,
-    uint32_t mode) {
+static inline __attribute__((always_inline)) void enqueue(const tirx_hexagon_hmx_job* spec) {
   if (pushed - popped >= TIRX_HEXAGON_HMX_MAX_JOBS) {
     tirx_hexagon_failf("tirx.hexagon.hmx: more than %d jobs outstanding",
                        TIRX_HEXAGON_HMX_MAX_JOBS);
   }
   tirx_hexagon_hmx_job* job = &jobs[pushed % TIRX_HEXAGON_HMX_MAX_JOBS];
-  job->out = out;
-  job->diag = diag;
-  job->act = act;
-  job->wt = wt;
-  job->scales = scales;
-  job->n_row_tiles = n_row_tiles;
-  job->n_col_tiles = n_col_tiles;
-  job->n_dot_tiles = n_dot_tiles;
-  job->flags = flags;
-  job->mode = mode;
+  *job = *spec;
   ++pushed;
   /* The job reads tiles that HVX code of this thread may have stored just now.  The
    * HVX memory model (sequentially consistent with the scalar core) says nothing
@@ -323,7 +311,19 @@ static inline __attribute__((always_inline)) void enqueue(
 
 void tirx_hexagon_hmx_push(void* out, const void* act, const void* wt, const void* scales,
                            uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles) {
-  enqueue(out, NULL, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, NULL, 0);
+  tirx_hexagon_hmx_job job = {
+      .out = out,
+      .act = act,
+      .wt = wt,
+      .scales = scales,
+      .n_row_tiles = n_row_tiles,
+      .n_col_tiles = n_col_tiles,
+      .n_dot_tiles = n_dot_tiles,
+      .flags = NULL,
+      .mode = 0,
+      .diag = NULL,
+  };
+  enqueue(&job);
 }
 
 void tirx_hexagon_hmx_push_masked(void* out, const void* act, const void* wt, const void* scales,
@@ -337,14 +337,37 @@ void tirx_hexagon_hmx_push_masked(void* out, const void* act, const void* wt, co
     tirx_hexagon_failf("tirx.hexagon.hmx: %u flagged tiles a row, at most %d", (unsigned)flagged,
                        TIRX_HEXAGON_HMX_FLAGS_PER_ROW);
   }
-  enqueue(out, NULL, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags, mode);
+  tirx_hexagon_hmx_job job = {
+      .out = out,
+      .act = act,
+      .wt = wt,
+      .scales = scales,
+      .n_row_tiles = n_row_tiles,
+      .n_col_tiles = n_col_tiles,
+      .n_dot_tiles = n_dot_tiles,
+      .flags = flags,
+      .mode = mode,
+      .diag = NULL,
+  };
+  enqueue(&job);
 }
 
 void tirx_hexagon_hmx_push_acc(void* out, const void* diag, const void* act, const void* wt,
                                const void* scales, uint32_t n_row_tiles, uint32_t n_col_tiles,
                                uint32_t n_dot_tiles) {
-  enqueue(out, diag, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, NULL,
-          TIRX_HEXAGON_HMX_SKIP_DOTS);
+  tirx_hexagon_hmx_job job = {
+      .out = out,
+      .act = act,
+      .wt = wt,
+      .scales = scales,
+      .n_row_tiles = n_row_tiles,
+      .n_col_tiles = n_col_tiles,
+      .n_dot_tiles = n_dot_tiles,
+      .flags = NULL,
+      .mode = TIRX_HEXAGON_HMX_SKIP_DOTS,
+      .diag = diag,
+  };
+  enqueue(&job);
 }
 
 void tirx_hexagon_hmx_push_acc_masked(void* out, const void* diag, const void* act, const void* wt,
@@ -355,8 +378,19 @@ void tirx_hexagon_hmx_push_acc_masked(void* out, const void* diag, const void* a
     tirx_hexagon_failf("tirx.hexagon.hmx: %u flagged tiles a row, at most %d",
                        (unsigned)n_dot_tiles, TIRX_HEXAGON_HMX_FLAGS_PER_ROW);
   }
-  enqueue(out, diag, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles, flags,
-          TIRX_HEXAGON_HMX_SKIP_DOTS);
+  tirx_hexagon_hmx_job job = {
+      .out = out,
+      .act = act,
+      .wt = wt,
+      .scales = scales,
+      .n_row_tiles = n_row_tiles,
+      .n_col_tiles = n_col_tiles,
+      .n_dot_tiles = n_dot_tiles,
+      .flags = flags,
+      .mode = TIRX_HEXAGON_HMX_SKIP_DOTS,
+      .diag = diag,
+  };
+  enqueue(&job);
 }
 
 void tirx_hexagon_hmx_pop(void) {
