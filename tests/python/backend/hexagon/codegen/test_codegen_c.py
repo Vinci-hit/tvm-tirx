@@ -81,9 +81,9 @@ def test_emit_c_flash_attn_dynamic_shapes():
     assert "(__dim_kv_head_rows % 8LL) != 0" in c_src
     assert "(__dim_kv_head_rows % 4LL) != 0" in c_src
     # Cross-tensor dynamic shape checks (Q = heads * nq, V = kv_heads * kv_head_rows, Out = nq).
-    assert re.search(
-        r"if \(__t0->shape\[0\] != \(int64_t\)\(\(\((32\) \* \(nq|nq\) \* \(32)\)\)\) return -1;",
-        c_src,
+    assert (
+        "if (__t0->shape[0] != (int64_t)(((32) * (nq)))) return -1;" in c_src
+        or "if (__t0->shape[0] != (int64_t)(((nq) * (32)))) return -1;" in c_src
     )
     assert "if (__t4->shape[0] != (int64_t)(nq)) return -1;" in c_src
     # Whole-KV-block skip state and fused HMX accumulate present.

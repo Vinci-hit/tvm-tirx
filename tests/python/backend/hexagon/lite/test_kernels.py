@@ -966,7 +966,9 @@ def test_flash_attn_dynamic_shapes_and_whole_block_skip():
     # 1. Decode (nq=1) + tail KV block (192 = 128 + 64), kv_view=True.
     run_case(1, 192, kv_view=True, mask=flash_attn.ggml_mask(1, 192, blocks=0, seed=1))
     # 2. Short KV (nkv < bc: n_blocks == 0) + full+tail Q blocks (45 = 32 + 13), kv_view=False.
-    run_case(45, 96, kv_view=False, mask=flash_attn.ggml_mask(45, 96, blocks=1, seed=2))
+    short_mask = flash_attn.ggml_mask(45, 96, blocks=1, seed=2)
+    short_mask[:, :4] = 0.0
+    run_case(45, 96, kv_view=False, mask=short_mask)
     # 3. Causal prefill: trailing KV blocks 1..2 are 100%-masked for Q-block 0.
     causal = np.triu(np.full((64, 384), -np.inf, np.float16), 1)
     run_case(64, 384, kv_view=True, mask=causal)
