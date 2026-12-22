@@ -927,10 +927,10 @@ def test_flash_attn_skipping_switches_and_vtcm():
     # G divides 32: the scan prepares the mask.  G = 6: its rows straddle row tiles.
     assert flash_attn.prepares_mask(128, True, 4) and flash_attn.prepares_mask(128, True, 1)
     assert not flash_attn.prepares_mask(128, True, 6)
-    # The flags are in the plan: 8 B (uint64 bitmask) per row tile, 3 blocks deep.
+    # The flags are in the plan: 8 B (uint64 bitmask) per row tile, 4 blocks deep when fused.
     plan = flash_attn.layout(512, 4096, 128, bc=512, mask=True, heads=4, kv_heads=1)
     sizes = flash_attn._sizes(plan.m_tiles, 128, 128, 512, True, "f16", plan.q_rows, skip=True)
-    assert sizes["tile_flags"] == hxl.vtcm_bytes((2 * plan.m_tiles,), "uint32", stages=3)
+    assert sizes["tile_flags"] == hxl.vtcm_bytes((2 * plan.m_tiles,), "uint32", stages=4)
     assert plan.vtcm == sum(sizes.values())
     kernel = flash_attn.make_ggml_kernel(128, 1, 4, 4096, 512, bc=512)
     assert kernel.session.vtcm_bytes() == plan.vtcm

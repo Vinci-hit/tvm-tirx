@@ -309,7 +309,8 @@ def _sizes(
         sizes["s_row"] = workers * hxl.vtcm_bytes((ct, 64), "float16")
         sizes["w_mnew"] = workers * hxl.vtcm_bytes((32,), "float32")
         sizes["w_sums"] = workers * hxl.vtcm_bytes((32,), "float32")
-        sizes["w_alpha"] = workers * hxl.vtcm_bytes((32,), "float32")
+        if not fused:
+            sizes["w_alpha"] = workers * hxl.vtcm_bytes((32,), "float32")
         sizes["w_tmp"] = workers * hxl.vtcm_bytes((32,), "float32")
     else:
         sizes["s_tiles"] = hxl.hmx_tiles_bytes(mct * ct, stages=2)
@@ -321,7 +322,7 @@ def _sizes(
         mask_rows = rows if q_rows is None else q_rows
         sizes["mask"] = hxl.vtcm_bytes((mask_rows, bc), "float16", stages=mask_depth)
     if skip:
-        sizes["tile_flags"] = hxl.vtcm_bytes((2 * mct,), "uint32", stages=3)
+        sizes["tile_flags"] = hxl.vtcm_bytes((2 * mct,), "uint32", stages=4 if fused else 3)
     return sizes
 
 
@@ -493,6 +494,7 @@ def make_kernel(
     streamed = ct > ROW_TILES_IN_REGISTERS  # fp16 softmax, flat 4B/row state
     fused = streamed and FUSE_HMX_O  # HMX-fused O = D*O + P*V into fp16 o_tiles (2-stage)
     sp_stages = 2 if fused else 3
+    tf_stages = 4 if fused else 3
     k_depth = 2 if streamed else depth
     v_depth = (2 if converted else 3) if streamed else depth
     mask_depth = (4 if converted else 3) if streamed else depth
@@ -563,9 +565,9 @@ def make_kernel(
             pv_tiles = hxl.hmx_tiles(mct * dvt, stages=2, name="pv_tiles")
         if skip:
             # Per row tile of a KV block: one 64-bit bitmask (two little-endian uint32s)
-            # whose bit k is set when 32-key column tile k holds a kept key (read by both
-            # HMX jobs: three blocks deep).
-            tile_flags = hxl.vtcm((2 * mct,), "uint32", stages=3, name="tile_flags")
+            # whose bit k is set when 32-key column tile k holds a kept key (4 blocks deep
+            # when fused so scan_mask(t+2) never overlaps PV(t-1), else 3).
+            tile_flags = hxl.vtcm((2 * mct,), "uint32", stages=tf_stages, name="tile_flags")
         hxl.device_entry(workers=workers)
         if streamed:
             # Per-worker 1-row-pair staging buffer (disjoint TBAA from sp_tiles so LLVM
@@ -573,7 +575,8 @@ def make_kernel(
             s_row = hxl.vtcm((ct, 64), "float16", name="s_row")
             w_mnew = hxl.vtcm((32,), "float32", name="w_mnew")
             w_sums = hxl.vtcm((32,), "float32", name="w_sums")
-            w_alpha = hxl.vtcm((32,), "float32", name="w_alpha")
+            if not fused:
+                w_alpha = hxl.vtcm((32,), "float32", name="w_alpha")
             w_tmp = hxl.vtcm((32,), "float32", name="w_tmp")
         zero, neg = hi.splat_f32(0.0), hi.splat_f32(NEG_BIG)
         if skip:
@@ -735,8 +738,8 @@ def make_kernel(
                     """For each row tile ``r`` of the block, which 32-key column tiles hold a key
                     that some row of the tile keeps (``mask > MASKED_F16``, the softmax's test):
                     one 64-bit bitmask stored as two little-endian ``uint32`` words at
-                    ``tile_flags[t % 3][2 * r]`` and ``[2 * r + 1]`` (bit ``k`` = column tile
-                    ``k``).  llama.cpp's ``fa_scan_mask_strip_hvx``.
+                    ``tile_flags[t % tf_stages][2 * r]`` and ``[2 * r + 1]`` (bit ``k`` = column
+                    tile ``k``).  llama.cpp's ``fa_scan_mask_strip_hvx``.
 
                     The tile's rows are positions ``p0 .. p1`` (``32 / G`` of them when the
                     heads interleave).  Per chunk the max over those mask rows, ``SCAN_CHUNKS``
@@ -747,7 +750,7 @@ def make_kernel(
                     (``PREPARE_MASK``): the tiles' positions do not overlap when G divides
                     32, so no other worker reads them until the softmax stage.
                     """
-                    flags_out = tile_flags[t % 3]
+                    flags_out = tile_flags[t % tf_stages]
                     lowest = hi.splat_f16(LOWEST_F16)
                     n_chunks = ct // 2
                     live = n_chunks if valid is None else -(-keys // 64)  # chunks with keys
@@ -863,20 +866,13 @@ def make_kernel(
                         dkt,
                     )
                     if skip:  # no S for the blocks the mask covers whole
-                        flags = tile_flags[t % 3].ptr(0)
+                        flags = tile_flags[t % tf_stages].ptr(0)
                         hxl.hexagon.hmx_push_masked(*args, flags, hmx.SKIP_COLUMNS)
                     else:
                         hxl.hexagon.hmx_push(*args)
 
                 def wait(t, ins, outs):  # worker 0: the block's oldest HMX job is done
                     hxl.hexagon.hmx_pop()
-
-                def wait_fused(t, ins, outs):  # worker 0: pop QK(t), then previous PV(t - 1)
-                    hxl.hexagon.hmx_pop()
-                    if count > 1:
-                        with hxl.if_(t > 0):
-                            with hxl.then_():
-                                hxl.hexagon.hmx_pop()
 
                 def online_softmax(t, mask_rows):
                     """Updates each query row's running max and sum from the block's S
@@ -951,37 +947,41 @@ def make_kernel(
                     d_out = d_tiles[t % 2] if fused else None
                     a_out = None if fused else alpha[t % 2]
                     lowest = hi.splat_f16(LOWEST_F16)
-                    if fused:
-                        # Word masks placing alpha[2p] at halfword 4p and alpha[2p+1] at 4p+3
-                        # for each row pair p of diagonal HMX tile D_r.
+
+                    def write_diag_batch(a_vec, u0, n_pairs, *, aligned=False):
+                        """Write ``n_pairs`` diagonal fp16 row-pair vectors from ``a_vec`` into
+                        ``d_out`` starting at global row-pair ``u0``.  When misaligned
+                        (``u0 % 16 != 0``), a single ``vror`` shifts every pair into its target
+                        word position before the masked stores."""
                         diag_word_mask = hi.const_vec(
                             [0xFFFF if w % 2 == 0 else -0x10000 for w in range(32)], "int32"
                         )
                         diag_half_idx = hi.const_vec([w // 2 for w in range(32)], "int32")
-
-                    def write_diag_tile(a_vec, r_tile):
                         a_dup = hi.tile_pair_from_f32(a_vec, a_vec)
                         a_masked = hi.let(hxl.hvx.V_vand_VV(a_dup, diag_word_mask))
-                        with hxl.serial(TILE // 2, unroll=False) as p:
-                            q_p = hxl.hvx.Q_vcmp_eq_VwVw(hxl.hvx.V_vsplat_R(p), diag_half_idx)
-                            d_out.vstore(
-                                r_tile, 64 * p, hxl.hvx.V_vmux_QVV(q_p, a_masked, hxl.hvx.V_vzero())
-                            )
-
-                    def write_diag_pairs(alpha_buf, u0, n_pairs):
-                        with hxl.serial(n_pairs, unroll=False) as k:
-                            uk = hi.let(u0 + k, name="uk")
-                            rk = hi.let(uk // (TILE // 2), name="rk")
-                            pk = hi.let(uk % (TILE // 2), name="pk")
-                            pair_a = hi.tile_pair_from_f32(
-                                hi.splat_f32(alpha_buf.load(2 * k)),
-                                hi.splat_f32(alpha_buf.load(2 * k + 1)),
-                            )
-                            masked_a = hxl.hvx.V_vand_VV(pair_a, diag_word_mask)
-                            q_p = hxl.hvx.Q_vcmp_eq_VwVw(hxl.hvx.V_vsplat_R(pk), diag_half_idx)
-                            d_out.vstore(
-                                rk, 64 * pk, hxl.hvx.V_vmux_QVV(q_p, masked_a, hxl.hvx.V_vzero())
-                            )
+                        if aligned:
+                            r_tile = hi.let(u0 // (TILE // 2), name="r_tile")
+                            with hxl.serial(TILE // 2, unroll=False) as p:
+                                q_p = hxl.hvx.Q_vcmp_eq_VwVw(hxl.hvx.V_vsplat_R(p), diag_half_idx)
+                                d_out.vstore(
+                                    r_tile,
+                                    64 * p,
+                                    hxl.hvx.V_vmux_QVV(q_p, a_masked, hxl.hvx.V_vzero()),
+                                )
+                        else:
+                            p0 = hi.let(u0 % (TILE // 2), name="p0")
+                            rot = hi.let((128 - 8 * p0) & 127, name="rot")
+                            a_rot = hi.let(hxl.hvx.V_vror_VR(a_masked, rot))
+                            with hxl.serial(n_pairs, unroll=False) as k:
+                                uk = hi.let(u0 + k, name="uk")
+                                rk = hi.let(uk // (TILE // 2), name="rk")
+                                pk = hi.let(uk % (TILE // 2), name="pk")
+                                q_p = hxl.hvx.Q_vcmp_eq_VwVw(hxl.hvx.V_vsplat_R(pk), diag_half_idx)
+                                d_out.vstore(
+                                    rk,
+                                    64 * pk,
+                                    hxl.hvx.V_vmux_QVV(q_p, a_rot, hxl.hvx.V_vzero()),
+                                )
 
                     live_chunks = -(-(bc if valid is None else valid) // 64)  # chunks with keys
                     u_begin, u_count = hi.split(mt * (TILE // 2))
@@ -1083,21 +1083,12 @@ def make_kernel(
                                     row0, hi.add_f32(hi.mul_f32(l_old, a_vec), w_sums.vload(0))
                                 )
                                 if fused:
-                                    if mt % workers == 0:
-                                        write_diag_tile(a_vec, hi.let(row0 // TILE, name="r_tile"))
-                                    else:
-                                        with hxl.if_(row0 % TILE == 0):
-                                            with hxl.then_():
-                                                write_diag_tile(
-                                                    a_vec, hi.let(row0 // TILE, name="r_tile")
-                                                )
-                                            with hxl.else_():
-                                                w_alpha.vstore(0, a_vec)
-                                                write_diag_pairs(
-                                                    w_alpha,
-                                                    u_begin + (TILE // 2) * b,
-                                                    TILE // 2,
-                                                )
+                                    write_diag_batch(
+                                        a_vec,
+                                        u_begin + (TILE // 2) * b,
+                                        TILE // 2,
+                                        aligned=(mt % workers == 0),
+                                    )
                                 else:
                                     a_out.vstoreu(row0, a_vec)
                             with hxl.else_():
@@ -1107,13 +1098,18 @@ def make_kernel(
                                 step = hi.mul_f32(
                                     hi.sub_f32(w_tmp.vload(0), w_mnew.vload(0)), hi.splat_f32(LN2)
                                 )
-                                w_alpha.vstore(0, hi.exp_f32(step))
+                                a_tail = hi.exp_f32(step)
+                                if not fused:
+                                    w_alpha.vstore(0, a_tail)
                                 with hxl.serial(2 * b_pairs, unroll=False) as k:
                                     w_tmp.store(k, l_run.load(row0 + k))
                                 w_tmp.vstore(
                                     0,
                                     hi.add_f32(
-                                        hi.mul_f32(w_tmp.vload(0), w_alpha.vload(0)),
+                                        hi.mul_f32(
+                                            w_tmp.vload(0),
+                                            a_tail if fused else w_alpha.vload(0),
+                                        ),
                                         w_sums.vload(0),
                                     ),
                                 )
@@ -1123,7 +1119,7 @@ def make_kernel(
                                         a_out.store(row0 + k, w_alpha.load(k))
                                     l_run.store(row0 + k, w_tmp.load(k))
                                 if fused:
-                                    write_diag_pairs(w_alpha, u_begin + (TILE // 2) * b, b_pairs)
+                                    write_diag_batch(a_tail, u_begin + (TILE // 2) * b, b_pairs)
 
                 def softmax(t, ins, outs):  # the team: P tiles and V tiles
                     online_softmax(t, ins[2] if mask else None)
@@ -1135,6 +1131,13 @@ def make_kernel(
                 def start_pv(t, ins, outs):  # worker 0: P V (or fused O = D*O + P*V)
                     in_p = sp_tiles[t % sp_stages] if streamed else p_tiles[t % 2]
                     if fused:
+                        # Retire PV(t - 1) here (after softmax(t), right before PV(t)) so
+                        # PV(t - 1) overlaps both transpose_k(t + 1) and softmax(t) + v_tiles(t)
+                        # instead of stalling HVX ahead of softmax(t).
+                        if count > 1:
+                            with hxl.if_(t > 0):
+                                with hxl.then_():
+                                    hxl.hexagon.hmx_pop()
 
                         def push_first():
                             args = (
@@ -1148,7 +1151,7 @@ def make_kernel(
                             )
                             if skip:
                                 hxl.hexagon.hmx_push_masked(
-                                    *args, tile_flags[t % 3].ptr(0), hmx.SKIP_DOTS
+                                    *args, tile_flags[t % tf_stages].ptr(0), hmx.SKIP_DOTS
                                 )
                             else:
                                 hxl.hexagon.hmx_push(*args)
@@ -1165,7 +1168,9 @@ def make_kernel(
                                 ct,
                             )
                             if skip:
-                                hxl.hexagon.hmx_push_acc_masked(*args, tile_flags[t % 3].ptr(0))
+                                hxl.hexagon.hmx_push_acc_masked(
+                                    *args, tile_flags[t % tf_stages].ptr(0)
+                                )
                             else:
                                 hxl.hexagon.hmx_push_acc(*args)
 
@@ -1190,7 +1195,7 @@ def make_kernel(
                         ct,
                     )
                     if skip:  # P of the blocks the mask covers whole is 0: leave them out
-                        flags = tile_flags[t % 3].ptr(0)
+                        flags = tile_flags[t % tf_stages].ptr(0)
                         hxl.hexagon.hmx_push_masked(*args, flags, hmx.SKIP_DOTS)
                     else:
                         hxl.hexagon.hmx_push(*args)
@@ -1252,7 +1257,7 @@ def make_kernel(
                 if fused:
                     stages = [
                         hxl.stage(transpose_k, after=start_qk),
-                        hxl.stage(softmax, before=wait_fused, after=start_pv),
+                        hxl.stage(softmax, before=wait, after=start_pv),
                     ]
                 else:
                     stages = [

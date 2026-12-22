@@ -803,6 +803,9 @@ class Interpreter:
             self._once("hmx_operand", f"{op_name} at `{_where(stmt)}`: " + "; ".join(problems))
         nr, nc, nd = max(nr, 0), max(nc, 0), max(nd, 0)
         job = self.hb.fork(self.thread, "hmx", f"HMX job of {self.thread.name}")
+        if self.hmx_jobs:
+            # One HMX unit executes queued jobs strictly in FIFO order (syncht between jobs).
+            self.hb.join(job, self.hmx_jobs[-1]["job"])
         tb = hmx.TILE_BYTES
 
         def read(name, ptr, spans, size):
