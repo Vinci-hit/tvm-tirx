@@ -836,9 +836,7 @@ def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
     tm_script = flash_attn.make_kernel(
         32, 256, 64, scale=0.125, bc=128, mask=True, heads=4, kv_heads=1, qkv="token_major"
     ).func.script()
-    q_pushes = re.findall(
-        r"dma_push\(T\.address_of\(o_acc\[.*?\]\), T\.address_of\(Q\[", tm_script
-    )
+    q_pushes = re.findall(r"dma_push\(T\.address_of\(o_acc\[.*?\]\), T\.address_of\(Q\[", tm_script)
     assert len(q_pushes) == 1, q_pushes
 
 
