@@ -350,6 +350,7 @@ def layout(
     group = group_size(heads, heads if kv_heads is None else kv_heads, mask_heads)
     budget = hxl.vtcm_budget() if budget is None else budget
 
+    streamed = bc // TILE > ROW_TILES_IN_REGISTERS
     skip = skips_masked_tiles(bc, mask, group)
 
     def plan(br):  # br query positions per block
@@ -360,7 +361,30 @@ def layout(
     if m_block is not None:
         return plan(min(nq, m_block))
     most = blocking.largest(nq, lambda br: plan(br).vtcm <= budget)  # grows with br
-    return plan(blocking.balanced(nq, most) if most else 1)
+    if not most:
+        return plan(1)
+    base = plan(blocking.balanced(nq, most))
+    if not streamed or most == nq:
+        return base
+
+    def score(p: Layout):
+        full, tail = divmod(nq, p.q_rows)
+        m_tail = -(-group * tail // TILE) if tail else 0
+        waves = full * -(-p.m_tiles // workers) + (-(-m_tail // workers) if tail else 0)
+        tiles = full * p.m_tiles + m_tail
+        return (waves * p.blocks, tiles, p.blocks)
+
+    best = base
+    candidates = {base.m_tiles}
+    if workers > 1 and base.m_tiles >= workers:
+        candidates.add((base.m_tiles // workers) * workers)
+    for m_try in sorted(candidates):
+        br_try = min(nq, (m_try * TILE) // group)
+        if br_try >= 1:
+            cand = plan(br_try)
+            if cand.vtcm <= budget and score(cand) < score(best):
+                best = cand
+    return best
 
 
 def _to_f16_row(dst, src, kv_type: str, d: int):
@@ -593,12 +617,18 @@ def make_kernel(
                     with hxl.serial(nrows) as i, hxl.serial(d // TILE, dkt) as c:
                         o_acc.vstore(i, c * TILE, zero)
                 if streamed:
-                    hi.copy_all(
-                        [
-                            (stacked(g, d), head_rows(Q, nq, qh0 + g, row0, npos, d))
-                            for g in range(group)
-                        ]
-                    )
+                    if token_major and interleave and d == width:
+                        hi.copy(
+                            hxl.Rows(o_acc.tensor, (), 0, npos, 0, group * d, group * d),
+                            hxl.rows(Q, row0, npos, cols=(qh0 * d, group * d)),
+                        )
+                    else:
+                        hi.copy_all(
+                            [
+                                (stacked(g, d), head_rows(Q, nq, qh0 + g, row0, npos, d))
+                                for g in range(group)
+                            ]
+                        )
                 else:
                     for g in range(group):
                         hi.copy(
@@ -607,14 +637,15 @@ def make_kernel(
                         )
             hxl.barrier()
             hi.tiles_from_rows(q_tiles, o_acc, mt, dkt, parallel=True)  # fp16 tiles [r][d]
-            hxl.barrier()
             if streamed:
+                # m_run / l_run are disjoint from q_tiles and o_acc, so they share this
+                # parallel phase; o_acc is overwritten directly by the first KV block's
+                # accumulate (t == 0, first == 0) instead of pre-zeroed.
                 with hxl.parallel(mt) as r:  # flat per-row state: 32 rows per vector
                     m_run.vstore(TILE * r, neg)
                     l_run.vstore(TILE * r, zero)
-                with hxl.parallel(mt * TILE) as i:
-                    hi.row_map(lambda: zero, o_acc[i], [], n=width)
             else:
+                hxl.barrier()
                 with hxl.parallel(mt * TILE) as i:  # the per-row state
                     m_run.vstore(i, 0, neg)
                     l_run.vstore(i, 0, zero)
@@ -1042,20 +1073,45 @@ def make_kernel(
                 def accumulate(t, ins, outs):  # the team: o = alpha * o + P V
                     a, pv = alpha[t % 2], pv_tiles[t % 2]
                     if streamed:
-                        with hxl.parallel(mt * (TILE // 2)) as u:
-                            r = hi.let(u // (TILE // 2), name="r")
-                            p = hi.let(u % (TILE // 2), name="p")
-                            row = hi.let(TILE * r + 2 * p, name="row")
-                            a0 = hi.splat_f32(a.load(row))
-                            a1 = hi.splat_f32(a.load(row + 1))
-                            with hxl.serial(dvt, unroll=False) as c:
-                                pv0, pv1 = hi.f32_from_tile_pair(pv.vload(r * dvt + c, 64 * p))
-                                old0 = o_acc.vload(row, TILE * c)
-                                old1 = o_acc.vload(row + 1, TILE * c)
-                                o_acc.vstore(row, TILE * c, hi.add_f32(hi.mul_f32(old0, a0), pv0))
-                                o_acc.vstore(
-                                    row + 1, TILE * c, hi.add_f32(hi.mul_f32(old1, a1), pv1)
-                                )
+
+                        def write_first():
+                            with hxl.parallel(mt * (TILE // 2)) as u:
+                                r = hi.let(u // (TILE // 2), name="r")
+                                p = hi.let(u % (TILE // 2), name="p")
+                                row = hi.let(TILE * r + 2 * p, name="row")
+                                with hxl.serial(dvt, unroll=False) as c:
+                                    pv0, pv1 = hi.f32_from_tile_pair(pv.vload(r * dvt + c, 64 * p))
+                                    o_acc.vstore(row, TILE * c, pv0)
+                                    o_acc.vstore(row + 1, TILE * c, pv1)
+
+                        def add_next():
+                            with hxl.parallel(mt * (TILE // 2)) as u:
+                                r = hi.let(u // (TILE // 2), name="r")
+                                p = hi.let(u % (TILE // 2), name="p")
+                                row = hi.let(TILE * r + 2 * p, name="row")
+                                a0 = hi.splat_f32(a.load(row))
+                                a1 = hi.splat_f32(a.load(row + 1))
+                                with hxl.serial(dvt, unroll=False) as c:
+                                    pv0, pv1 = hi.f32_from_tile_pair(pv.vload(r * dvt + c, 64 * p))
+                                    old0 = o_acc.vload(row, TILE * c)
+                                    old1 = o_acc.vload(row + 1, TILE * c)
+                                    o_acc.vstore(
+                                        row, TILE * c, hi.add_f32(hi.mul_f32(old0, a0), pv0)
+                                    )
+                                    o_acc.vstore(
+                                        row + 1, TILE * c, hi.add_f32(hi.mul_f32(old1, a1), pv1)
+                                    )
+
+                        if first == 0 and count == 1:
+                            write_first()
+                        elif first == 0:
+                            with hxl.if_(t == 0):
+                                with hxl.then_():
+                                    write_first()
+                                with hxl.else_():
+                                    add_next()
+                        else:
+                            add_next()
                         return
                     hi.rows_from_tiles(
                         o_acc,
@@ -1090,20 +1146,36 @@ def make_kernel(
                     w_tmp.vstore(0, hi.inverse_f32(l_run.vload(TILE * r)))
                     with hxl.serial(TILE, unroll=False) as j:
                         row = hi.let(TILE * r + j, name="row")
-                        with hxl.if_(row < nrows):
-                            with hxl.then_():
-                                inv = hi.splat_f32(w_tmp.load(j))
-                                hi.row_map(
-                                    lambda v: hi.mul_f32(v, inv), o_acc[row], [o_acc[row]], n=dv
-                                )
+                        if nrows == mt * TILE:
+                            inv = hi.splat_f32(w_tmp.load(j))
+                            hi.row_map(lambda v: hi.mul_f32(v, inv), o_acc[row], [o_acc[row]], n=dv)
+                        else:
+                            with hxl.if_(row < nrows):
+                                with hxl.then_():
+                                    inv = hi.splat_f32(w_tmp.load(j))
+                                    hi.row_map(
+                                        lambda v: hi.mul_f32(v, inv),
+                                        o_acc[row],
+                                        [o_acc[row]],
+                                        n=dv,
+                                    )
                 hxl.barrier()
-                with hxl.leader():  # batched copies: o is free when worker 0 returns
-                    hi.copy_all(
-                        [
-                            (hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)), stacked(g, dv))
-                            for g in range(group)
-                        ]
-                    )
+                with hxl.leader():  # o is free when worker 0 returns
+                    if interleave and dv == width:
+                        hi.copy(
+                            hxl.rows(Out, row0, npos, cols=(qh0 * dv, group * dv)),
+                            hxl.Rows(o_acc.tensor, (), 0, npos, 0, group * dv, group * dv),
+                        )
+                    else:
+                        hi.copy_all(
+                            [
+                                (
+                                    hxl.rows(Out, row0, npos, cols=((qh0 + g) * dv, dv)),
+                                    stacked(g, dv),
+                                )
+                                for g in range(group)
+                            ]
+                        )
             else:
                 with hxl.parallel(nrows) as i:  # O = o / l
                     inv = hi.inverse_f32(l_run.vload(i, 0))

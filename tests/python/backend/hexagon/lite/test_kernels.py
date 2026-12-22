@@ -795,10 +795,12 @@ def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
     """Streamed FA (bc >= 128) keeps flat 4 B/row m_run / l_run / alpha, stages each row
     pair through private s_row so sp_tiles (3 stages) has disjoint Pass 1/2 buffers, and
     releases K / V / mask DMA slots early."""
-    # P1..P4 at bc=512 and bc=1024: layout() matches traced VTCM and reduces query blocks.
+    # P1..P4 at bc=512 and bc=1024: layout() matches traced VTCM and aligns multi-block
+    # query tiles to workers when that reduces total worker waves (e.g. P1 bc=1024 picks
+    # br=144, mct=18, 29 blocks, 512 tiles on the default 8 MiB budget with 0 wasted tiles).
     expected_blocks = {
-        ("P1", 512): 12,
-        ("P1", 1024): 26,
+        ("P1", 512): 13,
+        ("P1", 1024): 29,
         ("P2", 512): 4,
         ("P2", 1024): 9,
         ("P3", 512): 4,
@@ -812,6 +814,8 @@ def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
         assert plan.blocks == want_blocks and plan.vtcm <= hxl.vtcm_budget(), (name, bc, plan)
         kernel = flash_attn.make_ggml_kernel(hs, nh, g, kv, nb, bc=bc)
         assert kernel.session.vtcm_bytes() == plan.vtcm, (name, bc)
+    p1_plan = flash_attn.layout(4096, 4096, 128, bc=1024, mask=True, heads=32, kv_heads=8)
+    assert (p1_plan.q_rows, p1_plan.m_tiles, p1_plan.blocks) == (144, 18, 29)
     # Per-worker s_row/scratch accounting also matches for workers=1.
     plan1 = flash_attn.layout(64, 256, 64, bc=128, mask=True, heads=4, kv_heads=1, workers=1)
     kern1 = flash_attn.make_ggml_kernel(64, 1, 4, 256, 64, bc=128, workers=1)
@@ -821,8 +825,21 @@ def test_flash_attn_streamed_packs_state_and_reclaims_vtcm():
     assert not re.search(r"\bs_tiles\b", script)
     assert not re.search(r"\bp_tiles\b", script)
     assert re.search(r"\bs_row\b", script)
-    # Q load (4 heads) and Out store (4 heads) are each batched into one dma_wait(0).
+    # Q load (4 heads) and Out store (coalesced 4 * 64 f32) each end in one dma_wait(0).
     assert script.count("T.hexagon.dma_wait(0)") == 2
+    # Out DMA coalesces all G interleaved heads into one contiguous-source 2D transfer.
+    out_pushes = re.findall(
+        r"dma_push\(T\.address_of\(Out\[.*?\]\), T\.address_of\(o_acc\[", script
+    )
+    assert len(out_pushes) == 1, out_pushes
+    # Token-major Q coalesces into one 2D transfer as well.
+    tm_script = flash_attn.make_kernel(
+        32, 256, 64, scale=0.125, bc=128, mask=True, heads=4, kv_heads=1, qkv="token_major"
+    ).func.script()
+    q_pushes = re.findall(
+        r"dma_push\(T\.address_of\(o_acc\[.*?\]\), T\.address_of\(Q\[", tm_script
+    )
+    assert len(q_pushes) == 1, q_pushes
 
 
 @pytest.mark.parametrize("workers", [1, 6])

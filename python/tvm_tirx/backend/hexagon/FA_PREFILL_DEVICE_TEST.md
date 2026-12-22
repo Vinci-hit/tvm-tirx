@@ -48,6 +48,18 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.20 R15：补齐 P1 最后 1.8% 差距（冲 4/4 默认预算严格胜出）
+
+R14 之后，P2（1.531×）、P3（1.560×）、P4（1.084×）均已严格快于 native，仅 P1 差 1.17 ms（64.508 vs 63.342 ms，且需要手动 `budget=7567488`）。本轮纯 Python 改动三处通用瓶颈（`bc=64` 路径不变）：
+
+1. **`layout()` 按 worker 整除 + 整 32 行 tile 对齐（`bc >= 128`）**：
+   - 在默认 8 MiB 预算下，当对齐到 `workers` 整倍数且填满整 32 行 tile 能降低 `total_worker_waves * blocks`（或同块数下减少总行 tile）时优先采用。
+   - P1 `bc=1024` 在**默认 8 MiB**下直接选出 `br=144, mct=18, blocks=29`（总行 tile 从 `519` 降到 `512`，0% 填充行浪费，无需再传 `budget=7567488`）；P2/P3（`bc=512`, `br=128, mct=24`）与 P4（`bc=2048`, `br=48, mct=12`）保持最优不变。
+2. **合并 token-major `Out`（及 `token_major` `Q`）的 `G` 条跨步 DMA 为 1 条连续 2D DMA**：
+   - 当 `interleave` 且 `dv == width`（P1–P4 全部满足）时，同一 token 的 `G` 个 head 在 `o_acc` 与 `Out` 中均连续，直接发 1 条宽度 `G * dv * 4` 字节的 2D DMA（P1/P4 `2048 B`，P2/P3 `6144 B`），替代原来 `G` 条跨步 DMA（P1 `4×512 B`、P4 `8×256 B`）。
+3. **首块 `accumulate` 直接覆写 `o_acc`，消除每块预清零与一道全队 barrier**：
+   - `first == 0` 且 `t == 0` 时直接写 `pv0`/`pv1` 到 `o_acc`（省掉 `o_acc` 读、乘 `alpha`、加 `pv` 及每块前的 `o_acc` 清零写），将 `m_run`/`l_run` 初始化并入 `tiles_from_rows(q_tiles)` 并省去两者之间的 barrier（P1 少 232 次、P4 少 688 次）；满 tile 块在 `O = o / l` 中也省去逐行边界判断。
+
 ## 0.19 R10–R14 归因与修复：`tile_flags` 改为 64 位位掩码（在 HVX `scan_mask` 内打包，消除 HMX 线程标量 `memuh`）
 
 **R10–R13 SM8750 真机消融结论（workers=6，三轮交替中位数，ms）**
