@@ -19,6 +19,7 @@
 from importlib import import_module
 
 _LAZY_SUBMODULES = {
+    "codegen_c",
     "dma",
     "harness",
     "hvx",
@@ -64,6 +65,7 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "codegen_c",
     "dma",
     "harness",
     "hvx",

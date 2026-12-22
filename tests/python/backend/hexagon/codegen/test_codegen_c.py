@@ -1,0 +1,110 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+"""Tests for the Hexagon C codegen backend (TIRx -> C11 Q6_* -> SDK hexagon-clang)."""
+
+import re
+import subprocess
+
+import pytest
+
+from tvm_tirx.backend.hexagon import codegen_c, linker
+from tvm_tirx.backend.hexagon.kernels import elementwise, flash_attn, matmul
+
+
+def test_emit_c_elementwise_single_and_team():
+    k1 = elementwise.make_binary("add", 60, 128, workers=1)
+    c1 = codegen_c.emit_c({"add_w1": k1})
+    assert "int __tvm_ffi_add_w1(" in c1
+    assert "tirx_hexagon_dma_push(" in c1
+    assert "Q6_Vqf32_vadd_VsfVsf(" in c1
+    assert "TVMBackendParallelLaunch(" not in c1
+
+    k6 = elementwise.make_binary("add", 60, 128, workers=6)
+    c6 = codegen_c.emit_c({"add_w6": k6})
+    assert "int __tvm_ffi_add_w6(" in c6
+    assert "TVMBackendParallelLaunch(" in c6
+    assert "tirx_hexagon_vtcm_worker(" in c6
+    assert "__restrict__" in c6
+
+
+def test_emit_c_flash_attn_prefill_matches_vtcm_and_abi():
+    kernel = flash_attn.make_ggml_kernel(128, 8, 4, 4096, 4096, bc=1024, workers=6)
+    c_src = codegen_c.emit_c({"fa_p1": kernel})
+    assert "int __tvm_ffi_fa_p1(" in c_src
+    assert "TVMBackendParallelLaunch(" in c_src
+    assert "TVMBackendParallelBarrier(" in c_src
+    assert "tirx_hexagon_hmx_push_masked(" in c_src
+    assert "Q6_Vhf_vmax_VhfVhf(" in c_src
+    assert "Q6_V_vmux_QVV(" in c_src
+    assert "Q6_R_vextract_VR(" in c_src
+    assert "__tirx_cvec_" in c_src
+    # Vector memory accesses use __may_alias__ aligned/unaligned typedefs.
+    assert "tirx_hvx_vec_t" in c_src
+    assert "tirx_hvx_uvec_t" in c_src
+    # Loop hints propagate to clang pragmas.
+    assert "#pragma clang loop unroll(disable)" in c_src
+    # Shared + per-worker VTCM sizes match the traced session accounting.
+    m_shared = re.search(r"tirx_hexagon_vtcm_acquire\((\d+)u\)", c_src)
+    m_worker = re.search(r"tirx_hexagon_vtcm_worker\((\d+)u, (\d+)u,", c_src)
+    assert m_shared and m_worker
+    shared_bytes = int(m_shared.group(1))
+    worker_bytes = int(m_worker.group(2))
+    assert shared_bytes == int(m_worker.group(1))
+    assert shared_bytes + 6 * worker_bytes <= kernel.session.vtcm_bytes()
+
+
+@pytest.mark.parametrize("weights", ["f16", "q4_0", "q8_0"])
+def test_emit_c_hmx_matmul(weights):
+    kernel = matmul.make_hmx_kernel(64, 128, 64, weights=weights, workers=6)
+    c_src = codegen_c.emit_c({f"mm_{weights}": kernel})
+    assert f"int __tvm_ffi_mm_{weights}(" in c_src
+    assert "tirx_hexagon_hmx_push(" in c_src
+    assert "tirx_hexagon_hmx_pop(" in c_src
+
+
+def test_clang_flags_for_sm8750():
+    flags = codegen_c.clang_flags_for_target("qcom/sm8750")
+    assert "-mcpu=hexagonv79" in flags
+    assert "-mhvx" in flags
+    assert "-mhvx-length=128B" in flags
+    assert "-mhmx" in flags
+    assert "-fPIC" in flags
+    assert "-G0" in flags
+
+
+def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
+    try:
+        cc = codegen_c.find_hexagon_clang()
+    except FileNotFoundError:
+        pytest.skip("hexagon-clang not available")
+    kernels = {
+        "fa_small": flash_attn.make_ggml_kernel(64, 1, 4, 256, 56, bc=128, workers=6),
+        "mm_q4": matmul.make_hmx_kernel(64, 128, 64, weights="q4_0", workers=6),
+    }
+    objs = linker.export_objects(
+        kernels,
+        tmp_path,
+        target="qcom/sm8750",
+        backend="c",
+        clang=cc,
+        extra_cflags=["-Wall", "-Wextra", "-Wno-unused-parameter"],
+    )
+    assert len(objs) == 1 and objs[0].is_file() and objs[0].stat().st_size > 0
+    nm = subprocess.run(["nm", str(objs[0])], capture_output=True, text=True, check=False)
+    if nm.returncode == 0:
+        assert "__tvm_ffi_fa_small" in nm.stdout
+        assert "__tvm_ffi_mm_q4" in nm.stdout

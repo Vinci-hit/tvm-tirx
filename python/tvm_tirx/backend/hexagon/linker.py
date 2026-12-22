@@ -144,26 +144,50 @@ def _object_keeper(out: Path, written: list):
     return keep_objects
 
 
-def export_objects(kernels, out_dir, target="qcom/sm8750"):
+def export_objects(
+    kernels,
+    out_dir,
+    target="qcom/sm8750",
+    *,
+    backend: str = "llvm",
+    clang=None,
+    extra_cflags=(),
+):
     """Compile ``kernels`` for Hexagon and keep the object files, for linking elsewhere.
 
     For linking TIRx kernels into another DSP library (llama.cpp's
     ``libggml-htp``) rather than loading them through TVM.  ``kernels`` maps an
     exported name to a ``tirx.Function`` or an object with a ``.func`` (an
-    ``hxl`` kernel); all go into one IRModule, and each exports
-    ``__tvm_ffi_<name>`` (tvm-ffi's ``TVMFFISafeCallType``).
+    ``hxl`` kernel); all go into one translation unit / IRModule, and each
+    exports ``__tvm_ffi_<name>`` (tvm-ffi's ``TVMFFISafeCallType``).
 
-    While compiling, ``tvm.contrib.hexagon.link_shared`` is replaced by a
-    function that copies the objects to ``out_dir`` instead of linking them.
-    Compilation can call it more than once; the objects are numbered across
-    calls (``tirx_0.o``, ``tirx_1.o``, ...), so a later call does not
-    overwrite an earlier one's objects.  The original linker is restored
-    afterwards.
+    ``backend`` selects the compiler backend:
+
+    - ``"llvm"`` (default): TVM's built-in LLVM Hexagon backend.  While
+      compiling, ``tvm.contrib.hexagon.link_shared`` is replaced by a function
+      that copies the objects to ``out_dir`` instead of linking them.
+    - ``"c"``: :mod:`.codegen_c` emits Hexagon C11 (``Q6_*`` HVX intrinsics +
+      runtime shims) and compiles it with Qualcomm SDK ``hexagon-clang``.
 
     Returns the paths of all objects written: link every one of them.
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if backend == "c":
+        from . import codegen_c  # pylint: disable=import-outside-toplevel
+
+        c_src = codegen_c.emit_c(kernels, target=target)
+        obj = codegen_c.compile_c(
+            c_src,
+            out / "tirx_0.o",
+            target=target,
+            clang=clang,
+            extra_cflags=extra_cflags,
+        )
+        return [obj]
+    if backend != "llvm":
+        raise ValueError(f"unknown Hexagon backend {backend!r}; expected 'llvm' or 'c'")
+
     written = []
     keep_objects = _object_keeper(out, written)
 
