@@ -1165,7 +1165,9 @@ def make_kernel(
                             lowest_b = hi.splat_f16(LOWEST_F16)
                             zero_b = hi.splat_f32(0.0)
                             top = hxl.local((64,), "float16", name="top")
-                            total = [hxl.local((32,), "int32", name=f"sum{half}") for half in (0, 1)]
+                            total = [
+                                hxl.local((32,), "int32", name=f"sum{half}") for half in (0, 1)
+                            ]
                             b_pairs = hi.let(
                                 hxl.min(TILE // 2, u_count - (TILE // 2) * b), name="b_pairs"
                             )
