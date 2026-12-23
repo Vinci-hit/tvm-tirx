@@ -266,9 +266,7 @@ def skips_masked_tiles(bc: int, mask: bool, group: int) -> bool:
 def prepares_mask(bc: int, mask: bool, group: int) -> bool:
     """Whether active mask chunks are written back ready to add (``PREPARE_MASK``)."""
     return (
-        skips_masked_tiles(bc, mask, group)
-        and (FUSE_HMX_O or TILE % group == 0)
-        and PREPARE_MASK
+        skips_masked_tiles(bc, mask, group) and (FUSE_HMX_O or TILE % group == 0) and PREPARE_MASK
     )
 
 
@@ -645,6 +643,7 @@ def make_kernel(
             w_tmp = hxl.vtcm((32,), "float32", name="w_tmp")
         if block_skip:
             pv_in_flight = hxl.local((1,), "int32", name="pv_in_flight")
+            span_tmp = hxl.local((5,), "int32", name="span_tmp")
         if cache_span:
             # Per-query-block active KV-block span learned on head group 0 (0 VTCM bytes):
             # bit 29: valid, bit 28: tail active, bits 14..27: kb1, bits 0..13: kb0.
@@ -836,9 +835,14 @@ def make_kernel(
 
                 def reduce_block_flags(t):
                     """OR ``tile_flags[t % tf_stages]`` across all ``mt`` row tiles in HVX
-                    (4 ops) and return ``(kept_any, bt0, bt1, bc0, bc1)``: whether the KV
-                    block has any kept key, its active 32-key column-tile span ``[bt0, bt1)``,
-                    and its active 64-key chunk span ``[bc0, bc1)``."""
+                    (4 ops) and compute ``(kept_any, bt0, bt1, bc0, bc1)`` using HVX
+                    ``Vuw_vcl0_Vuw``: whether the KV block has any kept key, its active
+                    32-key column-tile span ``[bt0, bt1)``, and its active 64-key chunk
+                    span ``[bc0, bc1)``.
+
+                    Results pass through per-worker ``span_tmp`` so ``StmtSimplify`` does
+                    not substitute ``R_vextract_VR(acc, ...)`` back into downstream loops
+                    or outlined ``prepare_mask`` helpers (which must stay scalar-only)."""
                     flags_buf = tile_flags[t % tf_stages]
                     n_flag_vecs = (2 * mct + 31) // 32
                     acc = None
@@ -852,44 +856,42 @@ def make_kernel(
                     # stride-8..64 rotates reduce both halves independently in 4 ops.
                     for shift in (8, 16, 32, 64):
                         acc = hi.let(hxl.hvx.V_vor_VV(acc, hxl.hvx.V_vror_VR(acc, shift)))
-                    blo = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(acc, 0), "uint32"), name="blo")
-                    zero_u = hxl.cast(0, "uint32")
-                    one_u = hxl.cast(1, "uint32")
+                    # Leading-zero counts of x (MSB) and x & -x (LSB) per 32-bit word lane;
+                    # vcl0(0) == 32 on HVX (no UB on zero, lowers on both LLVM and C).
+                    neg_acc = hxl.hvx.Vw_vsub_VwVw(hxl.hvx.V_vzero(), acc)
+                    acc_lsb = hxl.hvx.V_vand_VV(acc, neg_acc)
+                    clz_hi = hi.let(hxl.hvx.Vuw_vcl0_Vuw(acc))
+                    clz_lo = hi.let(hxl.hvx.Vuw_vcl0_Vuw(acc_lsb))
+                    c_hi0 = hi.let(hxl.hvx.R_vextract_VR(clz_hi, 0), name="c_hi0")
+                    c_lo0 = hi.let(hxl.hvx.R_vextract_VR(clz_lo, 0), name="c_lo0")
                     zero_i = IntImm("int32", 0)
+                    one_i = IntImm("int32", 1)
                     if ct <= 32:
-                        kept_any = blo != zero_u
-                        blo_lsb = hi.let(blo & ((~blo) + one_u), name="blo_lsb")
-                        bt0 = hi.let(
-                            prim.if_then_else(kept_any, 31 - prim.clz(blo_lsb), zero_i),
-                            name="bt0",
-                        )
-                        bt1 = hi.let(
-                            prim.if_then_else(kept_any, 32 - prim.clz(blo), zero_i),
-                            name="bt1",
-                        )
+                        kept_any = c_hi0 < 32
+                        bt0 = prim.if_then_else(kept_any, 31 - c_lo0, zero_i)
+                        bt1 = prim.if_then_else(kept_any, 32 - c_hi0, zero_i)
                     else:
-                        bhi = hi.let(hxl.cast(hxl.hvx.R_vextract_VR(acc, 4), "uint32"), name="bhi")
-                        blo_nz = blo != zero_u
-                        bhi_nz = bhi != zero_u
-                        kept_any = (blo | bhi) != zero_u
-                        blo_lsb = hi.let(blo & ((~blo) + one_u), name="blo_lsb")
-                        bhi_lsb = hi.let(bhi & ((~bhi) + one_u), name="bhi_lsb")
-                        bhi_t0 = prim.if_then_else(bhi_nz, 63 - prim.clz(bhi_lsb), zero_i)
-                        blo_t1 = prim.if_then_else(blo_nz, 32 - prim.clz(blo), zero_i)
-                        bt0 = hi.let(
-                            prim.if_then_else(blo_nz, 31 - prim.clz(blo_lsb), bhi_t0),
-                            name="bt0",
-                        )
-                        bt1 = hi.let(
-                            prim.if_then_else(bhi_nz, 64 - prim.clz(bhi), blo_t1),
-                            name="bt1",
-                        )
-                    bc0 = hi.let(bt0 >> 1, name="bc0")
-                    bc1 = hi.let(
-                        prim.if_then_else(kept_any, ((bt1 - 1) >> 1) + 1, zero_i),
-                        name="bc1",
-                    )
-                    return kept_any, bt0, bt1, bc0, bc1
+                        c_hi1 = hi.let(hxl.hvx.R_vextract_VR(clz_hi, 4), name="c_hi1")
+                        c_lo1 = hi.let(hxl.hvx.R_vextract_VR(clz_lo, 4), name="c_lo1")
+                        blo_nz = c_hi0 < 32
+                        bhi_nz = c_hi1 < 32
+                        kept_any = (c_hi0 + c_hi1) < 64
+                        bhi_t0 = prim.if_then_else(bhi_nz, 63 - c_lo1, zero_i)
+                        blo_t1 = prim.if_then_else(blo_nz, 32 - c_hi0, zero_i)
+                        bt0 = prim.if_then_else(blo_nz, 31 - c_lo0, bhi_t0)
+                        bt1 = prim.if_then_else(bhi_nz, 64 - c_hi1, blo_t1)
+                    span_tmp.store(0, prim.if_then_else(kept_any, one_i, zero_i))
+                    span_tmp.store(1, bt0)
+                    span_tmp.store(2, bt1)
+                    kept_s = hi.let(span_tmp.load(0), name="kept")
+                    bt0_s = hi.let(span_tmp.load(1), name="bt0")
+                    bt1_s = hi.let(span_tmp.load(2), name="bt1")
+                    bc1_v = prim.if_then_else(kept_s != 0, ((bt1_s - 1) >> 1) + 1, zero_i)
+                    span_tmp.store(3, bt0_s >> 1)
+                    span_tmp.store(4, bc1_v)
+                    bc0_s = hi.let(span_tmp.load(3), name="bc0")
+                    bc1_s = hi.let(span_tmp.load(4), name="bc1")
+                    return kept_s != 0, bt0_s, bt1_s, bc0_s, bc1_s
 
                 def prepare_mask(mask_rows, c_begin, c_end):
                     """Prepare active mask chunks ``[c_begin, c_end)`` in place so Pass 1 of

@@ -1042,7 +1042,6 @@ def test_flash_attn_dynamic_shapes_and_whole_block_skip():
         ref = functools.partial(flash_attn.reference, scale=scale, **heads_kw)
         assert_clean(tm_kernel.check(data, ref, rtol=1e-2, atol=2e-3))
 
-
     # 9. 4-chunk scan_mask (ct=8, bc=256) + G=6 prepare_mask + cross-head kb_span with
     #    causal mask, kv_tail (320 = 256 + 64), and NaN K/V in masked trailing keys.
     g6_kernel = flash_attn.make_ggml_kernel(64, 2, 6, bc=256, m_block=32, workers=6)
