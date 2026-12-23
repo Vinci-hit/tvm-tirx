@@ -163,13 +163,13 @@ SCAN_CHUNKS = 4
 #: Maximum query blocks tracked in the per-worker ``kb_span`` cache (``mask_heads == 1``
 #: across multiple head groups); blocks past this fall back to scanning all KV blocks.
 MAX_SPAN_QBLOCKS = 256
-#: When it skips blocks, ``prepare_mask`` (parallel over query positions when fused, or
-#: inline in ``scan_mask`` when ``G`` divides 32) writes each active mask chunk back ready
-#: to add: ``mask * log2 e``, or ``PREPARED_MASKED_F16`` for a masked key, and with an even
-#: ``G`` its halves interleaved (``vshuff``), so that ``vshuffe`` / ``vshuffo`` of one
-#: vector give the mask of both rows of a tile row pair.  Pass 1 then only adds it: no
-#: multiply, compare or mux per row pair, once a position instead of ``G`` times (P1,
-#: ``bc = 1024``: 5 packets per 128 scores instead of 7).  False: Pass 1 masks raw rows.
+#: When it skips blocks and G divides 32 (each mask row then belongs to one row tile),
+#: ``scan_mask`` also writes each mask row back ready to add: ``mask * log2 e``, or
+#: ``PREPARED_MASKED_F16`` for a masked key, and with an even G its halves interleaved
+#: (``vshuff``), so that ``vshuffe`` / ``vshuffo`` of one vector give the mask of both
+#: rows of a tile row pair.  Pass 1 then only adds it: no multiply, compare or mux per
+#: row pair, once a position instead of G times (P1, ``bc = 1024``: 5 packets per 128
+#: scores instead of 7).  False: Pass 1 masks the raw rows, as before.
 PREPARE_MASK = True
 #: A masked key in a prepared mask: finite after a score is added (``LOWEST_F16`` would
 #: round to -inf for a negative score, and qf16 has no infinity), and far enough down
@@ -264,10 +264,8 @@ def skips_masked_tiles(bc: int, mask: bool, group: int) -> bool:
 
 
 def prepares_mask(bc: int, mask: bool, group: int) -> bool:
-    """Whether active mask chunks are written back ready to add (``PREPARE_MASK``)."""
-    return (
-        skips_masked_tiles(bc, mask, group) and (FUSE_HMX_O or TILE % group == 0) and PREPARE_MASK
-    )
+    """Whether ``scan_mask`` writes the mask back ready to add (``PREPARE_MASK``)."""
+    return skips_masked_tiles(bc, mask, group) and TILE % group == 0 and PREPARE_MASK
 
 
 def _sizes(
@@ -627,9 +625,10 @@ def make_kernel(
             # when fused so scan_mask(t+2) never overlaps PV(t-1), else 3).
             tile_flags = hxl.vtcm((2 * mct,), "uint32", stages=tf_stages, name="tile_flags")
             if block_skip:
-                # 4-slot ring indexed by t % 4 (disjoint between Stage 0(i) and start_pv(i-2)):
+                # 4-slot ring indexed by t % 4 (disjoint between start_qk(i) and start_pv(i-2)):
                 # [0..3]: kept_any; [4]: o_tiles initialized for this query block;
-                # [8..11]: bt0; [12..15]: bt1; [16..19]: bc0; [20..23]: bc1.
+                # [8..11]: bt0; [12..15]: bt1; [16..19]: bc0; [20..23]: bc1;
+                # [24..26]: group-0 active KV-block span (span_first, span_last, span_tail).
                 block_state = hxl.vtcm((32,), "int32", name="block_state")
         hxl.device_entry(workers=workers)
         if streamed:
@@ -643,14 +642,10 @@ def make_kernel(
             w_tmp = hxl.vtcm((32,), "float32", name="w_tmp")
         if block_skip:
             pv_in_flight = hxl.local((1,), "int32", name="pv_in_flight")
-            span_tmp = hxl.local((5,), "int32", name="span_tmp")
         if cache_span:
             # Per-query-block active KV-block span learned on head group 0 (0 VTCM bytes):
             # bit 29: valid, bit 28: tail active, bits 14..27: kb1, bits 0..13: kb0.
             kb_span = hxl.local((MAX_SPAN_QBLOCKS,), "uint32", name="kb_span")
-            span_first = hxl.local((1,), "int32", name="span_first")
-            span_last = hxl.local((1,), "int32", name="span_last")
-            span_tail = hxl.local((1,), "int32", name="span_tail")
             kb_first_v = hxl.local((1,), "int32", name="kb_first")
             kb_count_v = hxl.local((1,), "int32", name="kb_count")
             do_tail_v = hxl.local((1,), "int32", name="do_tail")
@@ -737,6 +732,12 @@ def make_kernel(
             with hxl.leader():  # Q: DDR -> f32 rows of o (zero padding rows and columns)
                 if block_skip:
                     block_state.store(4, 0)  # o_tiles has no accumulated block yet
+                if cache_span:
+                    with hxl.if_(group_idx == 0):
+                        with hxl.then_():
+                            block_state.store(24, n_blocks)
+                            block_state.store(25, 0)
+                            block_state.store(26, 0)
                 if not is_static_npos or nrows < mt * TILE:
                     with hxl.serial(nrows, mt * TILE) as i:
                         hi.row_map(lambda: zero, o_acc[i], [], n=width)
@@ -838,11 +839,7 @@ def make_kernel(
                     (4 ops) and compute ``(kept_any, bt0, bt1, bc0, bc1)`` using HVX
                     ``Vuw_vcl0_Vuw``: whether the KV block has any kept key, its active
                     32-key column-tile span ``[bt0, bt1)``, and its active 64-key chunk
-                    span ``[bc0, bc1)``.
-
-                    Results pass through per-worker ``span_tmp`` so ``StmtSimplify`` does
-                    not substitute ``R_vextract_VR(acc, ...)`` back into downstream loops
-                    or outlined ``prepare_mask`` helpers (which must stay scalar-only)."""
+                    span ``[bc0, bc1)``."""
                     flags_buf = tile_flags[t % tf_stages]
                     n_flag_vecs = (2 * mct + 31) // 32
                     acc = None
@@ -865,11 +862,10 @@ def make_kernel(
                     c_hi0 = hi.let(hxl.hvx.R_vextract_VR(clz_hi, 0), name="c_hi0")
                     c_lo0 = hi.let(hxl.hvx.R_vextract_VR(clz_lo, 0), name="c_lo0")
                     zero_i = IntImm("int32", 0)
-                    one_i = IntImm("int32", 1)
                     if ct <= 32:
                         kept_any = c_hi0 < 32
-                        bt0 = prim.if_then_else(kept_any, 31 - c_lo0, zero_i)
-                        bt1 = prim.if_then_else(kept_any, 32 - c_hi0, zero_i)
+                        bt0 = hi.let(31 - c_lo0, name="bt0")
+                        bt1 = hi.let(32 - c_hi0, name="bt1")
                     else:
                         c_hi1 = hi.let(hxl.hvx.R_vextract_VR(clz_hi, 4), name="c_hi1")
                         c_lo1 = hi.let(hxl.hvx.R_vextract_VR(clz_lo, 4), name="c_lo1")
@@ -878,82 +874,16 @@ def make_kernel(
                         kept_any = (c_hi0 + c_hi1) < 64
                         bhi_t0 = prim.if_then_else(bhi_nz, 63 - c_lo1, zero_i)
                         blo_t1 = prim.if_then_else(blo_nz, 32 - c_hi0, zero_i)
-                        bt0 = prim.if_then_else(blo_nz, 31 - c_lo0, bhi_t0)
-                        bt1 = prim.if_then_else(bhi_nz, 64 - c_hi1, blo_t1)
-                    span_tmp.store(0, prim.if_then_else(kept_any, one_i, zero_i))
-                    span_tmp.store(1, bt0)
-                    span_tmp.store(2, bt1)
-                    kept_s = hi.let(span_tmp.load(0), name="kept")
-                    bt0_s = hi.let(span_tmp.load(1), name="bt0")
-                    bt1_s = hi.let(span_tmp.load(2), name="bt1")
-                    bc1_v = prim.if_then_else(kept_s != 0, ((bt1_s - 1) >> 1) + 1, zero_i)
-                    span_tmp.store(3, bt0_s >> 1)
-                    span_tmp.store(4, bc1_v)
-                    bc0_s = hi.let(span_tmp.load(3), name="bc0")
-                    bc1_s = hi.let(span_tmp.load(4), name="bc1")
-                    return kept_s != 0, bt0_s, bt1_s, bc0_s, bc1_s
+                        bt0 = hi.let(prim.if_then_else(blo_nz, 31 - c_lo0, bhi_t0), name="bt0")
+                        bt1 = hi.let(prim.if_then_else(bhi_nz, 64 - c_hi1, blo_t1), name="bt1")
+                    return kept_any, bt0, bt1, bt0 >> 1, ((bt1 - 1) >> 1) + 1
 
-                def prepare_mask(mask_rows, c_begin, c_end):
-                    """Prepare active mask chunks ``[c_begin, c_end)`` in place so Pass 1 of
-                    ``softmax_streamed`` only adds them.  Parallel over query positions so each
-                    position has one owning worker for any ``G`` (including ``G = 6``)."""
-                    n_ch = hi.let(c_end - c_begin, name="prep_ch")
-                    with hxl.parallel(npos, annotations={"codegen_c.outline": True}) as pos_:
-                        with hxl.serial(n_ch, unroll=False) as k_ch:
-                            h = hi.let(c_begin + k_ch, name="h")
-                            m = hi.let(mask_rows.vload(pos_, 64 * h))
-                            mask_rows.vstore(pos_, 64 * h, ready_to_add(m))
-
-                def transpose_k(t, ins, outs):  # the team: mask scan, active K^T tiles & mask prep
-                    if not block_skip:
-                        hi.tiles_from_rows(
-                            k_tiles[t % 2], k_rows(t, ins), ct, dkt, transpose=True, parallel=True
-                        )
-                        if skip:
-                            scan_mask(t, ins[2])
-                        return
-                    scan_mask(t, ins[2])
-                    hxl.barrier()
-                    kept_any, bt0, bt1, bc0, bc1 = reduce_block_flags(t)
-                    slot = t % 4
-                    with hxl.leader():
-                        with hxl.if_(kept_any):
-                            with hxl.then_():
-                                block_state.store(slot, 1)
-                                block_state.store(8 + slot, bt0)
-                                block_state.store(12 + slot, bt1)
-                                block_state.store(16 + slot, bc0)
-                                block_state.store(20 + slot, bc1)
-                            with hxl.else_():
-                                block_state.store(slot, 0)
-                    if cache_span:
-                        with hxl.if_(group_idx == 0):
-                            with hxl.then_():
-                                with hxl.if_(kept_any):
-                                    with hxl.then_():
-                                        if valid is None:
-                                            kb_idx = hi.let(first + t, name="kb_idx")
-                                            with hxl.if_(kb_idx < span_first.load(0)):
-                                                with hxl.then_():
-                                                    span_first.store(0, kb_idx)
-                                            with hxl.if_(kb_idx + 1 > span_last.load(0)):
-                                                with hxl.then_():
-                                                    span_last.store(0, kb_idx + 1)
-                                        else:
-                                            span_tail.store(0, 1)
-                    with hxl.if_(kept_any):
-                        with hxl.then_():
-                            hi.tiles_from_rows(
-                                k_tiles[t % 2],
-                                k_rows(t, ins),
-                                bt1 - bt0,
-                                dkt,
-                                row_offset=bt0,
-                                transpose=True,
-                                parallel=True,
-                            )
-                            if prepare:
-                                prepare_mask(ins[2], bc0, bc1)
+                def transpose_k(t, ins, outs):  # the team: K^T tiles, and mask scan if skipping
+                    hi.tiles_from_rows(
+                        k_tiles[t % 2], k_rows(t, ins), ct, dkt, transpose=True, parallel=True
+                    )
+                    if skip:
+                        scan_mask(t, ins[2])
 
                 def scan_mask(t, mask_rows):
                     """For each row tile ``r`` of the block, which 32-key column tiles hold a key
@@ -965,10 +895,9 @@ def make_kernel(
                     Uses a non-unrolled loop over 4-chunk strips (``SCAN_CHUNKS = 4``, 8 column
                     tiles / 256 keys per pass) when ``valid is None`` and ``ct % 8 == 0``, or a
                     1-chunk loop otherwise, keeping peak HVX registers well under 32 with zero
-                    stack spills.  Pure read-only when ``block_skip`` (``prepare_mask`` runs
-                    separately over active chunks only)."""
+                    stack spills.  When ``prepare`` (``TILE % group == 0``), writes each mask
+                    chunk back ready to add in the same pass."""
                     flags_out = tile_flags[t % tf_stages]
-                    inline_prep = prepare and not block_skip
                     with hxl.parallel(mt, annotations={"codegen_c.outline": True}) as r:
                         lowest = hi.splat_f16(LOWEST_F16)
                         p0 = hi.let(TILE * r // group, name="p0")
@@ -989,8 +918,7 @@ def make_kernel(
                                 with hxl.serial(p0, p1 + 1, unroll=False) as pos_:
                                     for k in range(SCAN_CHUNKS):
                                         m = mask_rows.vload(pos_, 64 * (SCAN_CHUNKS * g + k))
-                                        if inline_prep:
-                                            m = hi.let(m)
+                                        if prepare:
                                             mask_rows.vstore(
                                                 pos_, 64 * (SCAN_CHUNKS * g + k), ready_to_add(m)
                                             )
@@ -1058,8 +986,7 @@ def make_kernel(
                                 acc1.vstore(0, lowest)
                                 with hxl.serial(p0, p1 + 1, unroll=False) as pos_:
                                     m = mask_rows.vload(pos_, 64 * h)
-                                    if inline_prep:
-                                        m = hi.let(m)
+                                    if prepare:
                                         mask_rows.vstore(pos_, 64 * h, ready_to_add(m))
                                     acc1.vstore(0, hxl.hvx.Vhf_vmax_VhfVhf(acc1.vload(0), m))
                                 vec = acc1.vload(0)
@@ -1116,7 +1043,7 @@ def make_kernel(
                     ``2 h + 1``: each key's mask for row ``2 p`` then for row ``2 p + 1``.
 
                     One mask row when they share it: ``vshuffe`` / ``vshuffo`` of the row
-                    with its halves interleaved (``prepare_mask`` stored it so when it prepares
+                    with its halves interleaved (``scan_mask`` stored it so when it prepares
                     the mask) copy each key to both lanes.  Two rows: ``vshuff``."""
                     if shared:
                         m = mask_rows.vload(pos[0], 64 * h)
@@ -1144,11 +1071,33 @@ def make_kernel(
                         dkt,
                     )
                     if block_skip:
-                        with hxl.if_(block_state.load(t % 4) != 0):
+                        kept_any, bt0, bt1, bc0, bc1 = reduce_block_flags(t)
+                        slot = t % 4
+                        with hxl.if_(kept_any):
                             with hxl.then_():
+                                block_state.store(slot, 1)
+                                block_state.store(8 + slot, bt0)
+                                block_state.store(12 + slot, bt1)
+                                block_state.store(16 + slot, bc0)
+                                block_state.store(20 + slot, bc1)
+                                if cache_span:
+                                    with hxl.if_(group_idx == 0):
+                                        with hxl.then_():
+                                            if valid is None:
+                                                kb_idx = hi.let(first + t, name="kb_idx")
+                                                with hxl.if_(kb_idx < block_state.load(24)):
+                                                    with hxl.then_():
+                                                        block_state.store(24, kb_idx)
+                                                with hxl.if_(kb_idx + 1 > block_state.load(25)):
+                                                    with hxl.then_():
+                                                        block_state.store(25, kb_idx + 1)
+                                            else:
+                                                block_state.store(26, 1)
                                 hxl.hexagon.hmx_push_masked(
                                     *args, tile_flags[t % tf_stages].ptr(0), hmx.SKIP_COLUMNS
                                 )
+                            with hxl.else_():
+                                block_state.store(slot, 0)
                         return
                     if skip:  # no S for the blocks the mask covers whole
                         flags = tile_flags[t % tf_stages].ptr(0)
@@ -1717,9 +1666,9 @@ def make_kernel(
             if cache_span:
 
                 def store_packed_span(qb_idx):
-                    sf = hi.let(hxl.cast(span_first.load(0), "uint32"), name="sf")
-                    sl = hi.let(hxl.cast(span_last.load(0), "uint32"), name="sl")
-                    st = hi.let(hxl.cast(span_tail.load(0), "uint32"), name="st")
+                    sf = hi.let(hxl.cast(block_state.load(24), "uint32"), name="sf")
+                    sl = hi.let(hxl.cast(block_state.load(25), "uint32"), name="sl")
+                    st = hi.let(hxl.cast(block_state.load(26), "uint32"), name="st")
                     kb_span.store(
                         qb_idx,
                         hxl.cast(0x20000000, "uint32")
@@ -1738,12 +1687,8 @@ def make_kernel(
                     )
                 else:
                     do_tail_v.store(0, 1 if kv_tail else 0)
-                with hxl.if_(group_idx == 0):
+                with hxl.if_(group_idx != 0):
                     with hxl.then_():
-                        span_first.store(0, n_blocks)
-                        span_last.store(0, 0)
-                        span_tail.store(0, 0)
-                    with hxl.else_():
                         with hxl.if_(qb < MAX_SPAN_QBLOCKS):
                             with hxl.then_():
                                 ent = hi.let(kb_span.load(qb), name="ent")
