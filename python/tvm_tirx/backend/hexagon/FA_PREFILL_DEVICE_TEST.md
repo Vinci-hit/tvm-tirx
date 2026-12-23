@@ -48,6 +48,36 @@ run. Measure only; do not change the kernel.
 
 为了排除第一种，**下面第 2 节改成用 `make_ggml_kernel`**，并且编完先打印核对。
 
+## 0.21 R16–R25 里程碑结项（SDK C 后端 + HMX 融合 O 累加 + 动态形状 + 因果跳块）
+
+Priority 1（`FLASH_ATTN_EXT` prefill）已在 **`bd7d30f15`（R25）** 上完成 SM8750 真机闭环，随机 mask 与真实 `4096×4096` 因果 mask 下全形状严格胜出 native HTP，并支持运行时动态 `nq` / `nkv` / `kv_head_rows` 与非对齐尾部（`nb=511`）。
+
+**R16 → R25 核心演进**
+
+- **R16（`ec60e5add`）**：新增 Hexagon C 代码生成后端（`codegen_c.py`，`backend="c"`），将 TIRx 降级为 C11 `Q6_*` HVX 内建函数并由高通 SDK `hexagon-clang` 编译（保留默认 `backend="llvm"` 不变），彻底绕开上游 LLVM 23 的 `V30` / `qf32` 溢出缺陷。
+- **R17（`fde428339`）**：新增 `tirx.hexagon.hmx_push_acc` / `hmx_push_acc_masked`，将 `O = diag(alpha) * O + P * V` 融合到 fp16 HMX 累加器中，消除 f32 `o_acc` 占用（VTCM 可容纳更大 `q_rows`：P1 `144→216`、P2/P3 `128→192`、P4 `48→71`）。
+- **R18（`2bbcc6052`）**：单步/流水与融合 O 路径定型，静态 4 形状加速比提升至 `1.11×–2.03×`。
+- **R19（`2b723536a`）**：`nq`、`nkv`、`kv_head_rows` 升级为运行时 `PrimVar`，3 个动态符号覆盖 P1–P4 及任意非对齐尾部（`nb=511` 验证通过）。
+- **R20–R23（`ce2695e3c` → `7019c1abe`）**：补齐整 KV 块全 mask 跳过（因果 mask P1 跃升至 `1.21×`）、修复 `codegen_c` 中 `scan_mask`/`softmax` 精准 `noinline` 分拆与常量内联，消除 R21 P4 栈溢出与 R22 `exp2` 栈重载，恢复 `12–13` 包/轮、0 栈重载。
+- **R24–R25（`335ea224f` → `bd7d30f15`）**：`scan_mask` 按 4-chunk 非展开彻底清零栈溢出（栈帧 `3,840 B → 8–32 B`，循环 `vmem(r29)=0`）；`reduce_block_flags` 改用 HVX `Vuw_vcl0_Vuw` 兼顾 LLVM 23 与 C 后端；通过现有 `block_state[24..26]` 实现 0 额外 barrier / 0 额外 VTCM 的跨 head `kb_span` 缓存，并恢复单屏障 Stage 0（就地 `PREPARE_MASK`）。
+
+**R25 SM8750 真机最终基线（`bd7d30f15`，`backend="c"`，`workers=6`，`-b HTP0`，3 轮中位数，ms）**
+
+主机门禁全过：`ruff` / ASF header、`test_codegen_c.py` 8/8、`test_machine_verifier.py` 5/5、`test_qf_spills.py` 7/7（0 qf spill）、lite `flash_attn` 14/14。反汇编：67 个 `noinline` helper，0 个 `HVX_Vector` 形参，最深调用链 `6,016–6,912 B`，`scan_mask` 与 `exp2` 循环均 `0` 次栈向量读写。真机 9/9 clean gate 全部 PASS（`bad_elements = 0`，含 P4 `nb=511` 动态尾部 `max_abs = 1.15e-3`）：
+
+| 场景 / 形状 | 动态内核布局 (`q_rows / m_tiles`, VTCM) | R25 TIRx (ms) | native (ms) | 加速比 (native/TIRx) |
+|---|---|---:|---:|---:|
+| 随机 P1 (`hsk=128, nh=8, G=4, 4096×4096`) | K1 `bc=1024` (`216/27`, 8,267,904 B) | **55.554** | 63.265 | **1.14×** |
+| 随机 P2 (`hsk=256, nh=4, G=6, 4096×512`) | K23 `bc=512` (`192/36`, 7,852,928 B) | **7.415** | 14.519 | **1.96×** |
+| 随机 P3 (`hsk=256, nh=4, G=6, 16384×512`) | K23 `bc=512`（与 P2 共用同一动态内核） | **26.328** | 54.460 | **2.07×** |
+| 随机 P4 (`hsk=64, nh=8, G=8, 4096×4096`) | K4 `bc=2048` (`71/18`, 8,388,480 B) | **88.157** | 107.114 | **1.22×** |
+| 随机 P4 (`bc=1024` 配方) | K4b `bc=1024` (`144/36`, 7,570,304 B) | **92.564** | 107.114 | **1.16×** |
+| 因果 P1 (`4096×4096` 下三角 mask) | K1 `bc=1024` | **35.921** | 45.329 | **1.26×** |
+| 因果 P4 (`4096×4096` 下三角 mask) | K4b `bc=1024` | **57.437** | 60.115 | **1.05×** |
+| 因果 P4 (`4096×4096` 下三角 mask) | K4 `bc=2048` | **58.709** | 60.115 | **1.02×** |
+
+Priority 1 结项，主线转入 Priority 2：`MUL_MAT`（见 [MUL_MAT_DEVICE_TEST.md](MUL_MAT_DEVICE_TEST.md)）。
+
 ## 0.20 R15：补齐 P1 最后 1.8% 差距（冲 4/4 默认预算严格胜出）
 
 R14 之后，P2（1.531×）、P3（1.560×）、P4（1.084×）均已严格快于 native，仅 P1 差 1.17 ms（64.508 vs 63.342 ms，且需要手动 `budget=7567488`）。本轮纯 Python 改动三处通用瓶颈（`bc=64` 路径不变）：

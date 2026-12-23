@@ -52,31 +52,35 @@ working on `backend/hexagon` MUST follow these rules.
      critical LLM ops below beat native HTP on SM8750 and support dynamic shapes.
    - Do **NOT** treat `test_perf_shapes.py` ("fits VTCM") as a performance milestone.
 3. **Focus exclusively on the two high-leverage LLM kernels first:**
-   - **Priority 1 — `FLASH_ATTN_EXT` (prefill & decode)**:
-     - Phase 1 (pure Python / DSL, immediate):
-       - Pack `m_run` / `l_run` / `alpha` to 4 B/row (32 rows per HVX vector) and compute `alpha`
-         and `1/l` once per 32-row tile instead of once per row (32x fewer `exp_f32` /
-         `inverse_f32` calls).
-       - Reclaim VTCM bloat: in-place `sp_tiles` (`stages=3` instead of separate `s_tiles(2)` +
-         `p_tiles(2)`), per-load early DMA release (`k` depth 2, `v`/`mask` depth 3), and batched
-         GQA `Q`/`Out` DMA pushes (`hi.copy_all`).
-       - Run on-device A/B ablation of `syncht` in `TVMBackendParallelBarrier` and
-         `tirx_hexagon_hmx_push` (originally added while chasing LLVM 23's `V30` bug).
-     - Phase 2 (HMX IR & algorithm):
-       - Expose composable HMX primitives (accumulator-preserving / fused `D*O + P*V` into fp16
-         `O` tiles, plus W8A8 int8 HMX) instead of a fixed matmul-only C loop.
-       - Add causal / `-inf` block and 32x32 tile skipping (2x speedup on real causal prefill).
-         HMX side done (`hmx_push_masked` + `scan_mask`, `SKIP_MASKED_TILES`); still open: the
-         softmax's column skipping (a branch around its column loops makes LLVM 23 spill exp2's
-         constants in Pass 2) and skipping whole KV blocks the mask covers.
-       - Switch GQA stacking to token-outer (`r = tq * G + g`) or share mask loads across the `G`
-         heads of a token, and add an analytical `(Br, Bc)` cost model.  Token-outer done
-         (`INTERLEAVE_HEADS`; with `G | 32` the scan prepares the mask once a position,
-         `PREPARE_MASK`); the cost model is open.
-   - **Priority 2 — HMX `MUL_MAT` (`f16`, `q4_0`, `q8_0`)**:
-     - Complete real-device correctness + perf closure for the repacked 576B/1088B `q4_0`/`q8_0`
-       kernels against native HTP across decode (`m = 1..8`) and prefill (`m = 512`), then close
-       any throughput gap before touching smaller ops.
+   - **Priority 1 — `FLASH_ATTN_EXT` prefill (CLOSED on SM8750 at `bd7d30f15`, R25)**:
+     - **SDK C codegen backend (`backend="c"`, `codegen_c.py`)**: lowers TIRx Hexagon kernels to
+       C11 (`Q6_*` HVX intrinsics + `__restrict__` VTCM pointers + targeted `noinline` loop
+       helpers) compiled by Qualcomm's `hexagon-clang`, bypassing upstream LLVM 23's `V30` /
+       `qf32`-spill bugs while keeping `backend="llvm"` intact as default.
+     - **Dynamic shapes**: `nq`, `nkv`, and `kv_head_rows` are runtime `PrimVar` arguments (3
+       dynamic kernels cover P1–P4 plus arbitrary prompt/KV lengths and unaligned tails such as
+       `nb=511`).
+     - **Algorithm & HMX/HVX pipeline**: packed 32-row state, in-place `sp_tiles`, 64-bit bitmask
+       `tile_flags` packed in HVX (`Vuw_vcl0_Vuw`), fused fp16 HMX `O = diag(alpha)*O + P*V`
+       (`hmx_push_acc_masked`), token-major GQA with inline `PREPARE_MASK`, block-level causal
+       skipping + cross-head `kb_span` cache in shared VTCM, and zero-spill `scan_mask` & `exp2`
+       loops (12–14 packets/iter, deepest worker stack chain 6.0–6.9 KB).
+     - **Verified SM8750 results (`workers=6`, `-b HTP0`, 9/9 clean gates `bad_elements=0`)**:
+       - Random mask (vs native): P1 `55.554 ms` (**1.14×**), P2 `7.415 ms` (**1.96×**),
+         P3 `26.328 ms` (**2.07×**), P4 `bc=2048` `88.157 ms` (**1.22×**),
+         P4 `bc=1024` `92.564 ms` (**1.16×**).
+       - Real `4096×4096` causal mask (vs native): P1 `35.921 ms` (**1.26×**),
+         P4 `bc=1024` `57.437 ms` (**1.05×**), P4 `bc=2048` `58.709 ms` (**1.02×**).
+     - Further FA prefill tuning is paused unless a new workload demands it; FA decode remains
+       deferred behind `MUL_MAT`.
+   - **Priority 2 — HMX `MUL_MAT` (`f16`, `q4_0`, `q8_0`) (ACTIVE)**:
+     - Step 1: Complete real-device SM8750 baseline via `backend="c"` for the repacked
+       576B/1088B `q4_0`/`q8_0` and `f16` kernels (`m=4096, k=14336`, `n=1, 8, 512`) with
+       clean/poison/fallback proof against native HTP `MM_SELECT=3` (W8A8/HVX) and `MM_SELECT=2`
+       (fp16 HMX) (see `MUL_MAT_DEVICE_TEST.md`).
+     - Step 2: Add runtime dynamic `m` (token count), close `f16` & `MM_SELECT=2` fp16 HMX gaps,
+       add decode HVX path (`m <= 4`) if HMX lags on GEMV, and implement W8A8 int8 HMX
+       (`q4_0`/`q8_0`) to beat native `MM_SELECT=3` before touching smaller ops.
 4. **Make dynamic shapes mandatory for production readiness.**
    - Before integrating additional ops into `llama.cpp`, make the primary axes (`nq`, `nkv` for
      FA; `m` for `MUL_MAT`) runtime `PrimVar` arguments with fixed VTCM tile sizes (`Br`, `Bc`,

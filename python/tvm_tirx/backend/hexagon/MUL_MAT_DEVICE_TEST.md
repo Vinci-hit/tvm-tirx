@@ -29,6 +29,14 @@ background stack after the run. Measure only; do not change the kernel.
 
 ---
 
+## 0.1 2026-12-23 更新：改用 SDK C 后端（`backend="c"`）做 SM8750 基线实测
+
+Priority 1（`FLASH_ATTN_EXT` prefill）已在 `bd7d30f15`（R25）结项，现在启动 Priority 2（`MUL_MAT`）。
+
+- **编译后端切换为 `backend="c"`**：`matmul.make_hmx_kernel` 已通过 `test_codegen_c.py` 全部 3 种权重类型（`f16`/`q4_0`/`q8_0`）及 SDK `hexagon-clang` 编译测试。本轮直接用 `linker.export_objects(mm_kernels, out_dir, target="qcom/sm8750", backend="c")` 将 9 个静态内核一次导出为单个 `.o`（无需 LLVM 23、无需逐内核核对 SHA-256 哈希，只需确认导出成功、`nm` 包含全部 9 个 `__tvm_ffi_tirx_mm_*` 符号且链接无未解析 `tirx_` 符号）。
+- **验证门禁保持不变**：9 个形状必须先全部通过 **clean（对照 CPU） + 毒值（`-DTIRX_MM_POISON` 预期 FAIL） + 回退（`n=7` OK 且无命中打印）**，再对通过的形状测 3 轮中位数 perf（TIRx vs 原版 `MM_SELECT=3` 默认路径，以及 `q4_0`/`q8_0` 在 `n=8, 512` 下对比原版 `MM_SELECT=2` fp16 HMX 路径）。
+- **本轮只测基线、不改内核**：先核实 #24 的 576B/1088B `q4_0`/`q8_0` 重排格式与 `f16` `HTP_TENSOR_TILED` 在真机上的正确性，并摸清各档位（`n=1, 8, 512`）相对 `MM_SELECT=3` 和 `MM_SELECT=2` 的精确差距，作为下一轮动态 `m` / decode HVX / W8A8 int8 HMX 的优化依据。
+
 ## 0. 为什么要这一轮（2026-12-21）
 
 - 12 月 15 日那组 MUL_MAT 数（Q4_0 prefill 1.002×、decode 1.012×）**作废**。同一天 FA 也是 0.998×，后来 TIRx 的 FA 真跑起来是原版的 2–5 倍慢。几个比值全挤在 1.00 附近，最可能是形状门没匹配上，回退到了原版。所以这一轮每个形状都要先证明走的是 TIRx，再谈性能。
