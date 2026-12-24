@@ -478,6 +478,10 @@ void CodeGenLLVM::Optimize() {
   pto.LoopVectorization = enable_vectorization;
   pto.SLPVectorization = enable_vectorization;
   llvm::PassInstrumentationCallbacks pic;
+  auto should_run = [this](llvm::StringRef pass_id, const auto&) {
+    return !this->ShouldSkipOptionalPass(pass_id);
+  };
+  pic.registerShouldRunOptionalPassCallback(should_run);
   llvm::PassBuilder builder(tm, pto, std::nullopt, &pic);
 
   llvm::LoopAnalysisManager lam;

@@ -3026,3 +3026,127 @@ def test_shared_stream_per_load_early_release_checks_arguments():
                 depth=2,
                 shared=False,
             )
+
+
+def test_kernel_rejects_loop_local_binding_used_after_serial():
+    """Out-of-scope bindings from an inner ``hxl.serial`` fail at trace time."""
+    for check_ir in (True, False):
+        with pytest.raises(ValueError, match=r"ill-formed TIR.*hxl\.local"):
+
+            @hxl.kernel(check_ir=check_ir)
+            def leaked(X: hxl.Tensor((128,), F32), Y: hxl.Tensor((128,), F32)):
+                hxl.device_entry(workers=1)
+                x = hxl.vtcm((128,), F32)
+                y = hxl.vtcm((128,), F32)
+                hi.copy(hxl.rows(x), hxl.rows(X))
+                with hxl.serial(3) as rr:
+                    r = rr + 1
+                    with hxl.serial(r) as j:
+                        acc = hi.add_f32(x.vload(j * 32), hi.splat_f32(1.0))
+                    y.vstore(r * 32, acc)
+                hi.copy(hxl.rows(Y), hxl.rows(y))
+
+    @hxl.kernel()
+    def carried_in_local(X: hxl.Tensor((128,), F32), Y: hxl.Tensor((128,), F32)):
+        hxl.device_entry(workers=1)
+        x = hxl.vtcm((128,), F32)
+        y = hxl.vtcm((128,), F32)
+        acc = hxl.local((32,), F32, name="acc")
+        hi.copy(hxl.rows(x), hxl.rows(X))
+        y.vstore(0, hi.splat_f32(0.0))
+        with hxl.serial(3) as rr:
+            r = rr + 1
+            acc.vstore(0, hi.splat_f32(0.0))
+            with hxl.serial(r) as j:
+                acc.vstore(0, hi.add_f32(acc.vload(0), x.vload(j * 32)))
+            y.vstore(r * 32, acc.vload(0))
+        hi.copy(hxl.rows(Y), hxl.rows(y))
+
+    x_in = np.arange(128, dtype=np.float32).reshape(4, 32)
+    want = np.zeros_like(x_in)
+    for r in range(1, 4):
+        want[r] = x_in[:r].sum(axis=0)
+    report = carried_in_local.check(
+        {"X": x_in.ravel(), "Y": np.zeros(128, dtype=np.float32)},
+        {"Y": want.ravel()},
+        rtol=0,
+        atol=1e-5,
+    )
+    assert report.verdict == "clean", report.format()
+
+
+@pytest.mark.parametrize("via_rows_helper", [False, True])
+def test_rows_custom_pitch_offsets_nonzero_r0(via_rows_helper):
+    """Custom-pitch ``hxl.Rows`` / ``hxl.rows(..., pitch=)`` addresses ``r0 * pitch + c0``."""
+
+    @hxl.kernel()
+    def copy_pitched(
+        X: hxl.Tensor((128, 515), F16),
+        O: hxl.Tensor((128, 128), F16),
+        c0: I32,
+        n_t: I32,
+    ):
+        hxl.device_entry(workers=1)
+        xr = hxl.vtcm((64, 64), F16, stages=2, name="xr")
+        yt = hxl.vtcm((64, 64), F16, stages=2, name="yt")
+        x_nt = n_t + 3
+        nblk = n_t // 64
+
+        def load_src(b):
+            if via_rows_helper:
+                return hxl.rows(X, c0, 64, cols=(b * 64, 64), pitch=x_nt)
+            return hxl.Rows(X, (), c0, 64, b * 64, 64, x_nt, 1)
+
+        def store_dst(b):
+            return hxl.rows(O, b * 64, 64, cols=(c0, 64))
+
+        def compute(_b, ins, outs):
+            with hxl.serial(64) as i:
+                outs[0].vstore(i, 0, ins[0].vload(i, 0))
+
+        hxl.stream(nblk, loads=[(xr, load_src)], stores=[(yt, store_dst)], compute=compute)
+
+    rng = np.random.default_rng(7)
+    n_t = 128
+    x_nt = n_t + 3  # 131 != declared 515
+    logical = rng.standard_normal((128, x_nt)).astype(np.float16)
+    flat = np.zeros(128 * 515, dtype=np.float16)
+    flat[: 128 * x_nt] = logical.ravel()
+    x_buf = flat.reshape(128, 515)
+    for c0 in (0, 64):
+        res = copy_pitched.run(
+            {"X": x_buf, "O": np.zeros((128, 128), dtype=np.float16), "c0": c0, "n_t": n_t},
+            check_fill=False,
+        )
+        assert res.report.verdict == "clean", res.report.format()
+        out = res.outputs["O"]
+        for b in range(2):
+            np.testing.assert_array_equal(
+                out[b * 64 : (b + 1) * 64, c0 : c0 + 64],
+                logical[c0 : c0 + 64, b * 64 : (b + 1) * 64],
+            )
+
+
+def test_rows_custom_pitch_take_advances_by_pitch():
+    """``Rows.take()`` on a custom-pitch view steps by ``pitch``, not ``shape[-1]``."""
+
+    @hxl.kernel()
+    def copy_second_row(X: hxl.Tensor((4, 32), F32), Y: hxl.Tensor((1, 64), F32)):
+        hxl.device_entry(workers=1)
+        src = hxl.vtcm((4, 32), F32, name="src")
+        dst = hxl.vtcm((1, 64), F32, name="dst")
+        hi.copy(hxl.rows(src, 0, 4), hxl.rows(X, 0, 4))
+        # View src as 2 rows of 64 elements (pitch=64 != shape[-1]=32); take row 1.
+        wide = hxl.Rows(src.tensor, (), 0, 2, 0, 64, 64)
+        hi.copy(hxl.rows(dst, 0, 1), wide.take(1, 1))
+        hi.copy(hxl.rows(Y, 0, 1), hxl.rows(dst, 0, 1))
+
+    x = np.arange(4 * 32, dtype=np.float32).reshape(4, 32)
+    want = x[2:4].reshape(1, 64)
+    report = copy_second_row.check(
+        {"X": x, "Y": np.zeros((1, 64), dtype=np.float32)},
+        {"Y": want},
+        rtol=0,
+        atol=0,
+    )
+    assert report.verdict == "clean", report.format()

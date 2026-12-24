@@ -498,21 +498,32 @@ class Rows:
         return ((self.n - 1) * self.pitch + self.width) * _itemsize(self.dtype) - 1
 
     @property
+    def _row_stride(self):
+        """Elements between adjacent rows of the underlying 2-D layout."""
+        return self.pitch if self.step == 1 else self.pitch // self.step
+
+    @property
     def extent_bytes(self) -> int:
         """Bytes of the tensor's last two axes: no view of them spans more."""
         shape = _shape_of(self.tensor)
         count = shape[-2] if len(shape) > 1 else 1
-        return count * (self.pitch // self.step) * _itemsize(self.dtype)
+        return count * self._row_stride * _itemsize(self.dtype)
 
     @property
     def scope(self) -> str:
         return str(self.tensor.ty.scope)
 
     def ptr(self):
-        rank = len(_shape_of(self.tensor))
-        if rank == 1:
-            return T.address_of(self.tensor[self.r0 * (self.pitch // self.step) + self.c0])
-        return T.address_of(self.tensor[(*self.lead, self.r0, self.c0)])
+        shape = _shape_of(self.tensor)
+        row_stride = self._row_stride
+        if len(shape) == 1:
+            elem = self.c0 if _const(self.r0) == 0 else self.r0 * row_stride + self.c0
+            return T.address_of(self.tensor[elem])
+        if _same_size(row_stride, shape[-1]) or (_const(self.r0) == 0 and _const(self.c0) == 0):
+            return T.address_of(self.tensor[(*self.lead, self.r0, self.c0)])
+        elem = self.c0 if _const(self.r0) == 0 else self.r0 * row_stride + self.c0
+        cols = shape[-1]
+        return T.address_of(self.tensor[(*self.lead, elem // cols, elem % cols)])
 
     def take(self, first, n, cols=None) -> Rows:
         """Rows ``first .. first + n - 1`` of this view, and ``cols=(c0, width)`` of each.
@@ -535,7 +546,7 @@ class Rows:
         return replace(self, r0=self.r0 + first * self.step, n=n, c0=self.c0 + c0, width=width)
 
 
-def rows(t, r0=0, n=1, *, cols=None, step=1):
+def rows(t, r0=0, n=1, *, cols=None, step=1, pitch=None):
     """``n`` rows starting at row ``r0`` of tensor or VTCM view ``t``.
 
     ``t`` is seen as a matrix over its last two axes.  A 1-D tensor, or a view
@@ -543,6 +554,8 @@ def rows(t, r0=0, n=1, *, cols=None, step=1):
     ``cols=(c0, width)`` takes a column range of each row instead of all of it.
     ``step`` takes rows ``r0, r0 + step, r0 + 2 * step, ...``: one of ``step``
     interleaved groups of rows (a DMA descriptor's row pitch is ``step`` rows).
+    ``pitch`` overrides the element distance between adjacent rows (for a DDR
+    tensor whose runtime row stride differs from its declared last dimension).
     """
     if not isinstance(step, int) or step < 1:
         raise ValueError(f"step={step!r} must be a positive int")
@@ -551,30 +564,31 @@ def rows(t, r0=0, n=1, *, cols=None, step=1):
     else:
         tensor, lead, left = t, (), len(_shape_of(t))
     shape = _shape_of(tensor)
-    pitch = shape[-1]
-    if isinstance(t, VBuf) and not isinstance(pitch, int):
+    row_pitch = shape[-1] if pitch is None else pitch
+    if isinstance(t, VBuf) and pitch is None and not isinstance(row_pitch, int):
         raise TypeError("rows() needs a static row length on VTCM views")
-    data = t.width if isinstance(t, VBuf) and t.width is not None else pitch
+    data = t.width if isinstance(t, VBuf) and pitch is None and t.width is not None else row_pitch
     if left == 1:
         if lead:  # the row index is the last fixed index
             lead, r0 = lead[:-1], lead[-1]
-        elif _const(r0) != 0:
+        elif _const(r0) != 0 and pitch is None:
             raise ValueError("a 1-D tensor is one row; r0 must be 0")
     elif left != 2:
         raise ValueError(f"rows() needs a 2-D view; this one has {left} axes left")
     c0, width = (0, data) if cols is None else cols
-    if _const(width) is not None and isinstance(pitch, int):
+    if _const(width) is not None and isinstance(row_pitch, int):
         width = _const(width)
-        if not 0 < width <= pitch:
-            raise ValueError(f"a row view takes 1..{pitch} elements of a row, got {width}")
+        if not 0 < width <= row_pitch:
+            raise ValueError(f"a row view takes 1..{row_pitch} elements of a row, got {width}")
         first = _const(c0)
-        if first is not None and not 0 <= first <= pitch - width:
+        if first is not None and not 0 <= first <= row_pitch - width:
             raise ValueError(
-                f"columns {first}..{first + width - 1} are not inside a row of {pitch}"
+                f"columns {first}..{first + width - 1} are not inside a row of {row_pitch}"
             )
-    if step > 1 and left == 1:
+    if step > 1 and left == 1 and pitch is None:
         raise ValueError("a single row has no other rows to step to")
-    return Rows(tensor, lead, r0, n, c0, width, pitch * step, step)
+    stride = row_pitch if step == 1 else row_pitch * step
+    return Rows(tensor, lead, r0, n, c0, width, stride, step)
 
 
 #: The UDMA descriptor's row count field is 16 bits (llama.cpp dma_queue).

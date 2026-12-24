@@ -44,6 +44,7 @@
 #include <tvm/codegen/codegen.h>
 #include <tvm/ffi/extra/module.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/analysis.h>
 #include <tvm/ir/function.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/runtime/memory_scope.h>
@@ -51,6 +52,7 @@
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -90,6 +92,7 @@ class CodeGenHexagon final : public CodeGenCPU {
   using CodeGenCPU::Dispatch_;
   llvm::Value* Dispatch_(const TensorLoadObj* op) override;
   void Dispatch_(const BindObj* op) override;
+  void Dispatch_(const RegionStmtObj* op) override;
   void AddFunction(const GlobalVar& gvar, const Function& f) override;
   llvm::Value* CreateIntrinsic(const CallObj* op) override;
 
@@ -110,6 +113,7 @@ class CodeGenHexagon final : public CodeGenCPU {
 
  protected:
   void CreatePrintf(const std::string& format, llvm::ArrayRef<llvm::Value*> format_args) final;
+  bool ShouldSkipOptionalPass(llvm::StringRef pass_id) const override;
 
  private:
   TypedPointer CreateBufferPtr(llvm::Value* buffer_ptr, Type buffer_element_type,
@@ -254,6 +258,34 @@ void CodeGenHexagon::Dispatch_(const BindObj* op) {
     return AllocVtcmTensor(op, call);
   }
   CodeGenCPU::Dispatch_(op);
+}
+
+void CodeGenHexagon::Dispatch_(const RegionStmtObj* op) {
+  if (op->op.same_as(tirx::compute_scope_op())) {
+    // Do not outline a compute_scope that captures HVX vector values by value:
+    // LLVM's Hexagon VLIW packetizer can bundle a caller-side vector argument
+    // load (`vmemu`) into the same packet as `call *_compute_`, causing stale
+    // V-register reads on device.
+    for (const Var& v : tvm::UndefinedVars(op->body, {})) {
+      auto prim_ty = v->ty.as<PrimType>();
+      if (prim_ty && prim_ty.value().IsFixedLengthVector()) {
+        EmitDebugLocation(op);
+        this->Dispatch(op->body);
+        return;
+      }
+    }
+  }
+  CodeGenCPU::Dispatch_(op);
+}
+
+bool CodeGenHexagon::ShouldSkipOptionalPass(llvm::StringRef pass_id) const {
+  // ArgumentPromotionPass hoists unconditional HVX vector loads out of internal
+  // noinline helpers (such as `*_compute_` from tirx.compute_scope) and passes
+  // `<32 x i32>` HVX vectors by value via fastcc. On Hexagon (LLVM 23),
+  // HexagonVLIWPacketizer can bundle a caller-side `v1 = vmemu(...)` load into
+  // the same VLIW packet as `call *_compute_`, causing silent miscomputation on
+  // device. Keep pointer parameters in place so vector loads stay in the callee.
+  return pass_id.contains("ArgumentPromotionPass");
 }
 
 llvm::Value* CodeGenHexagon::VtcmBase() {

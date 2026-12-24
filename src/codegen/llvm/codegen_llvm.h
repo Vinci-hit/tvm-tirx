@@ -388,6 +388,8 @@ class CodeGenLLVM : public tvm::ExprFunctor<llvm::Value*(const Expr&)>,
   virtual void AddStartupFunction() {}
   // apply optimization on the module.
   virtual void Optimize();
+  // Return true to skip an optional LLVM optimization pass by name (New Pass Manager).
+  virtual bool ShouldSkipOptionalPass(llvm::StringRef pass_id) const { return false; }
   // Get the maximim storage align bits of buffer pointer given storage scope.
   virtual int NativeVectorBits(const runtime::MemoryScope& storage_scope) const;
   // Get correct address space depending on the backend

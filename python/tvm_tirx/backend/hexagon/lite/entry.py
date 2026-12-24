@@ -258,12 +258,21 @@ def _declare_param(name, annotation):
     return I.arg_(name, annotation)
 
 
-def kernel(*, target: str = DEFAULT_TARGET, check_ir: bool = True, operands: dict | None = None):
+def kernel(
+    *,
+    target: str = DEFAULT_TARGET,
+    check_ir: bool = True,
+    check_well_formed: bool = True,
+    operands: dict | None = None,
+):
     """Trace a function with one ``hxl.device_entry`` into a Hexagon kernel.
 
     Parameter annotations are the ABI: ``hxl.Tensor((rows, cols), "float32")``
     for DDR tensors, a dtype string for scalars.  ``check_ir`` runs the
     hexagon-lite IR contract (:mod:`.contract`) on the traced function.
+    ``check_well_formed`` checks TIRx scoping and SSA well-formedness on the
+    traced function, catching loop- or branch-local bindings referenced after
+    their ``hxl.serial`` / ``hxl.if_`` / ``hxl.while_`` block.
 
     ``operands`` gives the ABI as a dict instead, name to annotation in ABI
     order, for a kernel whose operands depend on how it is made (an optional
@@ -328,6 +337,16 @@ def kernel(*, target: str = DEFAULT_TARGET, check_ir: bool = True, operands: dic
                 f"per worker); {target} has {session.vtcm_capacity}; largest: {largest}",
                 session,
             )
+        if check_well_formed:
+            try:
+                tvm_tirx.tirx.analysis.check_well_formed(func)
+            except Exception as err:  # pylint: disable=broad-except
+                raise ValueError(
+                    f"hexagon-lite kernel {fn.__name__!r} produced ill-formed TIR "
+                    "(values bound inside hxl.serial / hxl.if_ / hxl.while_ cannot be "
+                    "used after the block; store loop-carried values in hxl.local):\n"
+                    f"{err}"
+                ) from err
         if check_ir:
             from .contract import check_contract  # pylint: disable=import-outside-toplevel
 
