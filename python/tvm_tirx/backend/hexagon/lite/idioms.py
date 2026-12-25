@@ -854,6 +854,290 @@ def hmx_matmul(out, act, wt, scales, n_row_tiles, n_col_tiles, n_dot_tiles):
     T.hexagon.hmx_pop()
 
 
+def w8a8_quantize_act_quad(
+    act: VBuf,
+    act_scales: VBuf,
+    x_buf: VBuf,
+    *,
+    tile_base,
+    rg,
+    g,
+    scale_row0,
+    x_row0,
+    kt_cnt: int,
+    valid_rows=4,
+):
+    """Quantize 4 f32 rows ``x_buf[x_row0 .. x_row0+3, 0 .. kt_cnt*32)`` to W8A8 u8 (zp=128).
+
+    Writes ``kt_cnt`` 128-byte row-quad vectors at ``act[tile_base + k, rg * 128]``
+    (row ``q`` in bytes ``32*q .. 32*q+31``) and stores the 4 per-row float32 scales
+    (``amax / 127.0``, as int32 bit patterns) at ``act_scales[g, scale_row0 + q]``.
+    When ``valid_rows < 4``, padding rows are filled with zero-point ``0x80`` and
+    scale ``0.0`` without reading past ``x_row0 + valid_rows - 1`` in ``x_buf``.
+    Matches llama.cpp's v79 ``quantize_act_superblock_quad_f32_to_u8_sm``.
+    """
+    static_valid = isinstance(valid_rows, int)
+    vmax = [local((32,), "int32", name=f"amax{q}") for q in range(4)]
+    for q in range(4):
+        vmax[q].vstore(0, H.V_vzero())
+    with T.serial(kt_cnt) as k:
+        col = k * F32_LANES
+        for q in range(4):
+            if static_valid:
+                if q < valid_rows:
+                    vx = x_buf.vload(x_row0 + q, col)
+                    vmax[q].vstore(0, H.Vsf_vmax_VsfVsf(vmax[q].vload(0), abs_f32(vx)))
+            elif q == 0:
+                vx = x_buf.vload(x_row0, col)
+                vmax[0].vstore(0, H.Vsf_vmax_VsfVsf(vmax[0].vload(0), abs_f32(vx)))
+            else:
+                with T.if_(q < valid_rows):
+                    with T.then_():
+                        vx = x_buf.vload(x_row0 + q, col)
+                        vmax[q].vstore(0, H.Vsf_vmax_VsfVsf(vmax[q].vload(0), abs_f32(vx)))
+    v_inv127 = splat_f32(1.0 / 127.0)
+    v_127 = splat_f32(127.0)
+    v_eps = splat_f32(1e-30)
+    v_128p5 = H.V_vsplat_R(f32_bits(128.5))
+    v_min_u8 = H.Vh_vsplat_R(1)
+    v_max_u8 = H.Vh_vsplat_R(255)
+    v_inv = []
+    for q in range(4):
+        if static_valid and q >= valid_rows:
+            act_scales.store(g, scale_row0 + q, IntImm("int32", 0))
+            v_inv.append(None)
+        else:
+            am = reduce_max_f32(vmax[q].vload(0))
+            da = mul_f32(am, v_inv127)
+            act_scales.store(g, scale_row0 + q, let(H.R_vextract_VR(da, 0)))
+            inv_raw = mul_f32(inverse_f32(am), v_127)
+            v_inv.append(let(H.V_vmux_QVV(H.Q_vcmp_gt_VsfVsf(am, v_eps), inv_raw, H.V_vzero())))
+    y_locs = None if static_valid else [local((32,), "int32", name=f"yq{q}") for q in range(4)]
+    with T.serial(kt_cnt) as k:
+        col = k * F32_LANES
+        y = []
+        for q in range(4):
+            if static_valid and q >= valid_rows:
+                y.append(H.V_vsplat_R(128))
+            elif static_valid or q == 0:
+                qf = H.Vqf32_vmpy_VsfVsf(x_buf.vload(x_row0 + q, col), v_inv[q])
+                y.append(
+                    let(H.Vw_equals_Vsf(H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vsf(qf, v_128p5))))
+                )
+            else:
+                with T.if_(q < valid_rows):
+                    with T.then_():
+                        qf = H.Vqf32_vmpy_VsfVsf(x_buf.vload(x_row0 + q, col), v_inv[q])
+                        y_locs[q].vstore(
+                            0,
+                            H.Vw_equals_Vsf(H.Vsf_equals_Vqf32(H.Vqf32_vadd_Vqf32Vsf(qf, v_128p5))),
+                        )
+                    with T.else_():
+                        y_locs[q].vstore(0, H.V_vsplat_R(128))
+                y.append(y_locs[q].vload(0))
+        vh01 = let(H.Vh_vmin_VhVh(H.Vh_vmax_VhVh(H.Vh_vpacke_VwVw(y[1], y[0]), v_min_u8), v_max_u8))
+        vh23 = let(H.Vh_vmin_VhVh(H.Vh_vmax_VhVh(H.Vh_vpacke_VwVw(y[3], y[2]), v_min_u8), v_max_u8))
+        act.vstore(tile_base + k, rg * 128, H.Vb_vpacke_VhVh(vh23, vh01))
+
+
+def w8a8_rescale_weight_superblock(
+    w_dst: VBuf,
+    w_scales: VBuf,
+    w_bias: VBuf,
+    w_src: VBuf,
+    fmt: str,
+    *,
+    src_base,
+    dst_base,
+    dst_stride: int,
+    scale_idx,
+    bias_idx,
+    kt_cnt: int,
+):
+    """Rescale one ``(ct, g)`` superblock of ``kt_cnt`` tiled ``q4_0``/``q8_0`` weight tiles.
+
+    Writes ``kt_cnt`` 1024-byte signed int8 HMX weight tiles to
+    ``w_dst[dst_base + k * dst_stride]`` (``dst_stride=2`` for paired 64-col
+    interleaving, ``1`` for an unpaired column), the 32 effective float32 weight
+    scales to ``w_scales[scale_idx]``, and the 4-vector (512 B = 2 bias banks)
+    HMX shift/bias descriptor to ``w_bias[bias_idx + 0..3]``.
+    Matches llama.cpp's ``rescale_{q4_0,q8_0}_weight_superblock_impl``.
+    """
+    if fmt not in quant.FORMATS:
+        raise ValueError(f"unknown weight format {fmt!r}; expected one of {quant.FORMATS}")
+    scale_off = quant.SCALES_AT[fmt]
+    v_abs_mask = H.Vh_vsplat_R(0x7FFF)
+    v_max_loc = local((32,), "int32", name="max_sc")
+    v_max_loc.vstore(0, H.V_vzero())
+    with T.serial(kt_cnt) as k:
+        sc = H.V_vand_VV(w_src.vload(src_base + k, scale_off), v_abs_mask)
+        v_max_loc.vstore(0, H.Vhf_vmax_VhfVhf(v_max_loc.vload(0), sc))
+
+    v_one_f16 = splat_f16(1.0)
+    v_max_sf = let(
+        H.Vsf_equals_Vqf32(
+            H.V_lo_W(H.Wqf32_vmpy_VhfVhf(H.Vh_vshuff_Vh(v_max_loc.vload(0)), v_one_f16))
+        )
+    )
+    q_pos = H.Q_vcmp_gt_VsfVsf(v_max_sf, splat_f32(1e-30))
+    v_inv127_sf = let(
+        H.V_vmux_QVV(q_pos, mul_f32(inverse_f32(v_max_sf), splat_f32(127.0)), H.V_vzero())
+    )
+    v_inv127_qf = to_qf32(v_inv127_sf)
+
+    v_128p5 = H.V_vsplat_R(f32_bits(128.5))
+    v_zp_80 = H.Vb_vsplat_R(0x80)
+    v_ones_s8 = H.Vb_vsplat_R(1)
+    v_neg1_h = H.Vh_vsplat_R(-1)
+    vp_tie_adj = let(H.W_vcombine_VV(v_neg1_h, v_neg1_h))
+    mask_f0 = H.Vb_vsplat_R(0xF0) if fmt == "q4_0" else None
+    sign_88 = H.Vb_vsplat_R(0x88) if fmt == "q4_0" else None
+
+    v_sum_loc = local((32,), "int32", name="sum_w")
+    v_l1_loc = local((32,), "int32", name="l1_w")
+    v_sum_loc.vstore(0, H.V_vzero())
+    v_l1_loc.vstore(0, H.V_vzero())
+
+    with T.serial(kt_cnt) as k:
+        v_sc_qf = let(
+            H.V_lo_W(
+                H.Wqf32_vmpy_VhfVhf(H.Vh_vshuff_Vh(w_src.vload(src_base + k, scale_off)), v_one_f16)
+            )
+        )
+        v_m_u8 = let(
+            H.Vw_equals_Vsf(
+                H.Vsf_equals_Vqf32(
+                    H.Vqf32_vadd_Vqf32Vsf(H.Vqf32_vmpy_Vqf32Vqf32(v_sc_qf, v_inv127_qf), v_128p5)
+                )
+            )
+        )
+        v_m_h = H.Vh_vpacke_VwVw(v_m_u8, v_m_u8)
+        v_m_b4 = let(
+            H.V_vxor_VV(H.Vh_vshuff_Vh(H.Vb_vshuff_Vb(H.Vb_vpacke_VhVh(v_m_h, v_m_h))), v_zp_80)
+        )
+        dst_tile = dst_base + k * dst_stride if dst_stride != 1 else dst_base + k
+        v_sum = v_sum_loc.vload(0)
+        v_l1 = v_l1_loc.vload(0)
+        for i in range(4):
+            if fmt == "q4_0":
+                vq_s = let(H.V_vxor_VV(w_src.vload(src_base + k, 128 * i), sign_88))
+                v_q0 = let(H.V_vand_VV(H.Vh_vasl_VhR(vq_s, 4), mask_f0))
+                v_q1 = let(H.V_vand_VV(vq_s, mask_f0))
+            else:
+                v_q0 = w_src.vload(src_base + k, (2 * i + 0) * 128)
+                v_q1 = w_src.vload(src_base + k, (2 * i + 1) * 128)
+            vp_p01 = let(H.Wh_vmpy_VbVb(v_q0, v_m_b4))
+            vp_p23 = let(H.Wh_vmpyacc_WhVbVb(vp_tie_adj, v_q1, v_m_b4))
+            v_w0 = let(H.Vb_vasr_VhVhR_rnd_sat(H.V_hi_W(vp_p01), H.V_lo_W(vp_p01), 7))
+            v_w1 = let(H.Vb_vasr_VhVhR_rnd_sat(H.V_hi_W(vp_p23), H.V_lo_W(vp_p23), 7))
+            w_dst.vstore(dst_tile, (2 * i + 0) * 128, v_w0)
+            w_dst.vstore(dst_tile, (2 * i + 1) * 128, v_w1)
+            v_sum = let(
+                H.Vw_vrmpyacc_VwVbVb(H.Vw_vrmpyacc_VwVbVb(v_sum, v_w0, v_ones_s8), v_w1, v_ones_s8)
+            )
+            v_l1 = let(
+                H.Vw_vrmpyacc_VwVubVb(
+                    H.Vw_vrmpyacc_VwVubVb(v_l1, H.Vb_vabs_Vb(v_w0), v_ones_s8),
+                    H.Vb_vabs_Vb(v_w1),
+                    v_ones_s8,
+                )
+            )
+        v_sum_loc.vstore(0, v_sum)
+        v_l1_loc.vstore(0, v_l1)
+
+    v_sum_w = v_sum_loc.vload(0)
+    v_l1_w = v_l1_loc.vload(0)
+    v_max_mag = let(H.Vw_vasl_VwR(v_l1_w, 7))
+    v_p = let(
+        H.Vw_vmax_VwVw(H.V_vzero(), H.Vw_vsub_VwVw(H.V_vsplat_R(17), H.Vuw_vcl0_Vuw(v_max_mag)))
+    )
+    v_pow2 = let(H.Vw_vasl_VwVw(H.V_vsplat_R(1), v_p))
+    v_rnd = H.Vw_vasr_VwR(v_pow2, 1)
+    v_ib = let(
+        H.Vw_vsub_VwVw(
+            H.Vw_vadd_VwVw(H.Vw_vasl_VwVw(H.V_vsplat_R(32768), v_p), v_rnd),
+            H.Vw_vasl_VwR(v_sum_w, 7),
+        )
+    )
+    scale_const = 8.0 / 127.0 if fmt == "q4_0" else 128.0 / 127.0
+    v_dw_base = mul_f32(v_max_sf, splat_f32(scale_const))
+    w_scales.vstore(scale_idx, 0, mul_f32(v_dw_base, H.Vsf_equals_Vw(v_pow2)))
+
+    w_bias.vstore(bias_idx + 0, 0, H.Vw_vasl_VwR(H.Vw_vsub_VwVw(H.V_vsplat_R(16), v_p), 10))
+    w_bias.vstore(bias_idx + 1, 0, v_ib)
+    w_bias.vstore(bias_idx + 2, 0, H.Vw_vasl_VwR(H.Vw_vsub_VwVw(H.V_vsplat_R(24), v_p), 10))
+    w_bias.vstore(bias_idx + 3, 0, v_ib)
+
+
+def w8a8_rows_from_tiles(
+    dst: VBuf,
+    out_tiles: VBuf,
+    act_scales: VBuf,
+    w_scales: VBuf,
+    nrows,
+    mt64,
+    nc: int,
+    n_groups: int,
+    *,
+    parallel: bool = True,
+):
+    """W8A8 HMX ``(hi, lo)`` output planes -> f32 rows in ``dst``.
+
+    Reconstructs signed 16-bit group dots via ``W_vshuff_VVR(out_hi ^ 0x80, out_lo, -1)``
+    + ``Ww_vunpack_Vh``, multiplies by ``d_a[g, row] * d_w[c, g]`` in ``qf32``, and sums
+    over ``g = 0 .. n_groups - 1`` (llama.cpp's ``w8a8_sm_eval_tile_quad_*``).
+    Writes ``ceil(nrows / 4) * 4`` rows into ``dst`` (which holds ``mt64 * 64`` rows).
+    """
+    n_quads = -(-nrows // 4) if isinstance(nrows, int) else let((nrows + 3) // 4, name="n_quads")
+    with _grid([n_quads, nc], ["rq", "c"], parallel) as (rq, c):
+        rt = let(rq // 16, name="rt")
+        rg = let(rq % 16, name="rg")
+        row0 = let(rq * 4, name="row0")
+        sign_80 = H.Vb_vsplat_R(0x80)
+        if n_groups == 1:
+            tidx = let((rt * nc + c) * 2, name="tidx")
+            v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
+            v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
+            v_dw_qf = to_qf32(w_scales.vload(c, 0))
+            vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
+            vp_i32_01 = let(H.Ww_vunpack_Vh(H.V_lo_W(vp_i16)))
+            vp_i32_23 = let(H.Ww_vunpack_Vh(H.V_hi_W(vp_i16)))
+            v_f32 = (
+                H.Vsf_equals_Vw(H.V_lo_W(vp_i32_01)),
+                H.Vsf_equals_Vw(H.V_hi_W(vp_i32_01)),
+                H.Vsf_equals_Vw(H.V_lo_W(vp_i32_23)),
+                H.Vsf_equals_Vw(H.V_hi_W(vp_i32_23)),
+            )
+            for q in range(4):
+                v_da = H.V_vsplat_R(act_scales.load(0, row0 + q))
+                prod = H.Vqf32_vmpy_Vqf32Vqf32(H.Vqf32_vmpy_VsfVsf(v_f32[q], v_da), v_dw_qf)
+                dst.vstore(row0 + q, c * F32_LANES, from_qf32(prod))
+        else:
+            acc = [local((32,), "int32", name=f"yacc{q}") for q in range(4)]
+            for q in range(4):
+                acc[q].vstore(0, H.V_vzero())
+            with T.serial(n_groups) as g:
+                tidx = let(((g * mt64 + rt) * nc + c) * 2, name="tidx")
+                v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
+                v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
+                v_dw_qf = to_qf32(w_scales.vload(c * n_groups + g, 0))
+                vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
+                vp_i32_01 = let(H.Ww_vunpack_Vh(H.V_lo_W(vp_i16)))
+                vp_i32_23 = let(H.Ww_vunpack_Vh(H.V_hi_W(vp_i16)))
+                v_f32 = (
+                    H.Vsf_equals_Vw(H.V_lo_W(vp_i32_01)),
+                    H.Vsf_equals_Vw(H.V_hi_W(vp_i32_01)),
+                    H.Vsf_equals_Vw(H.V_lo_W(vp_i32_23)),
+                    H.Vsf_equals_Vw(H.V_hi_W(vp_i32_23)),
+                )
+                for q in range(4):
+                    v_da = H.V_vsplat_R(act_scales.load(g, row0 + q))
+                    prod = H.Vqf32_vmpy_Vqf32Vqf32(H.Vqf32_vmpy_VsfVsf(v_f32[q], v_da), v_dw_qf)
+                    acc[q].vstore(0, H.Vqf32_vadd_Vqf32Vqf32(acc[q].vload(0), prod))
+            for q in range(4):
+                dst.vstore(row0 + q, c * F32_LANES, from_qf32(acc[q].vload(0)))
+
+
 # ---------------------------------------------------------------------------
 # reductions
 # ---------------------------------------------------------------------------
@@ -2368,6 +2652,9 @@ __all__ = [
     "to_qf32",
     "transpose_words_32",
     "truncate_f32",
+    "w8a8_quantize_act_quad",
+    "w8a8_rescale_weight_superblock",
+    "w8a8_rows_from_tiles",
     "wrap_runs",
     "zero",
 ]

@@ -42,6 +42,7 @@ class HexagonNamespace:
     hmx_push_masked = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_push_masked))
     hmx_push_acc = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_push_acc))
     hmx_push_acc_masked = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_push_acc_masked))
+    hmx_push_w8a8 = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_push_w8a8))
     hmx_pop = staticmethod(_auto_emit_void_call(_hexagon_op.hmx_pop))
 
     def __getattr__(self, name: str):

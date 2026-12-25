@@ -64,6 +64,14 @@ extern "C" {
 #define TIRX_HEXAGON_HMX_SKIP_COLUMNS 0u
 #define TIRX_HEXAGON_HMX_SKIP_DOTS 1u
 
+/*! \brief Job kinds: fp16 (32x32 tiles) or W8A8 int8 (64x32 act, 32x32 paired/single s8 wt). */
+#define TIRX_HEXAGON_HMX_KIND_FP16 0u
+#define TIRX_HEXAGON_HMX_KIND_W8A8 1u
+/*! \brief K-tiles per W8A8 superblock (64 tiles = 2048 elements). */
+#define TIRX_HEXAGON_HMX_W8A8_KGROUP_TILES 64u
+/*! \brief Bytes of one W8A8 bias bank (2 HVX vectors: exp<<10 and int32 bias). */
+#define TIRX_HEXAGON_HMX_W8A8_BIAS_BANK_BYTES 256u
+
 typedef struct {
   void* out;
   const void* act;
@@ -78,6 +86,8 @@ typedef struct {
   uint32_t mode;
   /*! \brief NULL: overwrite out; else n_row_tiles tiles D[r] computing D[r] @ out[r][c] + P@V. */
   const void* diag;
+  /*! \brief TIRX_HEXAGON_HMX_KIND_FP16 or TIRX_HEXAGON_HMX_KIND_W8A8. */
+  uint32_t kind;
 } tirx_hexagon_hmx_job;
 
 /*! \brief Run one job on the calling thread, which holds the HMX lock. */
@@ -125,6 +135,18 @@ void tirx_hexagon_hmx_push_acc_masked(void* out, const void* diag, const void* a
                                       const void* scales, uint32_t n_row_tiles,
                                       uint32_t n_col_tiles, uint32_t n_dot_tiles,
                                       const uint64_t* flags);
+
+/*!
+ * \brief Lowered tirx.hexagon.hmx_push_w8a8: W8A8 int8 HMX matmul (64-row act, paired 64-col wt).
+ *
+ * Processes n_groups = (n_k_tiles + 63) / 64 superblocks of up to 64 K-tiles (2048 elements).
+ * out holds [n_groups][n_row_tiles_64][n_col_tiles][2] x 2048 B (hi, lo u8 planes), act holds
+ * [n_row_tiles_64][n_k_tiles] x 2048 B (64x32 u8), wt holds paired even/odd 1024 B s8 tiles
+ * (2048 B/pair-k) followed by an optional unpaired trailing column, and bias holds
+ * [n_col_tiles][n_groups][2] x 256 B bias banks.
+ */
+void tirx_hexagon_hmx_push_w8a8(void* out, const void* act, const void* wt, const void* bias,
+                                uint32_t n_row_tiles_64, uint32_t n_col_tiles, uint32_t n_k_tiles);
 
 /*! \brief Lowered tirx.hexagon.hmx_pop. */
 void tirx_hexagon_hmx_pop(void);

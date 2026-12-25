@@ -84,6 +84,11 @@ const Op& hmx_push_acc_masked_op() {
   return op;
 }
 
+const Op& hmx_push_w8a8_op() {
+  static const Op op = Op::Get("tirx.hexagon.hmx_push_w8a8");
+  return op;
+}
+
 const Op& hmx_pop_op() {
   static const Op op = Op::Get("tirx.hexagon.hmx_pop");
   return op;
@@ -160,6 +165,22 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
         return LowerHmx(e, "tirx_hexagon_hmx_push_acc_masked", true);
+      });
+
+  OpDef("tirx.hexagon.hmx_push_w8a8",
+        "Queue a W8A8 int8 tile matmul on the HMX unit (64x32 u8 act, paired 32x32 s8 wt) "
+        "and return at once.")
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .signature(sig::arg("out", "Output planes in VTCM: [n_groups][nr64][nc][2] x 2048 B."),
+                 sig::arg("act", "Activation tiles in VTCM: [nr64][nk] x 2048 B (64x32 u8)."),
+                 sig::arg("wt", "Paired/single s8 weight tiles in VTCM: [nc][nk] x 1024 B."),
+                 sig::arg("bias", "Bias banks in VTCM: [nc][n_groups][2] x 256 B."),
+                 sig::arg<IntExpr>("n_row_tiles_64", "64-row activation tiles."),
+                 sig::arg<IntExpr>("n_col_tiles", "32-column output tiles."),
+                 sig::arg<IntExpr>("n_k_tiles", "32-element K tiles."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .set_attr<FLowerIntrinsic>("hexagon.FLowerIntrinsic", [](PrimExpr e, Target) {
+        return LowerHmx(e, "tirx_hexagon_hmx_push_w8a8");
       });
 
   OpDef("tirx.hexagon.hmx_pop", "Wait for the oldest outstanding HMX job and remove it.")

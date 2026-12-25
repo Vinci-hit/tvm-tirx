@@ -455,6 +455,74 @@ def test_matmul_decode_layout_fits_sm8750_budget():
     assert matmul.decode_layout(None, 4096, 14336, weights="q8_0").k_blocks == 1
 
 
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+@pytest.mark.parametrize(
+    "m, n, k, nc, m_block, act_rows, workers",
+    [
+        (64, 128, 64, 2, None, None, 6),
+        (7, 96, 64, 3, None, 16, 6),
+        (70, 64, 64, 1, 64, 16, 6),
+        (16, 128, 64, 2, None, 8, 1),
+    ],
+)
+def test_matmul_w8a8_static_shapes(weights, m, n, k, nc, m_block, act_rows, workers):
+    kernel = matmul.make_w8a8_kernel(
+        m, n, k, weights=weights, nc=nc, m_block=m_block, act_rows=act_rows, workers=workers
+    )
+    plan = matmul.w8a8_layout(m, n, k, weights=weights, nc=nc, m_block=m_block, act_rows=act_rows)
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    data = matmul.hmx_inputs(m, n, k, seed=m + n, weights=weights)
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(k)))
+
+
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+def test_matmul_w8a8_dynamic_m(weights):
+    kernel = matmul.make_w8a8_kernel(
+        None, 128, 64, weights=weights, nc=2, m_block=64, act_rows=16, workers=6
+    )
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    for m in (1, 7, 64, 70):
+        data = matmul.hmx_inputs(m, 128, 64, seed=300 + m, weights=weights)
+        assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(64)))
+
+
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+def test_matmul_w8a8_multi_k_group(weights):
+    # k=2112 = 66 K-tiles -> 1 full 64-tile superblock (2048 elems) + 2-tile tail group.
+    kernel = matmul.make_w8a8_kernel(8, 64, 2112, weights=weights, nc=2, act_rows=8, workers=6)
+    data = matmul.hmx_inputs(8, 64, 2112, seed=41, weights=weights)
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(2112)))
+
+
+def test_matmul_w8a8_with_one_rescale_buffer_is_a_race():
+    kernel = matmul.make_w8a8_kernel(8, 128, 64, weights="q4_0", nc=2, w_i8_stages=1, workers=6)
+    data = matmul.hmx_inputs(8, 128, 64, weights="q4_0")
+    ref = functools.partial(matmul.hmx_reference, weights="q4_0")
+    report = kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(64))
+    found = {f.kind for f in report.findings}
+    assert "read_write" in found and "mismatch" not in found, report.format()
+    assert all("w_i8" in f.message for f in report.findings), report.format()
+
+
+def test_matmul_w8a8_layout_fits_sm8750_budget():
+    budget = hxl.vtcm_budget()
+    for weights in ("q4_0", "q8_0"):
+        for n, k in ((4096, 14336), (14336, 4096), (4096, 4096), (4096, 2048)):
+            plan = matmul.w8a8_layout(None, n, k, weights=weights, max_m=512)
+            assert plan.vtcm <= budget, (weights, n, k, plan)
+            assert plan.nc >= 2 and plan.nc % 2 == 0, (weights, n, k, plan)
+    # 512x4096x14336: 2 passes (256 rows/block) for q4_0, 3 passes (192 rows) for q8_0.
+    p_q4 = matmul.w8a8_layout(None, 4096, 14336, weights="q4_0", max_m=512)
+    p_q8 = matmul.w8a8_layout(None, 4096, 14336, weights="q8_0", max_m=512)
+    assert (p_q4.m_tiles_64, p_q4.blocks, p_q4.nc) == (4, 2, 2), p_q4
+    assert (p_q8.m_tiles_64, p_q8.blocks, p_q8.nc) == (3, 3, 2), p_q8
+    # k=4096 fits all 512 tokens in a single pass with nc=4 (2x paired 64-col HMX).
+    p_4k = matmul.w8a8_layout(None, 4096, 4096, weights="q4_0", max_m=512)
+    assert (p_4k.m_tiles_64, p_4k.blocks, p_4k.nc) == (8, 1, 4), p_4k
+
+
 # One KV block (decode); two query row tiles with the window mask, where some rows
 # lose whole blocks at the start and others at the end; d = 128.
 FA_CASES = [(1, 64, 64, False), (8, 256, 128, False), (40, 192, 64, True), (32, 256, 64, True)]

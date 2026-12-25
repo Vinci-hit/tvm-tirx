@@ -130,6 +130,18 @@ def test_emit_c_dynamic_matmul_and_decode(weights):
         assert "Q6_Vw_vrmpyacc_VwVbVb(" in c_src
 
 
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+def test_emit_c_w8a8_matmul(weights):
+    kernel = matmul.make_w8a8_kernel(None, 128, 64, weights=weights, nc=2, m_block=64, workers=6)
+    c_src = codegen_c.emit_c({f"mm_w8a8_{weights}": kernel})
+    assert f"int __tvm_ffi_mm_w8a8_{weights}(" in c_src
+    assert "tirx_hexagon_hmx_push_w8a8(" in c_src
+    assert "tirx_hexagon_hmx_pop(" in c_src
+    assert "Q6_Vb_vasr_VhVhR_rnd_sat(" in c_src
+    assert "Q6_Vw_vrmpyacc_VwVubVb(" in c_src
+    assert "Q6_Ww_vunpack_Vh(" in c_src
+
+
 def test_clang_flags_for_sm8750():
     flags = codegen_c.clang_flags_for_target("qcom/sm8750")
     assert "-mcpu=hexagonv79" in flags
@@ -151,6 +163,12 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         "mm_q4": matmul.make_hmx_kernel(64, 128, 64, weights="q4_0", workers=6),
         "mm_q4_dyn": matmul.make_hmx_kernel(None, 128, 64, weights="q4_0", m_block=32, workers=6),
         "mm_q4_dec": matmul.make_decode_kernel(None, 192, 64, weights="q4_0", max_m=4, workers=6),
+        "mm_q4_w8a8": matmul.make_w8a8_kernel(
+            None, 128, 64, weights="q4_0", nc=2, m_block=64, workers=6
+        ),
+        "mm_q8_w8a8": matmul.make_w8a8_kernel(
+            None, 128, 64, weights="q8_0", nc=2, m_block=64, workers=6
+        ),
     }
     objs = linker.export_objects(
         kernels,
@@ -168,3 +186,5 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         assert "__tvm_ffi_mm_q4" in nm.stdout
         assert "__tvm_ffi_mm_q4_dyn" in nm.stdout
         assert "__tvm_ffi_mm_q4_dec" in nm.stdout
+        assert "__tvm_ffi_mm_q4_w8a8" in nm.stdout
+        assert "__tvm_ffi_mm_q8_w8a8" in nm.stdout

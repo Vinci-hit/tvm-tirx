@@ -86,6 +86,17 @@ TVM_TIRX_DLL const Op& hmx_push_acc_op();
 TVM_TIRX_DLL const Op& hmx_push_acc_masked_op();
 
 /*!
+ * \brief Queue a W8A8 int8 tile matmul on the HMX unit and return at once.
+ *
+ * Processes n_groups = ceil(n_k_tiles / 64) superblocks of up to 64 K-tiles (2048 elements):
+ * 64x32 uint8 activation tiles and paired 32x32 int8 weight tiles, writing 2x 2048-byte
+ * (hi, lo) byte planes per (group, row_tile_64, col_tile).
+ *
+ * Arguments: out, act, wt, bias, n_row_tiles_64, n_col_tiles, n_k_tiles.
+ */
+TVM_TIRX_DLL const Op& hmx_push_w8a8_op();
+
+/*!
  * \brief Wait for the oldest outstanding HMX job and remove it.
  */
 TVM_TIRX_DLL const Op& hmx_pop_op();

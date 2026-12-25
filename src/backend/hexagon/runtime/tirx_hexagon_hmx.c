@@ -33,6 +33,9 @@
 #define TILE_ELEMS 1024u /* 32 x 32 fp16 */
 /* Row bitmasks preloaded per stripe before hmx_bias so hot HMX loops never read VTCM flags. */
 #define HMX_MASK_STRIPE 64u
+#define W8A8_ACT_TILE_BYTES 2048u /* 64 x 32 u8 */
+#define W8A8_WT_TILE_BYTES 1024u  /* 32 x 32 s8 */
+#define W8A8_OUT_CM_RANGE (0x3Fu << 5)
 
 /* syncht: wait until this thread's earlier loads and stores, HVX stores into VTCM
  * included, have completed. */
@@ -79,6 +82,51 @@ static inline void hmx_dot(const uint16_t* act, const uint16_t* wt, uint32_t n) 
       "}\n" ::"r"(range),
       "r"(act), "r"(wt));
 }
+
+static inline uint32_t hmx_w8a8_act_range(uint32_t n_tiles) {
+  return W8A8_ACT_TILE_BYTES * n_tiles - 1u;
+}
+
+static inline uint32_t hmx_w8a8_wt_range(uint32_t n_bytes) {
+  return ((n_bytes - 128u) & ~127u) | 0x7Fu;
+}
+
+static inline void hmx_w8a8_bias(const void* addr, uint32_t bank) {
+  uint32_t rs = ((uint32_t)(uintptr_t)addr & ~255u) | (bank & 3u);
+  __asm__ __volatile__("bias = mxmem2(%0)\n" ::"r"(rs) : "memory");
+}
+
+static inline void hmx_w8a8_clear(void) { __asm__ __volatile__("mxclracc\n" ::: "memory"); }
+
+static inline void hmx_w8a8_dot_64c(const uint8_t* act, const uint8_t* wt, uint32_t n_kt) {
+  uint32_t a_r = hmx_w8a8_act_range(n_kt);
+  uint32_t w_r = hmx_w8a8_wt_range(n_kt * (2u * W8A8_WT_TILE_BYTES));
+  __asm__ __volatile__(
+      "{\n"
+      "  activation.ub = mxmem(%0, %1):deep:cm\n"
+      "  weight.b = mxmem(%2, %3):deep\n"
+      "}\n" ::"r"(act),
+      "r"(a_r), "r"(wt), "r"(w_r)
+      : "memory");
+}
+
+static inline void hmx_w8a8_dot_32c(const uint8_t* act, const uint8_t* wt, uint32_t n_kt) {
+  uint32_t a_r = hmx_w8a8_act_range(n_kt);
+  uint32_t w_r = hmx_w8a8_wt_range(n_kt * W8A8_WT_TILE_BYTES);
+  __asm__ __volatile__(
+      "{\n"
+      "  activation.ub = mxmem(%0, %1):deep:cm\n"
+      "  weight.b = mxmem(%2, %3)\n"
+      "}\n" ::"r"(act),
+      "r"(a_r), "r"(wt), "r"(w_r)
+      : "memory");
+}
+
+static inline void hmx_w8a8_cvt_store(uint8_t* out, uint32_t ctrl) {
+  uint32_t range = W8A8_OUT_CM_RANGE;
+  __asm__ __volatile__("cvt.ub = acc(%0)\n" ::"r"(ctrl) : "memory");
+  __asm__ __volatile__("mxmem(%0, %1):cm = cvt\n" ::"r"(out), "r"(range) : "memory");
+}
 #define TIRX_HEXAGON_HMX_HAS_BODY 1
 #elif defined(TIRX_HEXAGON_HMX_TRACE)
 /* Host builds of the shim's test: the instructions a job issues, in order, go to
@@ -89,6 +137,19 @@ static inline void hmx_clear(void) { tirx_hexagon_hmx_trace('c', NULL, NULL, 0);
 static inline void hmx_store(uint16_t* out) { tirx_hexagon_hmx_trace('s', out, NULL, 0); }
 static inline void hmx_dot(const uint16_t* act, const uint16_t* wt, uint32_t n) {
   tirx_hexagon_hmx_trace('d', act, wt, n);
+}
+static inline void hmx_w8a8_bias(const void* addr, uint32_t bank) {
+  tirx_hexagon_hmx_trace('B', addr, NULL, bank);
+}
+static inline void hmx_w8a8_clear(void) { tirx_hexagon_hmx_trace('C', NULL, NULL, 0); }
+static inline void hmx_w8a8_dot_64c(const uint8_t* act, const uint8_t* wt, uint32_t n_kt) {
+  tirx_hexagon_hmx_trace('P', act, wt, n_kt);
+}
+static inline void hmx_w8a8_dot_32c(const uint8_t* act, const uint8_t* wt, uint32_t n_kt) {
+  tirx_hexagon_hmx_trace('D', act, wt, n_kt);
+}
+static inline void hmx_w8a8_cvt_store(uint8_t* out, uint32_t ctrl) {
+  tirx_hexagon_hmx_trace('S', out, NULL, ctrl);
 }
 #define TIRX_HEXAGON_HMX_HAS_BODY 1
 #endif
@@ -210,10 +271,142 @@ static inline void run_acc_row(const uint16_t* diag_tile, const uint16_t* row, c
     hmx_store(out);
   }
 }
+
+static inline uint32_t hmx_w8a8_cvt_ctrl(uint32_t bank, uint32_t frac_only, uint32_t sat_mode,
+                                         uint32_t retain_acc) {
+  return (1u << 15) | ((frac_only & 1u) << 14) | ((bank & 3u) << 12) | ((sat_mode & 1u) << 1) |
+         (retain_acc & 1u);
+}
+
+/* W8A8 int8 HMX dot-product chunk over all superblocks g = 0..n_groups-1 (matches
+ * core_dot_chunk_w8a8_sm in llama.cpp htp/hmx-mm-w8a8-kernels.h, MIT license). */
+static void run_w8a8(const tirx_hexagon_hmx_job* job) {
+  const uint32_t n_row_tiles_64 = job->n_row_tiles;
+  const uint32_t n_col_tiles = job->n_col_tiles;
+  const uint32_t n_k_tiles = job->n_dot_tiles;
+  if (n_row_tiles_64 == 0 || n_col_tiles == 0 || n_k_tiles == 0) return;
+  const uint32_t kg_tiles = TIRX_HEXAGON_HMX_W8A8_KGROUP_TILES;
+  const size_t bank_bytes = TIRX_HEXAGON_HMX_W8A8_BIAS_BANK_BYTES;
+  const uint32_t n_groups = (n_k_tiles + kg_tiles - 1u) / kg_tiles;
+  const uint32_t tail_tiles = n_k_tiles - (n_groups - 1u) * kg_tiles;
+  uint8_t* vtcm_out = (uint8_t*)job->out;
+  const uint8_t* vtcm_act = (const uint8_t*)job->act;
+  const uint8_t* vtcm_wt = (const uint8_t*)job->wt;
+  const uint8_t* vtcm_bias = (const uint8_t*)job->scales;
+
+#if (defined(__HVX_ARCH__) && __HVX_ARCH__ >= 79) || defined(TIRX_HEXAGON_HMX_TRACE)
+  const uint32_t cvt_p_hi = hmx_w8a8_cvt_ctrl(0u, 0u, 0u, 1u);
+  const uint32_t cvt_p_lo = hmx_w8a8_cvt_ctrl(1u, 0u, 1u, 0u);
+  const uint32_t cvt_s_hi = hmx_w8a8_cvt_ctrl(2u, 0u, 0u, 1u);
+  const uint32_t cvt_s_lo = hmx_w8a8_cvt_ctrl(3u, 0u, 1u, 0u);
+#else
+  const uint32_t cvt_p_hi = hmx_w8a8_cvt_ctrl(0u, 0u, 0u, 1u);
+  const uint32_t cvt_p_lo = hmx_w8a8_cvt_ctrl(0u, 0u, 1u, 0u);
+  const uint32_t cvt_s_hi = cvt_p_hi;
+  const uint32_t cvt_s_lo = cvt_p_lo;
+#endif
+
+  for (uint32_t g = 0; g < n_groups; ++g) {
+    const uint32_t kt_base = g * kg_tiles;
+    const uint32_t tiles_in_group = (g + 1u == n_groups) ? tail_tiles : kg_tiles;
+
+    for (uint32_t j = 0; j + 1u < n_col_tiles; j += 2u) {
+      const uint8_t* wt_pair_base =
+          vtcm_wt + ((size_t)(j >> 1) * n_k_tiles + kt_base) * (2u * W8A8_WT_TILE_BYTES);
+      const uint8_t* bias_p_hi =
+          vtcm_bias + (((size_t)(j + 0u) * n_groups + g) * 2u + 0u) * bank_bytes;
+      const uint8_t* bias_p_lo =
+          vtcm_bias + (((size_t)(j + 0u) * n_groups + g) * 2u + 1u) * bank_bytes;
+      const uint8_t* bias_s_hi =
+          vtcm_bias + (((size_t)(j + 1u) * n_groups + g) * 2u + 0u) * bank_bytes;
+      const uint8_t* bias_s_lo =
+          vtcm_bias + (((size_t)(j + 1u) * n_groups + g) * 2u + 1u) * bank_bytes;
+
+#if (defined(__HVX_ARCH__) && __HVX_ARCH__ >= 79) || defined(TIRX_HEXAGON_HMX_TRACE)
+      hmx_w8a8_bias(bias_p_hi, 0u);
+      hmx_w8a8_bias(bias_p_lo, 1u);
+      hmx_w8a8_bias(bias_s_hi, 2u);
+      hmx_w8a8_bias(bias_s_lo, 3u);
+#endif
+
+      for (uint32_t i = 0; i < n_row_tiles_64; ++i) {
+        const uint8_t* act_base =
+            vtcm_act + ((size_t)i * n_k_tiles + kt_base) * W8A8_ACT_TILE_BYTES;
+        const size_t out_idx = (((size_t)g * n_row_tiles_64 + i) * n_col_tiles + j) * 2u;
+        uint8_t* out_p_hi = vtcm_out + (out_idx + 0u) * W8A8_ACT_TILE_BYTES;
+        uint8_t* out_p_lo = vtcm_out + (out_idx + 1u) * W8A8_ACT_TILE_BYTES;
+        uint8_t* out_s_hi = vtcm_out + (out_idx + 2u) * W8A8_ACT_TILE_BYTES;
+        uint8_t* out_s_lo = vtcm_out + (out_idx + 3u) * W8A8_ACT_TILE_BYTES;
+
+        hmx_w8a8_clear();
+        /* weight.b:deep processes 2048 B/tile; cap each single-packet range to 32 tiles (64 KB). */
+        for (uint32_t kt = 0; kt < tiles_in_group; kt += 32u) {
+          uint32_t n_kt = tiles_in_group - kt;
+          if (n_kt > 32u) n_kt = 32u;
+          hmx_w8a8_dot_64c(act_base + (size_t)kt * W8A8_ACT_TILE_BYTES,
+                           wt_pair_base + (size_t)kt * (2u * W8A8_WT_TILE_BYTES), n_kt);
+        }
+#if (defined(__HVX_ARCH__) && __HVX_ARCH__ >= 79) || defined(TIRX_HEXAGON_HMX_TRACE)
+        hmx_w8a8_cvt_store(out_p_hi, cvt_p_hi);
+        hmx_w8a8_cvt_store(out_p_lo, cvt_p_lo);
+        hmx_w8a8_cvt_store(out_s_hi, cvt_s_hi);
+        hmx_w8a8_cvt_store(out_s_lo, cvt_s_lo);
+#else
+        hmx_w8a8_bias(bias_p_hi, 0u);
+        hmx_w8a8_cvt_store(out_p_hi, cvt_p_hi);
+        hmx_w8a8_bias(bias_p_lo, 0u);
+        hmx_w8a8_cvt_store(out_p_lo, cvt_p_lo);
+        hmx_w8a8_bias(bias_s_hi, 0u);
+        hmx_w8a8_cvt_store(out_s_hi, cvt_s_hi);
+        hmx_w8a8_bias(bias_s_lo, 0u);
+        hmx_w8a8_cvt_store(out_s_lo, cvt_s_lo);
+#endif
+      }
+    }
+
+    if (n_col_tiles & 1u) {
+      const uint32_t j = n_col_tiles - 1u;
+      const uint8_t* wt_base = vtcm_wt + ((size_t)j * n_k_tiles + kt_base) * W8A8_WT_TILE_BYTES;
+      const uint8_t* bias_hi = vtcm_bias + (((size_t)j * n_groups + g) * 2u + 0u) * bank_bytes;
+      const uint8_t* bias_lo = vtcm_bias + (((size_t)j * n_groups + g) * 2u + 1u) * bank_bytes;
+
+#if (defined(__HVX_ARCH__) && __HVX_ARCH__ >= 79) || defined(TIRX_HEXAGON_HMX_TRACE)
+      hmx_w8a8_bias(bias_hi, 0u);
+      hmx_w8a8_bias(bias_lo, 1u);
+#endif
+
+      for (uint32_t i = 0; i < n_row_tiles_64; ++i) {
+        const uint8_t* act_base =
+            vtcm_act + ((size_t)i * n_k_tiles + kt_base) * W8A8_ACT_TILE_BYTES;
+        const size_t out_idx = (((size_t)g * n_row_tiles_64 + i) * n_col_tiles + j) * 2u;
+        uint8_t* out_hi = vtcm_out + (out_idx + 0u) * W8A8_ACT_TILE_BYTES;
+        uint8_t* out_lo = vtcm_out + (out_idx + 1u) * W8A8_ACT_TILE_BYTES;
+
+        hmx_w8a8_clear();
+        hmx_w8a8_dot_32c(act_base, wt_base, tiles_in_group);
+#if !((defined(__HVX_ARCH__) && __HVX_ARCH__ >= 79) || defined(TIRX_HEXAGON_HMX_TRACE))
+        hmx_w8a8_bias(bias_hi, 0u);
+#endif
+        hmx_w8a8_cvt_store(out_hi, cvt_p_hi);
+#if !((defined(__HVX_ARCH__) && __HVX_ARCH__ >= 79) || defined(TIRX_HEXAGON_HMX_TRACE))
+        hmx_w8a8_bias(bias_lo, 0u);
+#endif
+        hmx_w8a8_cvt_store(out_lo, cvt_p_lo);
+      }
+    }
+  }
+}
 #endif
 
 void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
 #ifdef TIRX_HEXAGON_HMX_HAS_BODY
+  if (job->kind == TIRX_HEXAGON_HMX_KIND_W8A8) {
+    run_w8a8(job);
+#ifdef TIRX_HEXAGON_HMX_SYNCHT
+    drain_memory();
+#endif
+    return;
+  }
   const size_t dot_stride = (size_t)job->n_dot_tiles * TILE_ELEMS;
   const uint16_t* wt = (const uint16_t*)job->wt;
   const uint16_t* diag = (const uint16_t*)job->diag;
@@ -322,6 +515,7 @@ void tirx_hexagon_hmx_push(void* out, const void* act, const void* wt, const voi
       .flags = NULL,
       .mode = 0,
       .diag = NULL,
+      .kind = TIRX_HEXAGON_HMX_KIND_FP16,
   };
   enqueue(&job);
 }
@@ -348,6 +542,7 @@ void tirx_hexagon_hmx_push_masked(void* out, const void* act, const void* wt, co
       .flags = flags,
       .mode = mode,
       .diag = NULL,
+      .kind = TIRX_HEXAGON_HMX_KIND_FP16,
   };
   enqueue(&job);
 }
@@ -366,6 +561,7 @@ void tirx_hexagon_hmx_push_acc(void* out, const void* diag, const void* act, con
       .flags = NULL,
       .mode = TIRX_HEXAGON_HMX_SKIP_DOTS,
       .diag = diag,
+      .kind = TIRX_HEXAGON_HMX_KIND_FP16,
   };
   enqueue(&job);
 }
@@ -389,6 +585,25 @@ void tirx_hexagon_hmx_push_acc_masked(void* out, const void* diag, const void* a
       .flags = flags,
       .mode = TIRX_HEXAGON_HMX_SKIP_DOTS,
       .diag = diag,
+      .kind = TIRX_HEXAGON_HMX_KIND_FP16,
+  };
+  enqueue(&job);
+}
+
+void tirx_hexagon_hmx_push_w8a8(void* out, const void* act, const void* wt, const void* bias,
+                                uint32_t n_row_tiles_64, uint32_t n_col_tiles, uint32_t n_k_tiles) {
+  tirx_hexagon_hmx_job job = {
+      .out = out,
+      .act = act,
+      .wt = wt,
+      .scales = bias,
+      .n_row_tiles = n_row_tiles_64,
+      .n_col_tiles = n_col_tiles,
+      .n_dot_tiles = n_k_tiles,
+      .flags = NULL,
+      .mode = 0,
+      .diag = NULL,
+      .kind = TIRX_HEXAGON_HMX_KIND_W8A8,
   };
   enqueue(&job);
 }

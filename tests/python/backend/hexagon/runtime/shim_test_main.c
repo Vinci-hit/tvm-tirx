@@ -102,7 +102,7 @@ static void fake_wait(void* queue) {
 #ifdef TIRX_HEXAGON_HMX_TRACE
 /* What the jobs issue, in order: 'b' bias, 'c' clear, 'd' a deep load of n tile pairs
  * of act (a) and wt (b), 's' a store to a.  Built with -DTIRX_HEXAGON_HMX_TRACE. */
-#define MAX_TRACE 512
+#define MAX_TRACE 1024
 static char trace_op[MAX_TRACE];
 static const void* trace_a[MAX_TRACE];
 static const void* trace_b[MAX_TRACE];
@@ -125,6 +125,8 @@ void tirx_hexagon_hmx_trace(char op, const void* a, const void* b, uint32_t n) {
 
 #define T 1024 /* halfwords per tile */
 static uint16_t act[66 * T], wt[3 * 64 * T], out[66 * T], diag[66 * T], scales[128];
+static uint8_t w8_act[2 * 66 * 2048], w8_wt[3 * 66 * 1024], w8_out[2 * 2 * 3 * 2 * 2048],
+    w8_bias[3 * 2 * 2 * 256];
 static int at = 0; /* next trace entry to check */
 static void expect(char op, const void* a, const void* b, uint32_t n) {
   CHECK(at < n_trace);
@@ -284,6 +286,52 @@ static int hmx_trace(void) {
     expect('d', act, wt + c * 3 * T, 3);
     expect('s', out + c * T, NULL, 0);
   }
+  /* W8A8 paired 64-col, 2 row tiles, 66 K-tiles (group 0 = 64 split 32+32; group 1 = 2 tail). */
+  tirx_hexagon_hmx_push_w8a8(w8_out, w8_act, w8_wt, w8_bias, 2, 2, 66);
+  ++pushes;
+  const uint32_t cvt_p_hi = 0x8001u, cvt_p_lo = 0x9002u, cvt_s_hi = 0xA001u, cvt_s_lo = 0xB002u;
+  for (uint32_t g = 0; g < 2; ++g) {
+    uint32_t kt_base = g * 64u;
+    expect('B', w8_bias + (((size_t)0 * 2 + g) * 2 + 0) * 256u, NULL, 0);
+    expect('B', w8_bias + (((size_t)0 * 2 + g) * 2 + 1) * 256u, NULL, 1);
+    expect('B', w8_bias + (((size_t)1 * 2 + g) * 2 + 0) * 256u, NULL, 2);
+    expect('B', w8_bias + (((size_t)1 * 2 + g) * 2 + 1) * 256u, NULL, 3);
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint8_t* a0 = w8_act + ((size_t)i * 66u + kt_base) * 2048u;
+      const uint8_t* w0 = w8_wt + (size_t)kt_base * 2048u;
+      size_t oidx = (((size_t)g * 2u + i) * 2u) * 2u;
+      expect('C', NULL, NULL, 0);
+      if (g == 0) {
+        expect('P', a0, w0, 32);
+        expect('P', a0 + 32u * 2048u, w0 + 32u * 2048u, 32);
+      } else {
+        expect('P', a0, w0, 2);
+      }
+      expect('S', w8_out + (oidx + 0u) * 2048u, NULL, cvt_p_hi);
+      expect('S', w8_out + (oidx + 1u) * 2048u, NULL, cvt_p_lo);
+      expect('S', w8_out + (oidx + 2u) * 2048u, NULL, cvt_s_hi);
+      expect('S', w8_out + (oidx + 3u) * 2048u, NULL, cvt_s_lo);
+    }
+  }
+  /* W8A8 odd nc=3: pair (0,1) uses 'P', trailing column 2 uses unpaired 'D' with banks 0..1. */
+  tirx_hexagon_hmx_push_w8a8(w8_out, w8_act, w8_wt, w8_bias, 1, 3, 4);
+  ++pushes;
+  expect('B', w8_bias + 0u * 256u, NULL, 0);
+  expect('B', w8_bias + 1u * 256u, NULL, 1);
+  expect('B', w8_bias + 2u * 256u, NULL, 2);
+  expect('B', w8_bias + 3u * 256u, NULL, 3);
+  expect('C', NULL, NULL, 0);
+  expect('P', w8_act, w8_wt, 4);
+  expect('S', w8_out + 0u * 2048u, NULL, cvt_p_hi);
+  expect('S', w8_out + 1u * 2048u, NULL, cvt_p_lo);
+  expect('S', w8_out + 2u * 2048u, NULL, cvt_s_hi);
+  expect('S', w8_out + 3u * 2048u, NULL, cvt_s_lo);
+  expect('B', w8_bias + 4u * 256u, NULL, 0);
+  expect('B', w8_bias + 5u * 256u, NULL, 1);
+  expect('C', NULL, NULL, 0);
+  expect('D', w8_act, w8_wt + 2u * 4u * 1024u, 4);
+  expect('S', w8_out + 4u * 2048u, NULL, cvt_p_hi);
+  expect('S', w8_out + 5u * 2048u, NULL, cvt_p_lo);
   CHECK(at == n_trace);
   for (int i = 0; i < pushes; ++i) tirx_hexagon_hmx_pop();
   printf("OK\n");
@@ -386,11 +434,15 @@ int main(int argc, char** argv) {
   CHECK(submitted[3]->diag == NULL && submitted[4]->diag == NULL);
   tirx_hexagon_hmx_push_acc(&tiles[0], &tiles[2], NULL, NULL, NULL, 2, 3, 4);
   tirx_hexagon_hmx_push_acc_masked(&tiles[1], &tiles[2], NULL, NULL, NULL, 2, 3, 64, flags);
-  CHECK(n_submitted == 7);
+  tirx_hexagon_hmx_push_w8a8(&tiles[0], &tiles[1], &tiles[2], flags, 3, 4, 66);
+  CHECK(n_submitted == 8);
   CHECK(submitted[5]->diag == &tiles[2] && submitted[5]->flags == NULL);
   CHECK(submitted[6]->diag == &tiles[2] && submitted[6]->flags == flags);
   CHECK(submitted[6]->mode == TIRX_HEXAGON_HMX_SKIP_DOTS);
-  for (int i = 0; i < 4; ++i) tirx_hexagon_hmx_pop();
+  CHECK(submitted[7]->kind == TIRX_HEXAGON_HMX_KIND_W8A8 && submitted[7]->scales == flags);
+  CHECK(submitted[7]->n_row_tiles == 3 && submitted[7]->n_col_tiles == 4);
+  CHECK(submitted[7]->n_dot_tiles == 66 && submitted[6]->kind == TIRX_HEXAGON_HMX_KIND_FP16);
+  for (int i = 0; i < 5; ++i) tirx_hexagon_hmx_pop();
   tirx_hexagon_hmx_bind(NULL, NULL, NULL);
   printf("OK\n");
   return 0;

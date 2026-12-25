@@ -37,6 +37,7 @@ hmx_push = _make_op_api(Op.get("tirx.hexagon.hmx_push"), __name__)
 hmx_push_masked = _make_op_api(Op.get("tirx.hexagon.hmx_push_masked"), __name__)
 hmx_push_acc = _make_op_api(Op.get("tirx.hexagon.hmx_push_acc"), __name__)
 hmx_push_acc_masked = _make_op_api(Op.get("tirx.hexagon.hmx_push_acc_masked"), __name__)
+hmx_push_w8a8 = _make_op_api(Op.get("tirx.hexagon.hmx_push_w8a8"), __name__)
 hmx_pop = _make_op_api(Op.get("tirx.hexagon.hmx_pop"), __name__)
 
 __all__ = [
@@ -49,5 +50,6 @@ __all__ = [
     "hmx_push_acc",
     "hmx_push_acc_masked",
     "hmx_push_masked",
+    "hmx_push_w8a8",
     "scatter_release",
 ]

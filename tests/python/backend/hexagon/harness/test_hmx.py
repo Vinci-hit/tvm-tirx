@@ -478,3 +478,121 @@ def test_hmx_push_acc_fuses_diag_rescale_and_dot(masked):
     want = {"OT": hmx.tiles_from_matrix(ref.astype(np.float16)).reshape(-1)}
     report = harness.check(fused_acc, data, lambda **_: want, rtol=2e-3, atol=2e-2)
     assert report.verdict == "clean", report.format()
+
+
+def _pack_w8a8_weights(w_s8):
+    """Pack ``[nc * 32, nk * 32]`` int8 weights into W8A8 paired/unpaired 1024 B tiles."""
+    n, k = w_s8.shape
+    nc, nk = n // 32, k // 32
+    buf = np.zeros((nc * nk, 1024), dtype=np.int8)
+    n_paired = nc & ~1
+    for j in range(nc):
+        for kt in range(nk):
+            block = w_s8[32 * j : 32 * (j + 1), 32 * kt : 32 * (kt + 1)]  # [32, 32]
+            planes = block.reshape(32, 8, 4).transpose(1, 0, 2).reshape(-1)
+            if j < n_paired:
+                idx = ((j >> 1) * nk + kt) * 2 + (j & 1)
+            else:
+                idx = j * nk + kt
+            buf[idx] = planes
+    return buf.view(np.uint8).reshape(-1)
+
+
+def _w8a8_bias_banks(w_s8):
+    """Build ``[nc, n_groups, 2, 2, 32]`` int32 bias banks for ``compute_w8a8``."""
+    n, k = w_s8.shape
+    nc, nk = n // 32, k // 32
+    ng = (nk + hmx.W8A8_KGROUP_TILES - 1) // hmx.W8A8_KGROUP_TILES
+    bias = np.zeros((nc, ng, 2, 2, 32), dtype=np.int32)
+    p_shifts = np.zeros((nc, ng, 32), dtype=np.int32)
+    for j in range(nc):
+        for g in range(ng):
+            k0, k1 = g * 2048, min(k, (g + 1) * 2048)
+            wg = w_s8[32 * j : 32 * (j + 1), k0:k1].astype(np.int64)
+            sum_w = wg.sum(axis=1)
+            l1_w = np.abs(wg).sum(axis=1)
+            max_mag = (l1_w << 7).astype(np.uint32)
+            clz = np.array([32 if x == 0 else 32 - int(x).bit_length() for x in max_mag])
+            p = np.maximum(0, 17 - clz)
+            rnd = (1 << p) >> 1
+            ib = (32768 << p) + rnd - (sum_w << 7)
+            bias[j, g, 0, 0] = (16 - p) << 10
+            bias[j, g, 0, 1] = ib.astype(np.int32)
+            bias[j, g, 1, 0] = (24 - p) << 10
+            bias[j, g, 1, 1] = ib.astype(np.int32)
+            p_shifts[j, g] = p.astype(np.int32)
+    return bias, p_shifts
+
+
+@pytest.mark.parametrize("nc", [1, 2, 3])
+@pytest.mark.parametrize("nk", [2, 66])
+def test_compute_w8a8_even_odd_and_multi_group(nc, nk):
+    rng = np.random.default_rng(17 + nc * 100 + nk)
+    nr64 = 2 if nk == 2 else 1
+    ng = (nk + hmx.W8A8_KGROUP_TILES - 1) // hmx.W8A8_KGROUP_TILES
+    a_u8 = rng.integers(1, 256, size=(nr64 * 64, nk * 32), dtype=np.uint8)
+    w_s8 = rng.integers(-127, 128, size=(nc * 32, nk * 32), dtype=np.int8)
+    act_tiles = a_u8.reshape(nr64, 64, nk, 32).transpose(0, 2, 1, 3).reshape(-1)
+    wt_bytes = _pack_w8a8_weights(w_s8)
+    bias, p_shifts = _w8a8_bias_banks(w_s8)
+    out = hmx.compute_w8a8(act_tiles.tobytes(), wt_bytes.tobytes(), bias.tobytes(), nr64, nc, nk)
+    assert out.shape == (ng, nr64, nc, 2, 64, 32)
+    a_s = a_u8.astype(np.int64) - 128
+    for g in range(ng):
+        k0, k1 = g * 2048, min(nk * 32, (g + 1) * 2048)
+        for i in range(nr64):
+            for j in range(nc):
+                hi = (out[g, i, j, 0] ^ np.uint8(0x80)).astype(np.int8).astype(np.int16)
+                lo = out[g, i, j, 1].astype(np.int16)
+                q16 = (hi << 8) | lo
+                got = q16.astype(np.int64) << p_shifts[j, g].astype(np.int64)
+                want = a_s[64 * i : 64 * (i + 1), k0:k1] @ w_s8[32 * j : 32 * (j + 1), k0:k1].T
+                max_rnd = (1 << p_shifts[j, g].astype(np.int64)) // 2
+                assert np.all(np.abs(got - want) <= max_rnd)
+
+
+@pytest.mark.parametrize("overwrite_act", [False, True])
+def test_hmx_push_w8a8_in_harness(overwrite_act):
+    nr64, nc, nk = 1, 2, 2
+    a_bytes = nr64 * nk * hmx.W8A8_ACT_TILE_BYTES
+    w_bytes = nc * nk * hmx.W8A8_WT_TILE_BYTES
+    b_bytes = nc * 1 * 2 * hmx.W8A8_BIAS_BANK_BYTES
+    o_bytes = 1 * nr64 * nc * 2 * hmx.W8A8_ACT_TILE_BYTES
+
+    # fmt: off
+    @T.function
+    def w8a8_job(AT: T.Tensor((a_bytes,), "uint8"),
+                 WT: T.Tensor((w_bytes,), "uint8"),
+                 BT: T.Tensor((b_bytes,), "uint8"),
+                 OT: T.Tensor((o_bytes,), "uint8")):
+        VA = T.alloc_tensor(ty_args=[T.Tensor((a_bytes,), "uint8", scope=VTCM, align=2048)])
+        VW = T.alloc_tensor(ty_args=[T.Tensor((w_bytes,), "uint8", scope=VTCM, align=2048)])
+        VB = T.alloc_tensor(ty_args=[T.Tensor((b_bytes,), "uint8", scope=VTCM, align=256)])
+        VO = T.alloc_tensor(ty_args=[T.Tensor((o_bytes,), "uint8", scope=VTCM, align=2048)])
+        T.hexagon.dma_push(T.address_of(VA[0]), T.address_of(AT[0]), 0, 0, a_bytes, 1)
+        T.hexagon.dma_push(T.address_of(VW[0]), T.address_of(WT[0]), 0, 0, w_bytes, 1)
+        T.hexagon.dma_push(T.address_of(VB[0]), T.address_of(BT[0]), 0, 0, b_bytes, 1)
+        T.hexagon.dma_flush()
+        T.hexagon.hmx_push_w8a8(T.address_of(VO[0]), T.address_of(VA[0]), T.address_of(VW[0]),
+                                T.address_of(VB[0]), nr64, nc, nk)
+        if overwrite_act:
+            T.hexagon.dma_push(T.address_of(VA[0]), T.address_of(AT[0]), 0, 0, a_bytes, 1)
+            T.hexagon.dma_pop()
+        T.hexagon.hmx_pop()
+        T.hexagon.dma_push(T.address_of(OT[0]), T.address_of(VO[0]), 0, 0, o_bytes, 1)
+        T.hexagon.dma_pop()
+    # fmt: on
+
+    rng = np.random.default_rng(99)
+    a_u8 = rng.integers(1, 256, size=(64, 64), dtype=np.uint8)
+    w_s8 = rng.integers(-64, 65, size=(64, 64), dtype=np.int8)
+    at = a_u8.reshape(1, 64, 2, 32).transpose(0, 2, 1, 3).reshape(-1)
+    wt = _pack_w8a8_weights(w_s8)
+    bt = _w8a8_bias_banks(w_s8)[0].view(np.uint8).reshape(-1)
+    want = hmx.compute_w8a8(at.tobytes(), wt.tobytes(), bt.tobytes(), nr64, nc, nk).reshape(-1)
+    data = {"AT": at, "WT": wt, "BT": bt, "OT": np.zeros(o_bytes, np.uint8)}
+    report = harness.check(w8a8_job, data, lambda **_: {"OT": want})
+    if overwrite_act:
+        assert kinds(report) == {"read_write"}, report.format()
+    else:
+        assert report.verdict == "clean", report.format()

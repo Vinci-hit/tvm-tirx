@@ -807,6 +807,9 @@ class Interpreter:
                 alloc.data[s:e] = data
             self.hb.join(self.thread, entry["job"])
             return
+        if call.op.same_as(hmx.HMX_PUSH_W8A8):
+            self._exec_hmx_w8a8(call, stmt)
+            return
         acc = call.op.same_as(hmx.HMX_PUSH_ACC) or call.op.same_as(hmx.HMX_PUSH_ACC_MASKED)
         masked = call.op.same_as(hmx.HMX_PUSH_MASKED) or call.op.same_as(hmx.HMX_PUSH_ACC_MASKED)
         op_name = call.op.name.rsplit(".", 1)[-1]
@@ -909,6 +912,71 @@ class Interpreter:
             acc_in=acc_in_data,
         )
         result = result.view(np.uint8).reshape(-1)
+        payload, outs = [], []
+        for s, e in out_span:
+            outs.append((out.alloc, s, e))
+            payload.append(result[s - out.offset : e - out.offset].copy())
+            out.alloc.initialized[s:e] = True
+        self.hmx_jobs.append(
+            {"job": job, "out": outs, "payload": payload, "node": stmt, "by": self.thread.name}
+        )
+        if len(self.hmx_jobs) > hmx.MAX_JOBS:
+            self._once(
+                "hmx_queue_overflow",
+                f"{len(self.hmx_jobs)} HMX jobs outstanding at `{_where(stmt)}`; the runtime "
+                f"holds {hmx.MAX_JOBS}",
+                hint=f"At most {hmx.MAX_JOBS} HMX jobs may be outstanding "
+                "(TIRX_HEXAGON_HMX_MAX_JOBS): pop the oldest before pushing more.",
+            )
+
+    def _exec_hmx_w8a8(self, call, stmt):
+        self._use_hmx_queue("hmx_push_w8a8", stmt)
+        out, act, wt, bias = (self.pointer(a) for a in call.args[:4])
+        nr64, nc, nk = (self.eval_int(a) for a in call.args[4:7])
+        problems = []
+        if min(nr64, nc, nk) <= 0:
+            problems.append(f"tile counts ({nr64}, {nc}, {nk}) must be positive")
+        for name, ptr, align in (
+            ("out", out, hmx.W8A8_ACT_TILE_BYTES),
+            ("act", act, hmx.W8A8_ACT_TILE_BYTES),
+            ("wt", wt, hmx.W8A8_ACT_TILE_BYTES),
+            ("bias", bias, hmx.W8A8_BIAS_BANK_BYTES),
+        ):
+            if ptr.alloc.scope != "global.vtcm":
+                problems.append(f"{name} is {ptr.alloc.name} in {ptr.alloc.scope}, not VTCM")
+            if ptr.offset % align:
+                problems.append(
+                    f"{name} is at byte {ptr.offset} of {ptr.alloc.name}, not {align}-byte aligned"
+                )
+        if problems:
+            self._once("hmx_operand", f"hmx_push_w8a8 at `{_where(stmt)}`: " + "; ".join(problems))
+        nr64, nc, nk = max(nr64, 0), max(nc, 0), max(nk, 0)
+        ng = (nk + hmx.W8A8_KGROUP_TILES - 1) // hmx.W8A8_KGROUP_TILES if nk else 0
+        job = self.hb.fork(self.thread, "hmx", f"HMX W8A8 job of {self.thread.name}")
+        if self.hmx_jobs:
+            self.hb.join(job, self.hmx_jobs[-1]["job"])
+
+        def read(name, ptr, size):
+            got = self._access(
+                job,
+                ptr.alloc,
+                [(ptr.offset, ptr.offset + size)],
+                False,
+                f"HMX {name} read",
+                stmt,
+            )
+            if sum(e - s for s, e in got) != size or ptr.offset + size > len(ptr.alloc.data):
+                raise Unsupported(f"hmx_push_w8a8 {name} leaves its tensor", call)
+            return ptr.alloc.data[ptr.offset : ptr.offset + size].tobytes()
+
+        act_data = read("act", act, nr64 * nk * hmx.W8A8_ACT_TILE_BYTES)
+        wt_data = read("wt", wt, nc * nk * hmx.W8A8_WT_TILE_BYTES)
+        bias_data = read("bias", bias, nc * ng * 2 * hmx.W8A8_BIAS_BANK_BYTES)
+        out_bytes = ng * nr64 * nc * 2 * hmx.W8A8_ACT_TILE_BYTES
+        out_span = self._access(
+            job, out.alloc, [(out.offset, out.offset + out_bytes)], True, "HMX out write", stmt
+        )
+        result = hmx.compute_w8a8(act_data, wt_data, bias_data, nr64, nc, nk).reshape(-1)
         payload, outs = [], []
         for s, e in out_span:
             outs.append((out.alloc, s, e))

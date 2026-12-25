@@ -99,12 +99,28 @@ SKIP_DOTS = 1
 FLAGS_BYTES = 8
 #: Tiles a row's flags can name.
 MAX_FLAGGED = FLAGS_BYTES * 8
+#: W8A8 int8 HMX geometry (64x32 u8 activation tiles, 32x32 s8 weight tiles, 2048-elem K-groups).
+W8A8_ROW_TILE = 64
+W8A8_COL_TILE = 32
+W8A8_K_TILE = 32
+W8A8_ACT_TILE_BYTES = W8A8_ROW_TILE * W8A8_K_TILE
+W8A8_WT_TILE_BYTES = W8A8_COL_TILE * W8A8_K_TILE
+W8A8_BIAS_BANK_BYTES = 256
+W8A8_KGROUP_TILES = 64
 HMX_PUSH = ir.Op.get("tirx.hexagon.hmx_push")
 HMX_PUSH_MASKED = ir.Op.get("tirx.hexagon.hmx_push_masked")
 HMX_PUSH_ACC = ir.Op.get("tirx.hexagon.hmx_push_acc")
 HMX_PUSH_ACC_MASKED = ir.Op.get("tirx.hexagon.hmx_push_acc_masked")
+HMX_PUSH_W8A8 = ir.Op.get("tirx.hexagon.hmx_push_w8a8")
 HMX_POP = ir.Op.get("tirx.hexagon.hmx_pop")
-HMX_OPS = (HMX_PUSH, HMX_PUSH_MASKED, HMX_PUSH_ACC, HMX_PUSH_ACC_MASKED, HMX_POP)
+HMX_OPS = (
+    HMX_PUSH,
+    HMX_PUSH_MASKED,
+    HMX_PUSH_ACC,
+    HMX_PUSH_ACC_MASKED,
+    HMX_PUSH_W8A8,
+    HMX_POP,
+)
 
 
 def is_hmx_call(expr) -> bool:
@@ -264,6 +280,65 @@ def read_dot_tiles(flags, n_row_tiles, n_col_tiles, n_dot_tiles, mode):
     return act, wt
 
 
+def compute_w8a8(
+    act,
+    wt,
+    bias,
+    n_row_tiles_64: int,
+    n_col_tiles: int,
+    n_k_tiles: int,
+) -> np.ndarray:
+    """The output byte planes of one W8A8 int8 HMX job from raw operand bytes.
+
+    Returns a ``uint8`` array of shape
+    ``(n_groups, n_row_tiles_64, n_col_tiles, 2, 64, 32)``, where axis 3 is
+    ``(hi, lo)`` bytes of each ``(acc + ib) >> shift`` 16-bit result.
+    """
+    if n_row_tiles_64 <= 0 or n_col_tiles <= 0 or n_k_tiles <= 0:
+        return np.zeros((0, 0, 0, 2, W8A8_ROW_TILE, W8A8_COL_TILE), dtype=np.uint8)
+    n_groups = (n_k_tiles + W8A8_KGROUP_TILES - 1) // W8A8_KGROUP_TILES
+    a = np.frombuffer(bytes(act), dtype=np.uint8).reshape(
+        n_row_tiles_64, n_k_tiles, W8A8_ROW_TILE, W8A8_K_TILE
+    )
+    wt_bytes = np.frombuffer(bytes(wt), dtype=np.int8)
+    w_mats = np.empty((n_col_tiles, n_k_tiles, W8A8_K_TILE, W8A8_COL_TILE), dtype=np.int8)
+    n_paired = n_col_tiles & ~1
+    for j in range(n_paired):
+        pair, sub = j >> 1, j & 1
+        for kt in range(n_k_tiles):
+            off = ((pair * n_k_tiles + kt) * 2 + sub) * W8A8_WT_TILE_BYTES
+            tile = wt_bytes[off : off + W8A8_WT_TILE_BYTES].reshape(8, 32, 4)
+            w_mats[j, kt] = tile.transpose(0, 2, 1).reshape(W8A8_K_TILE, W8A8_COL_TILE)
+    if n_col_tiles & 1:
+        j = n_col_tiles - 1
+        for kt in range(n_k_tiles):
+            off = (j * n_k_tiles + kt) * W8A8_WT_TILE_BYTES
+            tile = wt_bytes[off : off + W8A8_WT_TILE_BYTES].reshape(8, 32, 4)
+            w_mats[j, kt] = tile.transpose(0, 2, 1).reshape(W8A8_K_TILE, W8A8_COL_TILE)
+    b_i32 = np.frombuffer(bytes(bias), dtype=np.int32).reshape(
+        n_col_tiles, n_groups, 2, 2, W8A8_COL_TILE
+    )
+    out = np.zeros(
+        (n_groups, n_row_tiles_64, n_col_tiles, 2, W8A8_ROW_TILE, W8A8_COL_TILE),
+        dtype=np.uint8,
+    )
+    for g in range(n_groups):
+        kt0 = g * W8A8_KGROUP_TILES
+        kt1 = min(n_k_tiles, kt0 + W8A8_KGROUP_TILES)
+        for i in range(n_row_tiles_64):
+            a_g = a[i, kt0:kt1].transpose(1, 0, 2).reshape(W8A8_ROW_TILE, -1).astype(np.int64)
+            for j in range(n_col_tiles):
+                w_g = w_mats[j, kt0:kt1].reshape(-1, W8A8_COL_TILE).astype(np.int64)
+                acc = a_g @ w_g
+                hi_shift = (24 - (b_i32[j, g, 0, 0] >> 10)).astype(np.int64)
+                ib_hi = b_i32[j, g, 0, 1].astype(np.int64)
+                lo_shift = (24 - (b_i32[j, g, 1, 0] >> 10)).astype(np.int64)
+                ib_lo = b_i32[j, g, 1, 1].astype(np.int64)
+                out[g, i, j, 0] = np.clip((acc + ib_hi) >> hi_shift, 0, 255).astype(np.uint8)
+                out[g, i, j, 1] = (((acc + ib_lo) >> lo_shift) & 0xFF).astype(np.uint8)
+    return out
+
+
 __all__ = [
     "FLAGS_BYTES",
     "HMX_POP",
@@ -271,6 +346,7 @@ __all__ = [
     "HMX_PUSH_ACC",
     "HMX_PUSH_ACC_MASKED",
     "HMX_PUSH_MASKED",
+    "HMX_PUSH_W8A8",
     "MAX_FLAGGED",
     "MAX_JOBS",
     "PUSH_ARGS",
@@ -279,8 +355,16 @@ __all__ = [
     "SKIP_COLUMNS",
     "SKIP_DOTS",
     "TILE_BYTES",
+    "W8A8_ACT_TILE_BYTES",
+    "W8A8_BIAS_BANK_BYTES",
+    "W8A8_COL_TILE",
+    "W8A8_KGROUP_TILES",
+    "W8A8_K_TILE",
+    "W8A8_ROW_TILE",
+    "W8A8_WT_TILE_BYTES",
     "column_scales",
     "compute",
+    "compute_w8a8",
     "flag_bits",
     "from_tile",
     "is_hmx_call",

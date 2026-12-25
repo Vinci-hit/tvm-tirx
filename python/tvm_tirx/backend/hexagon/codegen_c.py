@@ -1837,6 +1837,15 @@ class _FuncEmitter:
                     f"(const uint64_t*)({args[8]}));\n"
                 )
                 return
+            if name == "tirx.hexagon.hmx_push_w8a8":
+                args = [self._emit_expr(a, out, indent) for a in v.args]
+                out.append(
+                    f"{pad}tirx_hexagon_hmx_push_w8a8((void*)({args[0]}), "
+                    f"(const void*)({args[1]}), (const void*)({args[2]}), "
+                    f"(const void*)({args[3]}), (uint32_t)({args[4]}), "
+                    f"(uint32_t)({args[5]}), (uint32_t)({args[6]}));\n"
+                )
+                return
             if name == "tirx.hexagon.hmx_pop":
                 out.append(f"{pad}tirx_hexagon_hmx_pop();\n")
                 return
