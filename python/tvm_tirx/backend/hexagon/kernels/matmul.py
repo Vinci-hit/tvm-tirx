@@ -619,9 +619,7 @@ def w8a8_layout(
         for c in choices:
             if m_block is not None:
                 mct64 = (
-                    m_block // W8A8_ROW_TILE
-                    if m is None
-                    else min(mt64, m_block // W8A8_ROW_TILE)
+                    m_block // W8A8_ROW_TILE if m is None else min(mt64, m_block // W8A8_ROW_TILE)
                 )
                 ar = best_act_rows(mct64, c)
                 if ar is None:
