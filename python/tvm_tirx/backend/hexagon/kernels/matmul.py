@@ -73,6 +73,7 @@ import tvm_tirx.backend.hexagon.lite as hxl
 from tvm_tirx.backend.hexagon import quant
 from tvm_tirx.backend.hexagon.kernels import blocking
 from tvm_tirx.backend.hexagon.lite import idioms as hi
+from tvm_tirx.ir import IntImm, prim
 
 #: Weight rows per stream task that :func:`layout` tries, widest first.
 NB_CHOICES = (8, 4, 2, 1)
@@ -245,7 +246,7 @@ def _hmx_sizes(mct, nc, kct, kt, weights, depth, w16_stages):
 
 
 def hmx_layout(
-    m: int,
+    m: int | None,
     n: int,
     k: int,
     *,
@@ -256,11 +257,14 @@ def hmx_layout(
     depth: int = 3,
     w16_stages: int = 2,
     budget: int | None = None,
+    max_m: int = 512,
 ) -> HmxLayout:
     """The blocks :func:`make_hmx_kernel` uses for ``m`` tokens, ``n`` outputs, ``k``.
 
-    ``budget`` is the VTCM to plan with (default ``hxl.vtcm_budget()``).  The
-    fewest activation blocks win, then two column tiles per job over one;
+    ``m=None`` plans a runtime-dynamic kernel sized to hold up to ``max_m``
+    tokens per block (or ``m_block`` when specified) within ``budget`` bytes of
+    VTCM.  ``budget`` is the VTCM to plan with (default ``hxl.vtcm_budget()``).
+    The fewest activation blocks win, then two column tiles per job over one;
     ``nc``, ``m_block`` (rows, a multiple of 32) and ``act_cols`` (columns per
     activation slice, a multiple of 32) fix a choice.  When nothing fits, the
     smallest layout comes back and tracing the kernel reports the buffers.
@@ -273,7 +277,15 @@ def hmx_layout(
         raise ValueError(f"k={k}: {weights} weights come in blocks of 32, k must be a multiple")
     if m_block is not None and (m_block < TILE or m_block % TILE):
         raise ValueError(f"m_block={m_block} must be whole 32-row tiles")
-    mt, kt = -(-m // TILE), -(-k // TILE)
+    if m is None:
+        if not isinstance(max_m, int) or max_m < 1:
+            raise ValueError(f"max_m={max_m!r} must be a positive int")
+        plan_m = max(max_m, m_block or 0)
+    else:
+        if not isinstance(m, int) or m < 1:
+            raise ValueError(f"m={m!r} must be a positive int or None")
+        plan_m = m
+    mt, kt = -(-plan_m // TILE), -(-k // TILE)
     if act_cols is not None and (act_cols < TILE or act_cols % TILE or act_cols > kt * TILE):
         raise ValueError(f"act_cols={act_cols} must be whole 32-column tiles of k={k}")
     budget = hxl.vtcm_budget() if budget is None else budget
@@ -290,12 +302,12 @@ def hmx_layout(
     best = None
     for c in choices:
         if m_block is not None:
-            mct = min(mt, m_block // TILE)
+            mct = m_block // TILE if m is None else min(mt, m_block // TILE)
         else:
             most = blocking.first_fit(mt, lambda mct, c=c: plan(mct, c).vtcm <= budget)
             if not most:
                 continue
-            mct = blocking.balanced(mt, most)
+            mct = most if m is None else blocking.balanced(mt, most)
             if plan(mct, c).vtcm > budget:  # the slice width steps with the block
                 mct = most
         cand = plan(mct, c)
@@ -305,7 +317,7 @@ def hmx_layout(
 
 
 def make_hmx_kernel(
-    m: int,
+    m: int | None,
     n: int,
     k: int,
     *,
@@ -317,9 +329,12 @@ def make_hmx_kernel(
     w16_stages: int = 2,
     workers: int = 6,
     budget: int | None = None,
+    max_m: int = 512,
 ):
     """``Y (m x n) = X (m x k) @ W (n x k)^T`` on HMX: f32 activations, fp16 or quantized weights.
 
+    Pass ``m=None`` for a runtime-dynamic token count (read from ``X`` and
+    ``Y``'s leading axis; VTCM block size planned for up to ``max_m`` rows).
     ``Wt`` is ``W`` tiled by the host (:func:`hmx_inputs`): ``n/32 x ceil(k/32)``
     tiles, column tile major, either fp16 tiles in HMX layout (``weights="f16"``)
     or llama.cpp's ``q4_0`` / ``q8_0`` tiles (``hexagon.quant``) as its repacked
@@ -357,6 +372,7 @@ def make_hmx_kernel(
     ``w16_stages=1`` plants the bug of one dequant buffer (the harness reports
     it).
     """
+    dynamic_m = m is None
     plan = hmx_layout(
         m,
         n,
@@ -368,6 +384,7 @@ def make_hmx_kernel(
         depth=depth,
         w16_stages=w16_stages,
         budget=budget,
+        max_m=max_m,
     )
     mct, nc, kct = plan.m_tiles, plan.nc, plan.act_tiles
     kt, n_chunks = -(-k // TILE), n // (TILE * nc)
@@ -378,9 +395,14 @@ def make_hmx_kernel(
         w_type = hxl.Tensor((n // TILE * kt, quant.TILE_BYTES[weights]), "uint8")
     else:
         w_type = hxl.Tensor((n // TILE * kt, 1024), "float16")
+    m_sym = hxl.dynamic("m", "int32") if dynamic_m else m
 
     @hxl.kernel()
-    def matmul_hmx(Wt: w_type, X: hxl.Tensor((m, k), "float32"), Y: hxl.Tensor((m, n), "float32")):
+    def matmul_hmx(
+        Wt: w_type,
+        X: hxl.Tensor((m_sym, k), "float32"),
+        Y: hxl.Tensor((m_sym, n), "float32"),
+    ):
         # Every buffer is shared by the team: allocated before the entry.
         x_slots = hxl.vtcm((rows, kct * TILE), "float32", stages=2, name="x")
         act = hxl.hmx_tiles(mct * kt, name="act")  # one block's activations, [r][d]
@@ -426,12 +448,21 @@ def make_hmx_kernel(
 
         def block(row0, nrows, _more):
             """Rows ``row0 .. row0 + nrows - 1`` of ``X`` against all of ``Wt``."""
-            mt = -(-nrows // TILE)
-            if nrows < mt * TILE:  # the zero rows that fill the last tile, in both slots
-                with hxl.leader():
-                    with hxl.serial(2) as s, hxl.serial(nrows, mt * TILE) as i:
-                        with hxl.serial(kct) as d:
-                            x_slots[s].vstore(i, d * TILE, hi.splat_f32(0.0))
+            is_static = isinstance(nrows, int)
+            mt = -(-nrows // TILE) if is_static else hi.let((nrows + TILE - 1) // TILE, name="mt")
+            if is_static:
+                if nrows < mt * TILE:  # the zero rows that fill the last tile, in both slots
+                    with hxl.leader():
+                        with hxl.serial(2) as s, hxl.serial(nrows, mt * TILE) as i:
+                            with hxl.serial(kct) as d:
+                                x_slots[s].vstore(i, d * TILE, hi.splat_f32(0.0))
+            else:
+                with hxl.if_(nrows < mt * TILE):
+                    with hxl.then_():
+                        with hxl.leader():
+                            with hxl.serial(2) as s, hxl.serial(nrows, mt * TILE) as i:
+                                with hxl.serial(kct) as d:
+                                    x_slots[s].vstore(i, d * TILE, hi.splat_f32(0.0))
             whole, rest = divmod(full, kct)
             if whole:
                 tiles_of(row0, nrows, mt, 0, kct, whole)
@@ -475,9 +506,368 @@ def make_hmx_kernel(
                 shared=True,
             )
 
-        blocking.for_blocks(m, rows, block)
+        blocking.for_blocks(m_sym, rows, block)
 
     return matmul_hmx
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeLayout:
+    """How :func:`make_decode_kernel` sizes per-worker weight streaming to fit VTCM."""
+
+    #: Maximum activation rows supported by the kernel's VTCM staging.
+    max_m: int
+    #: K-tiles (32 columns each) streamed per DMA task per worker.
+    k_chunk: int
+    #: Number of K-chunks per 32-column output tile (1 means whole column tile per DMA).
+    k_blocks: int
+    #: Total VTCM bytes (shared activation staging + ``workers`` private rings).
+    vtcm: int
+
+
+def decode_layout(
+    m: int | None,
+    n: int,
+    k: int,
+    *,
+    weights: str = "q4_0",
+    workers: int = 6,
+    max_m: int = 4,
+    k_chunk: int | None = None,
+    budget: int | None = None,
+) -> DecodeLayout:
+    """Plan the VTCM layout for :func:`make_decode_kernel` (small-batch HVX GEMV)."""
+    if weights not in WEIGHTS:
+        raise ValueError(f"unknown weights {weights!r}; expected one of {WEIGHTS}")
+    if n % TILE:
+        raise ValueError(f"n={n} must be a multiple of {TILE}")
+    if k % TILE and weights != "f16":
+        raise ValueError(f"k={k}: {weights} weights come in blocks of 32, k must be a multiple")
+    if m is None:
+        if not isinstance(max_m, int) or max_m < 1:
+            raise ValueError(f"max_m={max_m!r} must be a positive int")
+        max_rows = max_m
+    else:
+        if not isinstance(m, int) or m < 1:
+            raise ValueError(f"m={m!r} must be a positive int or None")
+        max_rows = m
+    kt = -(-k // TILE)
+    quantized = weights != "f16"
+    if k_chunk is not None and (not isinstance(k_chunk, int) or not 1 <= k_chunk <= kt):
+        raise ValueError(f"k_chunk={k_chunk!r} must be an int in 1..{kt}")
+    budget = hxl.vtcm_budget() if budget is None else budget
+
+    shared = hxl.vtcm_bytes((max_rows, kt * TILE), "float32") + hxl.vtcm_bytes(
+        (max_rows * kt, 32), "int32"
+    )
+    if quantized:
+        shared += hxl.vtcm_bytes((max_rows, kt), "int32")
+
+    def size(kc):
+        if quantized:
+            w_bytes = hxl.vtcm_bytes(
+                (kc, quant.TILE_BYTES[weights]),
+                "uint8",
+                stages=2,
+                pitch=quant.TILE_PITCH[weights],
+            )
+        else:
+            w_bytes = hxl.hmx_tiles_bytes(kc, stages=2)
+        y_bytes = hxl.vtcm_bytes((max_rows, TILE), "float32", stages=2)
+        return shared + workers * (w_bytes + y_bytes)
+
+    if k_chunk is not None:
+        kc = k_chunk
+    else:
+        most = blocking.largest(kt, lambda c: size(c) <= budget)
+        kc = blocking.balanced(kt, most) if most else 1
+    return DecodeLayout(max_rows, kc, -(-kt // kc), size(kc))
+
+
+def make_decode_kernel(
+    m: int | None,
+    n: int,
+    k: int,
+    *,
+    weights: str = "q4_0",
+    workers: int = 6,
+    max_m: int = 4,
+    k_chunk: int | None = None,
+    budget: int | None = None,
+):
+    """Low-latency HVX GEMV decode over the same tiled ``Wt`` as :func:`make_hmx_kernel`.
+
+    Intended for small batches (``m = 1..max_m``, default ``max_m=4``) where
+    32-row HMX padding and per-chunk team barriers waste bandwidth.  The team
+    stages and packs ``X`` once (Q8_0 per-32-element blocks for ``q4_0`` /
+    ``q8_0``, interleaved f16 word pairs for ``f16``), meets at a single
+    barrier, and then splits the ``n // 32`` output column tiles across the
+    ``workers`` independent per-worker DMA rings with zero barriers inside the
+    weight loop.  ``q4_0`` and ``q8_0`` use ``Q6_Vw_vrmpyacc_VwVbVb`` directly
+    on the tiled weights without dequantizing to fp16.
+    """
+    H = hxl.hvx
+    dynamic_m = m is None
+    plan = decode_layout(
+        m,
+        n,
+        k,
+        weights=weights,
+        workers=workers,
+        max_m=max_m,
+        k_chunk=k_chunk,
+        budget=budget,
+    )
+    max_rows, kc, k_blocks = plan.max_m, plan.k_chunk, plan.k_blocks
+    kt, n_col_tiles = -(-k // TILE), n // TILE
+    tail = k % TILE
+    quantized = weights != "f16"
+    if quantized:
+        w_type = hxl.Tensor((n_col_tiles * kt, quant.TILE_BYTES[weights]), "uint8")
+    else:
+        w_type = hxl.Tensor((n_col_tiles * kt, 1024), "float16")
+    m_sym = hxl.dynamic("m", "int32") if dynamic_m else m
+
+    @hxl.kernel()
+    def matmul_decode(
+        Wt: w_type,
+        X: hxl.Tensor((m_sym, k), "float32"),
+        Y: hxl.Tensor((m_sym, n), "float32"),
+    ):
+        # Shared activation buffers: written once before the independent GEMV loop.
+        x_raw = hxl.vtcm((max_rows, kt * TILE), "float32", name="x_raw")
+        x_pack = hxl.vtcm((max_rows * kt, 32), "int32", name="x_pack")
+        if quantized:
+            xd = hxl.vtcm((max_rows, kt), "int32", name="xd")
+        hxl.device_entry(workers=workers)
+
+        if quantized:
+            w_slots = hxl.vtcm(
+                (kc, quant.TILE_BYTES[weights]),
+                "uint8",
+                stages=2,
+                pitch=quant.TILE_PITCH[weights],
+                name="wq",
+            )
+            acc = hxl.local((max_rows * TILE,), "int32", name="acc")
+        else:
+            w_slots = hxl.hmx_tiles(kc, stages=2, name="w")
+            acc_lo = hxl.local((max_rows * TILE,), "int32", name="acc_lo")
+            acc_hi = hxl.local((max_rows * TILE,), "int32", name="acc_hi")
+        y_slots = hxl.vtcm((max_rows, TILE), "float32", stages=2, name="y")
+
+        # 1. Stage X once into shared VTCM and pack/quantize across all workers.
+        if tail:
+            with hxl.leader():
+                with hxl.serial(m_sym) as r:
+                    x_raw.vstore(r, (kt - 1) * TILE, hi.zero())
+        hi.copy_shared(hxl.rows(x_raw, 0, m_sym, cols=(0, k)), hxl.rows(X, 0, m_sym))
+
+        def pack_block(r, kb):
+            vx = x_raw.vload(r, kb * TILE)
+            if quantized:
+                amax = hi.reduce_max_f32(hi.abs_f32(vx))
+                d_a = hi.mul_f32(amax, hi.splat_f32(1.0 / 127.0))
+                xd.store(r, kb, hi.let(H.R_vextract_VR(d_a, 0)))
+                inv = hi.mul_f32(hi.inverse_f32_guard(amax), hi.splat_f32(127.0))
+                v_s = hi.mul_f32(vx, inv)
+                bias = H.V_vmux_QVV(
+                    H.Q_vcmp_gt_VsfVsf(v_s, hi.zero()),
+                    hi.splat_f32(0.5),
+                    hi.splat_f32(-0.5),
+                )
+                v_i32 = hi.let(H.Vw_equals_Vsf(hi.add_f32(v_s, bias)))
+                v_h = hi.let(H.Vh_vpack_VwVw_sat(v_i32, v_i32))
+                v_b = hi.let(H.Vb_vpack_VhVh_sat(v_h, v_h))
+                x_pack.vstore(r * kt + kb, 0, v_b)
+            else:
+                x_pack.vstore(r * kt + kb, 0, hi.f32_to_f16(vx, hi.zero()))
+
+        if not dynamic_m and m == 1:
+            with hxl.parallel(kt) as kb:
+                pack_block(0, kb)
+        else:
+            with hxl.parallel(m_sym * kt) as u:
+                pack_block(hi.let(u // kt, name="r"), hi.let(u % kt, name="kb"))
+        hxl.barrier()
+
+        # 2. Each worker independently streams its share of column tiles (0 barriers).
+        c_begin, c_count = hi.split(n_col_tiles)
+
+        def emit_zero_acc(single_row: bool):
+            if single_row:
+                if quantized:
+                    acc.vstore(0, H.V_vzero())
+                else:
+                    acc_lo.vstore(0, H.V_vzero())
+                    acc_hi.vstore(0, H.V_vzero())
+            else:
+                with hxl.serial(m_sym) as r:
+                    if quantized:
+                        acc.vstore(r * TILE, H.V_vzero())
+                    else:
+                        acc_lo.vstore(r * TILE, H.V_vzero())
+                        acc_hi.vstore(r * TILE, H.V_vzero())
+
+        def emit_dot_tile(w_buf, b, kb, single_row: bool):
+            if weights == "q4_0":
+                v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q4_0"]))[0]
+                mask_0f, v_eight = H.Vb_vsplat_R(0x0F), H.Vb_vsplat_R(8)
+                w_lo, w_hi = [], []
+                for p in range(4):
+                    vb = hi.let(w_buf.vload(b, 128 * p))
+                    w_lo.append(hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight)))
+                    w_hi.append(hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight)))
+
+                def acc_row(r):
+                    row_kb = kb if single_row else r * kt + kb
+                    s0 = hi.let(H.Vw_vrmpy_VbVb(w_lo[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
+                    s1 = hi.let(H.Vw_vrmpy_VbVb(w_hi[0], H.V_vsplat_R(x_pack.load(row_kb, 1))))
+                    for p in range(1, 4):
+                        s0 = hi.let(
+                            H.Vw_vrmpyacc_VwVbVb(
+                                s0, w_lo[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p))
+                            )
+                        )
+                        s1 = hi.let(
+                            H.Vw_vrmpyacc_VwVbVb(
+                                s1, w_hi[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p + 1))
+                            )
+                        )
+                    dot_sf = hi.let(H.Vsf_equals_Vw(H.Vw_vadd_VwVw(s0, s1)))
+                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
+                    term = hi.let(H.Vqf32_vmpy_VsfVsf(dot_sf, d_comb))
+                    off = 0 if single_row else r * TILE
+                    acc.vstore(off, H.Vqf32_vadd_Vqf32Vqf32(acc.vload(off), term))
+
+                if single_row:
+                    acc_row(0)
+                else:
+                    with hxl.serial(m_sym) as r:
+                        acc_row(r)
+            elif weights == "q8_0":
+                v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q8_0"]))[0]
+                wp = [w_buf.vload(b, 128 * p) for p in range(8)]
+
+                def acc_row(r):
+                    row_kb = kb if single_row else r * kt + kb
+                    s = hi.let(H.Vw_vrmpy_VbVb(wp[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
+                    for p in range(1, 8):
+                        s = hi.let(
+                            H.Vw_vrmpyacc_VwVbVb(s, wp[p], H.V_vsplat_R(x_pack.load(row_kb, p)))
+                        )
+                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
+                    term = hi.let(H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vw(s), d_comb))
+                    off = 0 if single_row else r * TILE
+                    acc.vstore(off, H.Vqf32_vadd_Vqf32Vqf32(acc.vload(off), term))
+
+                if single_row:
+                    acc_row(0)
+                else:
+                    with hxl.serial(m_sym) as r:
+                        acc_row(r)
+            else:
+                for p in range(16):
+                    wp = w_buf.vload(b, 64 * p)
+
+                    def acc_row(r, wp=wp, p=p):
+                        row_kb = kb if single_row else r * kt + kb
+                        prod = hi.let(H.Wqf32_vmpy_VhfVhf(wp, H.V_vsplat_R(x_pack.load(row_kb, p))))
+                        off = 0 if single_row else r * TILE
+                        lo_sum = H.Vqf32_vadd_Vqf32Vqf32(acc_lo.vload(off), H.V_lo_W(prod))
+                        hi_sum = H.Vqf32_vadd_Vqf32Vqf32(acc_hi.vload(off), H.V_hi_W(prod))
+                        acc_lo.vstore(off, lo_sum)
+                        acc_hi.vstore(off, hi_sum)
+
+                    if single_row:
+                        acc_row(0)
+                    else:
+                        with hxl.serial(m_sym) as r:
+                            acc_row(r)
+
+        def emit_store_y(y_buf, single_row: bool):
+            if single_row:
+                if quantized:
+                    y_buf.vstore(0, 0, hi.from_qf32(acc.vload(0)))
+                else:
+                    total = H.Vqf32_vadd_Vqf32Vqf32(acc_lo.vload(0), acc_hi.vload(0))
+                    y_buf.vstore(0, 0, hi.from_qf32(total))
+            else:
+                with hxl.serial(m_sym) as r:
+                    off = r * TILE
+                    if quantized:
+                        y_buf.vstore(r, 0, hi.from_qf32(acc.vload(off)))
+                    else:
+                        total = H.Vqf32_vadd_Vqf32Vqf32(acc_lo.vload(off), acc_hi.vload(off))
+                        y_buf.vstore(r, 0, hi.from_qf32(total))
+
+        def compute(t, ins, outs):
+            w_buf, y_buf = ins[0], outs[0]
+            if k_blocks == 1:
+                kb0, k_cnt = 0, kt
+            else:
+                kb_idx = hi.let(t % k_blocks, name="kb_idx")
+                kb0 = hi.let(kb_idx * kc, name="kb0")
+                k_cnt = kc if kt % kc == 0 else hi.let(hxl.min(kc, kt - kb0), name="k_cnt")
+
+            def run_mode(single_row: bool):
+                if k_blocks == 1:
+                    emit_zero_acc(single_row)
+                else:
+                    with hxl.if_(kb_idx == 0):
+                        with hxl.then_():
+                            emit_zero_acc(single_row)
+                with hxl.serial(k_cnt) as b:
+                    emit_dot_tile(w_buf, b, b if k_blocks == 1 else kb0 + b, single_row)
+                if k_blocks == 1:
+                    emit_store_y(y_buf, single_row)
+                else:
+                    with hxl.if_(kb_idx == k_blocks - 1):
+                        with hxl.then_():
+                            emit_store_y(y_buf, single_row)
+
+            if (not dynamic_m and m == 1) or (dynamic_m and max_rows == 1):
+                run_mode(True)
+            elif not dynamic_m:
+                run_mode(False)
+            else:
+                with hxl.if_(m_sym == 1):
+                    with hxl.then_():
+                        run_mode(True)
+                    with hxl.else_():
+                        run_mode(False)
+
+        if k_blocks == 1:
+            hxl.stream(
+                c_count,
+                loads=[(w_slots, lambda t: hxl.rows(Wt, (c_begin + t) * kt, kt))],
+                stores=[
+                    (y_slots, lambda t: hxl.rows(Y, 0, m_sym, cols=((c_begin + t) * TILE, TILE)))
+                ],
+                compute=compute,
+            )
+        else:
+            m_expr = m_sym if dynamic_m else IntImm("int32", m_sym)
+
+            def load_chunk(t):
+                c = c_begin + t // k_blocks
+                kb0 = (t % k_blocks) * kc
+                cnt = kc if kt % kc == 0 else hxl.min(kc, kt - kb0)
+                return hxl.rows(Wt, c * kt + kb0, cnt)
+
+            def store_col(t):
+                c = c_begin + t // k_blocks
+                nr = prim.if_then_else((t % k_blocks) == (k_blocks - 1), m_expr, IntImm("int32", 0))
+                return hxl.rows(Y, 0, nr, cols=(c * TILE, TILE))
+
+            hxl.stream(
+                c_count * k_blocks,
+                loads=[(w_slots, load_chunk)],
+                stores=[(y_slots, store_col)],
+                compute=compute,
+            )
+
+    return matmul_decode
 
 
 def hmx_inputs(m: int, n: int, k: int, seed: int = 0, *, weights: str = "f16"):

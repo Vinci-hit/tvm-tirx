@@ -417,6 +417,44 @@ def test_matmul_hmx_with_one_dequant_buffer_is_a_race(workers):
     assert all("w16" in f.message for f in report.findings), report.format()
 
 
+@pytest.mark.parametrize("weights", ["f16", "q4_0", "q8_0"])
+def test_matmul_hmx_dynamic_m(weights):
+    kernel = matmul.make_hmx_kernel(None, 128, 64, weights=weights, m_block=32, workers=6)
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    for m in (1, 7, 32, 70):
+        data = matmul.hmx_inputs(m, 128, 64, seed=m, weights=weights)
+        assert_clean(kernel.check(data, ref, rtol=2e-3, atol=1e-3))
+
+
+@pytest.mark.parametrize("weights", ["f16", "q4_0", "q8_0"])
+@pytest.mark.parametrize("k_chunk", [None, 1])
+def test_matmul_decode_dynamic_m(weights, k_chunk):
+    kernel = matmul.make_decode_kernel(
+        None, 192, 64, weights=weights, max_m=4, k_chunk=k_chunk, workers=6
+    )
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    for m in (1, 3, 4):
+        data = matmul.hmx_inputs(m, 192, 64, seed=m, weights=weights)
+        # Ternary {-1, 0, +1} activations quantize without rounding error (verifies every lane).
+        rng = np.random.default_rng(100 + m)
+        data["X"] = rng.integers(-1, 2, size=(m, 64)).astype(np.float32)
+        assert_clean(kernel.check(data, ref, rtol=2e-3, atol=1e-3))
+        # Random float32 activations: matches within Q8_0 dynamic quantization tolerance.
+        rand_data = matmul.hmx_inputs(m, 192, 64, seed=200 + m, weights=weights)
+        tol = 2e-3 if weights == "f16" else 2.5e-2
+        assert_clean(kernel.check(rand_data, ref, rtol=tol, atol=tol))
+
+
+def test_matmul_decode_layout_fits_sm8750_budget():
+    budget = hxl.vtcm_budget()
+    for weights in matmul.WEIGHTS:
+        plan = matmul.decode_layout(None, 4096, 14336, weights=weights, max_m=4)
+        assert plan.vtcm <= budget, (weights, plan)
+    # q4_0 and q8_0 stream an entire column tile of k=14336 in one DMA chunk.
+    assert matmul.decode_layout(None, 4096, 14336, weights="q4_0").k_blocks == 1
+    assert matmul.decode_layout(None, 4096, 14336, weights="q8_0").k_blocks == 1
+
+
 # One KV block (decode); two query row tiles with the window mask, where some rows
 # lose whole blocks at the start and others at the end; d = 128.
 FA_CASES = [(1, 64, 64, False), (8, 256, 128, False), (40, 192, 64, True), (32, 256, 64, True)]
