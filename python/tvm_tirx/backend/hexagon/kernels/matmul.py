@@ -1395,6 +1395,30 @@ def hmx_reference(Wt, X, *, weights: str = "f16", **_):
     return {"Y": (x16 @ w_t.astype(np.float32)).astype(np.float16).astype(np.float32)}
 
 
+def decode_reference(Wt, X, *, weights: str = "f16", **_):
+    """Exact f32 dequantize + f32 accumulate reference for :func:`make_decode_kernel`.
+
+    Unlike :func:`hmx_reference`, quantized weights are dequantized directly in
+    float32 (``q * d``, matching ggml's CPU ``dequantize_row_<fmt>``) and the
+    output is not rounded through fp16.
+    """
+    from tvm_tirx.backend.hexagon import hmx  # pylint: disable=import-outside-toplevel
+
+    k = X.shape[1]
+    kt = -(-k // TILE)
+    if weights == "f16":
+        w_t = np.block(
+            [[hmx.from_tile(Wt[c * kt + d]) for c in range(Wt.shape[0] // kt)] for d in range(kt)]
+        )[:k]
+        x_in = X.astype(np.float16).astype(np.float32)
+    else:
+        n = Wt.shape[0] // kt * TILE
+        d, q = quant.untile(Wt, weights, n, k)
+        w_t = (q.astype(np.float32) * d.astype(np.float32)[..., None]).reshape(n, k).T
+        x_in = X.astype(np.float32)
+    return {"Y": (x_in @ w_t.astype(np.float32)).astype(np.float32)}
+
+
 #: Bytes of A rows one batched task streams at most (a slot; two are in flight).
 BATCHED_SLOT_BYTES = 64 * 1024
 

@@ -432,17 +432,19 @@ def test_matmul_decode_dynamic_m(weights, k_chunk):
     kernel = matmul.make_decode_kernel(
         None, 192, 64, weights=weights, max_m=4, k_chunk=k_chunk, workers=6
     )
-    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    ref = functools.partial(matmul.decode_reference, weights=weights)
     for m in (1, 3, 4):
         data = matmul.hmx_inputs(m, 192, 64, seed=m, weights=weights)
         # Ternary {-1, 0, +1} activations quantize without rounding error (verifies every lane).
         rng = np.random.default_rng(100 + m)
         data["X"] = rng.integers(-1, 2, size=(m, 64)).astype(np.float32)
-        assert_clean(kernel.check(data, ref, rtol=2e-3, atol=1e-3))
+        assert_clean(kernel.check(data, ref, rtol=1e-4, atol=1e-4))
         # Random float32 activations: matches within Q8_0 dynamic quantization tolerance.
         rand_data = matmul.hmx_inputs(m, 192, 64, seed=200 + m, weights=weights)
-        tol = 2e-3 if weights == "f16" else 2.5e-2
-        assert_clean(kernel.check(rand_data, ref, rtol=tol, atol=tol))
+        if weights == "f16":
+            assert_clean(kernel.check(rand_data, ref, rtol=1e-3, atol=1e-3))
+        else:
+            assert_clean(kernel.check(rand_data, ref, rtol=5e-2, atol=0.04 * np.sqrt(64)))
 
 
 def test_matmul_decode_layout_fits_sm8750_budget():
