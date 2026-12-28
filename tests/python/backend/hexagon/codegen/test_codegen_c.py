@@ -126,8 +126,17 @@ def test_emit_c_dynamic_matmul_and_decode(weights):
     c_src = codegen_c.emit_c({f"mm_dyn_{weights}": prefill, f"mm_dec_{weights}": decode})
     assert f"int __tvm_ffi_mm_dyn_{weights}(" in c_src
     assert f"int __tvm_ffi_mm_dec_{weights}(" in c_src
+    # Decode keeps loop-carried accumulators in IEEE float32 (scalarized acc1 for m==1,
+    # acc[4] for m>1) and disables clang unrolling on the k-tile loop to prevent qf32 spills.
+    dec_c = codegen_c.emit_c({f"mm_dec_{weights}": decode})
+    assert "HVX_Vector acc1;" in dec_c
+    assert "HVX_Vector acc[4];" in dec_c
+    assert "acc_lo" not in dec_c and "acc_hi" not in dec_c
+    assert "#pragma clang loop unroll(disable)" in dec_c
+    assert "Q6_Vqf32_vadd_Vqf32Vsf(" in dec_c
     if weights != "f16":
-        assert "Q6_Vw_vrmpyacc_VwVbVb(" in c_src
+        assert "Q6_Vw_vrmpyacc_VwVbVb(" in dec_c
+        assert "Q6_Vqf32_vadd_Vqf32Vqf32(" not in dec_c
 
 
 @pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
@@ -140,6 +149,12 @@ def test_emit_c_w8a8_matmul(weights):
     assert "Q6_Vb_vasr_VhVhR_rnd_sat(" in c_src
     assert "Q6_Vw_vrmpyacc_VwVubVb(" in c_src
     assert "Q6_Ww_vunpack_Vh(" in c_src
+    # Multi-group W8A8 (n_groups=3) disables unrolling on the group loop and accumulates in f32.
+    multi = matmul.make_w8a8_kernel(None, 128, 4160, weights=weights, nc=2, m_block=64, workers=6)
+    multi_c = codegen_c.emit_c({f"mm_w8a8_mg_{weights}": multi})
+    assert "#pragma clang loop unroll(disable)" in multi_c
+    assert "Q6_Vqf32_vadd_Vqf32Vsf(" in multi_c
+    assert "Q6_Vqf32_vadd_Vqf32Vqf32(" not in multi_c
 
 
 def test_clang_flags_for_sm8750():
@@ -163,6 +178,9 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         "mm_q4": matmul.make_hmx_kernel(64, 128, 64, weights="q4_0", workers=6),
         "mm_q4_dyn": matmul.make_hmx_kernel(None, 128, 64, weights="q4_0", m_block=32, workers=6),
         "mm_q4_dec": matmul.make_decode_kernel(None, 192, 64, weights="q4_0", max_m=4, workers=6),
+        "mm_f16_dec": matmul.make_decode_kernel(
+            None, 192, 64, weights="f16", max_m=4, k_chunk=1, workers=6
+        ),
         "mm_q4_w8a8": matmul.make_w8a8_kernel(
             None, 128, 64, weights="q4_0", nc=2, m_block=64, workers=6
         ),
@@ -186,5 +204,6 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         assert "__tvm_ffi_mm_q4" in nm.stdout
         assert "__tvm_ffi_mm_q4_dyn" in nm.stdout
         assert "__tvm_ffi_mm_q4_dec" in nm.stdout
+        assert "__tvm_ffi_mm_f16_dec" in nm.stdout
         assert "__tvm_ffi_mm_q4_w8a8" in nm.stdout
         assert "__tvm_ffi_mm_q8_w8a8" in nm.stdout

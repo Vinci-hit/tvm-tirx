@@ -1122,6 +1122,8 @@ def make_decode_kernel(
             xd = hxl.vtcm((max_rows, kt), "int32", name="xd")
         hxl.device_entry(workers=workers)
 
+        uses_single = (not dynamic_m and m == 1) or dynamic_m
+        uses_multi = (not dynamic_m and m > 1) or (dynamic_m and max_rows > 1)
         if quantized:
             w_slots = hxl.vtcm(
                 (kc, quant.TILE_BYTES[weights]),
@@ -1130,11 +1132,13 @@ def make_decode_kernel(
                 pitch=quant.TILE_PITCH[weights],
                 name="wq",
             )
-            acc = hxl.local((max_rows * TILE,), "int32", name="acc")
         else:
             w_slots = hxl.hmx_tiles(kc, stages=2, name="w")
-            acc_lo = hxl.local((max_rows * TILE,), "int32", name="acc_lo")
-            acc_hi = hxl.local((max_rows * TILE,), "int32", name="acc_hi")
+        # Keep loop-carried and call-spanning accumulators in IEEE float32 (never raw qf32):
+        # HVX v79 drops 4 hidden qf32 bits on vmem stack stores, and QuIC clang's qfp spill
+        # pass can miscompile spilled qf32 loop-carried PHIs.
+        acc1 = hxl.local((TILE,), "float32", name="acc1") if uses_single else None
+        acc = hxl.local((max_rows * TILE,), "float32", name="acc") if uses_multi else None
         y_slots = hxl.vtcm((max_rows, TILE), "float32", stages=2, name="y")
 
         # 1. Stage X once into shared VTCM and pack/quantize across all workers.
@@ -1177,110 +1181,128 @@ def make_decode_kernel(
 
         def emit_zero_acc(single_row: bool):
             if single_row:
-                if quantized:
-                    acc.vstore(0, H.V_vzero())
-                else:
-                    acc_lo.vstore(0, H.V_vzero())
-                    acc_hi.vstore(0, H.V_vzero())
+                acc1.vstore(0, H.V_vzero())
             else:
                 with hxl.serial(m_sym) as r:
-                    if quantized:
-                        acc.vstore(r * TILE, H.V_vzero())
-                    else:
-                        acc_lo.vstore(r * TILE, H.V_vzero())
-                        acc_hi.vstore(r * TILE, H.V_vzero())
+                    acc.vstore(r * TILE, H.V_vzero())
 
         def emit_dot_tile(w_buf, b, kb, single_row: bool):
             if weights == "q4_0":
-                v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q4_0"]))[0]
                 mask_0f, v_eight = H.Vb_vsplat_R(0x0F), H.Vb_vsplat_R(8)
-                w_lo, w_hi = [], []
-                for p in range(4):
-                    vb = hi.let(w_buf.vload(b, 128 * p))
-                    w_lo.append(hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight)))
-                    w_hi.append(hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight)))
-
-                def acc_row(r):
-                    row_kb = kb if single_row else r * kt + kb
-                    s0 = hi.let(H.Vw_vrmpy_VbVb(w_lo[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
-                    s1 = hi.let(H.Vw_vrmpy_VbVb(w_hi[0], H.V_vsplat_R(x_pack.load(row_kb, 1))))
+                if single_row:
+                    # Stream one nibble plane at a time so live HVX regs stay <= 10 (0 spills).
+                    vb0 = hi.let(w_buf.vload(b, 0))
+                    w_lo0 = hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb0, mask_0f), v_eight))
+                    w_hi0 = hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb0, 4), v_eight))
+                    s0 = hi.let(H.Vw_vrmpy_VbVb(w_lo0, H.V_vsplat_R(x_pack.load(kb, 0))))
+                    s1 = hi.let(H.Vw_vrmpy_VbVb(w_hi0, H.V_vsplat_R(x_pack.load(kb, 1))))
                     for p in range(1, 4):
+                        vb = hi.let(w_buf.vload(b, 128 * p))
+                        w_lo = hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight))
+                        w_hi = hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight))
                         s0 = hi.let(
-                            H.Vw_vrmpyacc_VwVbVb(
-                                s0, w_lo[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p))
-                            )
+                            H.Vw_vrmpyacc_VwVbVb(s0, w_lo, H.V_vsplat_R(x_pack.load(kb, 2 * p)))
                         )
                         s1 = hi.let(
-                            H.Vw_vrmpyacc_VwVbVb(
-                                s1, w_hi[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p + 1))
-                            )
+                            H.Vw_vrmpyacc_VwVbVb(s1, w_hi, H.V_vsplat_R(x_pack.load(kb, 2 * p + 1)))
                         )
                     dot_sf = hi.let(H.Vsf_equals_Vw(H.Vw_vadd_VwVw(s0, s1)))
-                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
+                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q4_0"]))[0]
+                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(0, kb)))
                     term = hi.let(H.Vqf32_vmpy_VsfVsf(dot_sf, d_comb))
-                    off = 0 if single_row else r * TILE
-                    acc.vstore(off, H.Vqf32_vadd_Vqf32Vqf32(acc.vload(off), term))
-
-                if single_row:
-                    acc_row(0)
+                    acc1.vstore(0, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc1.vload(0))))
                 else:
-                    with hxl.serial(m_sym) as r:
-                        acc_row(r)
+                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q4_0"]))[0]
+                    w_lo, w_hi = [], []
+                    for p in range(4):
+                        vb = hi.let(w_buf.vload(b, 128 * p))
+                        w_lo.append(hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight)))
+                        w_hi.append(hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight)))
+                    with hxl.serial(m_sym, unroll=False) as r:
+                        row_kb = r * kt + kb
+                        s0 = hi.let(H.Vw_vrmpy_VbVb(w_lo[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
+                        s1 = hi.let(H.Vw_vrmpy_VbVb(w_hi[0], H.V_vsplat_R(x_pack.load(row_kb, 1))))
+                        for p in range(1, 4):
+                            s0 = hi.let(
+                                H.Vw_vrmpyacc_VwVbVb(
+                                    s0, w_lo[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p))
+                                )
+                            )
+                            s1 = hi.let(
+                                H.Vw_vrmpyacc_VwVbVb(
+                                    s1, w_hi[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p + 1))
+                                )
+                            )
+                        dot_sf = hi.let(H.Vsf_equals_Vw(H.Vw_vadd_VwVw(s0, s1)))
+                        d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
+                        term = hi.let(H.Vqf32_vmpy_VsfVsf(dot_sf, d_comb))
+                        off = r * TILE
+                        acc.vstore(off, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc.vload(off))))
             elif weights == "q8_0":
-                v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q8_0"]))[0]
-                wp = [w_buf.vload(b, 128 * p) for p in range(8)]
-
-                def acc_row(r):
-                    row_kb = kb if single_row else r * kt + kb
-                    s = hi.let(H.Vw_vrmpy_VbVb(wp[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
+                if single_row:
+                    s = hi.let(H.Vw_vrmpy_VbVb(w_buf.vload(b, 0), H.V_vsplat_R(x_pack.load(kb, 0))))
                     for p in range(1, 8):
                         s = hi.let(
-                            H.Vw_vrmpyacc_VwVbVb(s, wp[p], H.V_vsplat_R(x_pack.load(row_kb, p)))
+                            H.Vw_vrmpyacc_VwVbVb(
+                                s, w_buf.vload(b, 128 * p), H.V_vsplat_R(x_pack.load(kb, p))
+                            )
                         )
-                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
+                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q8_0"]))[0]
+                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(0, kb)))
                     term = hi.let(H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vw(s), d_comb))
-                    off = 0 if single_row else r * TILE
-                    acc.vstore(off, H.Vqf32_vadd_Vqf32Vqf32(acc.vload(off), term))
+                    acc1.vstore(0, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc1.vload(0))))
+                else:
+                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q8_0"]))[0]
+                    wp = [w_buf.vload(b, 128 * p) for p in range(8)]
+                    with hxl.serial(m_sym, unroll=False) as r:
+                        row_kb = r * kt + kb
+                        s = hi.let(H.Vw_vrmpy_VbVb(wp[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
+                        for p in range(1, 8):
+                            s = hi.let(
+                                H.Vw_vrmpyacc_VwVbVb(s, wp[p], H.V_vsplat_R(x_pack.load(row_kb, p)))
+                            )
+                        d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
+                        term = hi.let(H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vw(s), d_comb))
+                        off = r * TILE
+                        acc.vstore(off, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc.vload(off))))
+            else:
+
+                def acc_f16_row(r):
+                    row_kb = kb if single_row else r * kt + kb
+                    prod0 = hi.let(
+                        H.Wqf32_vmpy_VhfVhf(w_buf.vload(b, 0), H.V_vsplat_R(x_pack.load(row_kb, 0)))
+                    )
+                    lo_q = hi.let(H.V_lo_W(prod0))
+                    hi_q = hi.let(H.V_hi_W(prod0))
+                    for p in range(1, 16):
+                        prod = hi.let(
+                            H.Wqf32_vmpy_VhfVhf(
+                                w_buf.vload(b, 64 * p), H.V_vsplat_R(x_pack.load(row_kb, p))
+                            )
+                        )
+                        lo_q = hi.let(H.Vqf32_vadd_Vqf32Vqf32(lo_q, H.V_lo_W(prod)))
+                        hi_q = hi.let(H.Vqf32_vadd_Vqf32Vqf32(hi_q, H.V_hi_W(prod)))
+                    tile_qf = hi.let(H.Vqf32_vadd_Vqf32Vqf32(lo_q, hi_q))
+                    if single_row:
+                        acc1.vstore(0, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(tile_qf, acc1.vload(0))))
+                    else:
+                        off = r * TILE
+                        acc.vstore(
+                            off, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(tile_qf, acc.vload(off)))
+                        )
 
                 if single_row:
-                    acc_row(0)
+                    acc_f16_row(0)
                 else:
-                    with hxl.serial(m_sym) as r:
-                        acc_row(r)
-            else:
-                for p in range(16):
-                    wp = w_buf.vload(b, 64 * p)
-
-                    def acc_row(r, wp=wp, p=p):
-                        row_kb = kb if single_row else r * kt + kb
-                        prod = hi.let(H.Wqf32_vmpy_VhfVhf(wp, H.V_vsplat_R(x_pack.load(row_kb, p))))
-                        off = 0 if single_row else r * TILE
-                        lo_sum = H.Vqf32_vadd_Vqf32Vqf32(acc_lo.vload(off), H.V_lo_W(prod))
-                        hi_sum = H.Vqf32_vadd_Vqf32Vqf32(acc_hi.vload(off), H.V_hi_W(prod))
-                        acc_lo.vstore(off, lo_sum)
-                        acc_hi.vstore(off, hi_sum)
-
-                    if single_row:
-                        acc_row(0)
-                    else:
-                        with hxl.serial(m_sym) as r:
-                            acc_row(r)
+                    with hxl.serial(m_sym, unroll=False) as r:
+                        acc_f16_row(r)
 
         def emit_store_y(y_buf, single_row: bool):
             if single_row:
-                if quantized:
-                    y_buf.vstore(0, 0, hi.from_qf32(acc.vload(0)))
-                else:
-                    total = H.Vqf32_vadd_Vqf32Vqf32(acc_lo.vload(0), acc_hi.vload(0))
-                    y_buf.vstore(0, 0, hi.from_qf32(total))
+                y_buf.vstore(0, 0, acc1.vload(0))
             else:
                 with hxl.serial(m_sym) as r:
-                    off = r * TILE
-                    if quantized:
-                        y_buf.vstore(r, 0, hi.from_qf32(acc.vload(off)))
-                    else:
-                        total = H.Vqf32_vadd_Vqf32Vqf32(acc_lo.vload(off), acc_hi.vload(off))
-                        y_buf.vstore(r, 0, hi.from_qf32(total))
+                    y_buf.vstore(r, 0, acc.vload(r * TILE))
 
         def compute(t, ins, outs):
             w_buf, y_buf = ins[0], outs[0]
@@ -1298,7 +1320,7 @@ def make_decode_kernel(
                     with hxl.if_(kb_idx == 0):
                         with hxl.then_():
                             emit_zero_acc(single_row)
-                with hxl.serial(k_cnt) as b:
+                with hxl.serial(k_cnt, unroll=False) as b:
                     emit_dot_tile(w_buf, b, b if k_blocks == 1 else kb0 + b, single_row)
                 if k_blocks == 1:
                     emit_store_y(y_buf, single_row)

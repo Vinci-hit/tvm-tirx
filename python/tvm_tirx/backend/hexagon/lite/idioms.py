@@ -983,7 +983,6 @@ def w8a8_rescale_weight_superblock(
     v_inv127_sf = let(
         H.V_vmux_QVV(q_pos, mul_f32(inverse_f32(v_max_sf), splat_f32(127.0)), H.V_vzero())
     )
-    v_inv127_qf = to_qf32(v_inv127_sf)
 
     v_128p5 = H.V_vsplat_R(f32_bits(128.5))
     v_zp_80 = H.Vb_vsplat_R(0x80)
@@ -999,15 +998,12 @@ def w8a8_rescale_weight_superblock(
     v_l1_loc.vstore(0, H.V_vzero())
 
     with T.serial(kt_cnt) as k:
-        v_sc_qf = let(
-            H.V_lo_W(
-                H.Wqf32_vmpy_VhfVhf(H.Vh_vshuff_Vh(w_src.vload(src_base + k, scale_off)), v_one_f16)
-            )
-        )
+        v_sc_h = H.Vh_vshuff_Vh(w_src.vload(src_base + k, scale_off))
+        v_sc_sf = let(H.Vsf_equals_Vqf32(H.V_lo_W(H.Wqf32_vmpy_VhfVhf(v_sc_h, v_one_f16))))
         v_m_u8 = let(
             H.Vw_equals_Vsf(
                 H.Vsf_equals_Vqf32(
-                    H.Vqf32_vadd_Vqf32Vsf(H.Vqf32_vmpy_Vqf32Vqf32(v_sc_qf, v_inv127_qf), v_128p5)
+                    H.Vqf32_vadd_Vqf32Vsf(H.Vqf32_vmpy_VsfVsf(v_sc_sf, v_inv127_sf), v_128p5)
                 )
             )
         )
@@ -1100,42 +1096,35 @@ def w8a8_rows_from_tiles(
             v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
             v_dw_qf = to_qf32(w_scales.vload(c, 0))
             vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
-            vp_i32_01 = let(H.Ww_vunpack_Vh(H.V_lo_W(vp_i16)))
-            vp_i32_23 = let(H.Ww_vunpack_Vh(H.V_hi_W(vp_i16)))
-            v_f32 = (
-                H.Vsf_equals_Vw(H.V_lo_W(vp_i32_01)),
-                H.Vsf_equals_Vw(H.V_hi_W(vp_i32_01)),
-                H.Vsf_equals_Vw(H.V_lo_W(vp_i32_23)),
-                H.Vsf_equals_Vw(H.V_hi_W(vp_i32_23)),
-            )
-            for q in range(4):
-                v_da = H.V_vsplat_R(act_scales.load(0, row0 + q))
-                prod = H.Vqf32_vmpy_Vqf32Vqf32(H.Vqf32_vmpy_VsfVsf(v_f32[q], v_da), v_dw_qf)
-                dst.vstore(row0 + q, c * F32_LANES, from_qf32(prod))
+            for pair_idx, half_i16 in enumerate((H.V_lo_W(vp_i16), H.V_hi_W(vp_i16))):
+                vp_i32 = let(H.Ww_vunpack_Vh(half_i16))
+                for sub, v_i32 in enumerate((H.V_lo_W(vp_i32), H.V_hi_W(vp_i32))):
+                    q = 2 * pair_idx + sub
+                    v_f32 = H.Vsf_equals_Vw(v_i32)
+                    v_da = H.V_vsplat_R(act_scales.load(0, row0 + q))
+                    prod = H.Vqf32_vmpy_Vqf32Vqf32(H.Vqf32_vmpy_VsfVsf(v_f32, v_da), v_dw_qf)
+                    dst.vstore(row0 + q, c * F32_LANES, from_qf32(prod))
         else:
-            acc = [local((32,), "int32", name=f"yacc{q}") for q in range(4)]
+            acc = [local((32,), "float32", name=f"yacc{q}") for q in range(4)]
+            z = zero()
             for q in range(4):
-                acc[q].vstore(0, H.V_vzero())
-            with T.serial(n_groups) as g:
+                acc[q].vstore(0, z)
+            with T.serial(n_groups, unroll=False if n_groups > 2 else None) as g:
                 tidx = let(((g * mt64 + rt) * nc + c) * 2, name="tidx")
                 v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
                 v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
                 v_dw_qf = to_qf32(w_scales.vload(c * n_groups + g, 0))
                 vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
-                vp_i32_01 = let(H.Ww_vunpack_Vh(H.V_lo_W(vp_i16)))
-                vp_i32_23 = let(H.Ww_vunpack_Vh(H.V_hi_W(vp_i16)))
-                v_f32 = (
-                    H.Vsf_equals_Vw(H.V_lo_W(vp_i32_01)),
-                    H.Vsf_equals_Vw(H.V_hi_W(vp_i32_01)),
-                    H.Vsf_equals_Vw(H.V_lo_W(vp_i32_23)),
-                    H.Vsf_equals_Vw(H.V_hi_W(vp_i32_23)),
-                )
-                for q in range(4):
-                    v_da = H.V_vsplat_R(act_scales.load(g, row0 + q))
-                    prod = H.Vqf32_vmpy_Vqf32Vqf32(H.Vqf32_vmpy_VsfVsf(v_f32[q], v_da), v_dw_qf)
-                    acc[q].vstore(0, H.Vqf32_vadd_Vqf32Vqf32(acc[q].vload(0), prod))
+                for pair_idx, half_i16 in enumerate((H.V_lo_W(vp_i16), H.V_hi_W(vp_i16))):
+                    vp_i32 = let(H.Ww_vunpack_Vh(half_i16))
+                    for sub, v_i32 in enumerate((H.V_lo_W(vp_i32), H.V_hi_W(vp_i32))):
+                        q = 2 * pair_idx + sub
+                        v_f32 = H.Vsf_equals_Vw(v_i32)
+                        v_da = H.V_vsplat_R(act_scales.load(g, row0 + q))
+                        prod = H.Vqf32_vmpy_Vqf32Vqf32(H.Vqf32_vmpy_VsfVsf(v_f32, v_da), v_dw_qf)
+                        acc[q].vstore(0, from_qf32(H.Vqf32_vadd_Vqf32Vsf(prod, acc[q].vload(0))))
             for q in range(4):
-                dst.vstore(row0 + q, c * F32_LANES, from_qf32(acc[q].vload(0)))
+                dst.vstore(row0 + q, c * F32_LANES, acc[q].vload(0))
 
 
 # ---------------------------------------------------------------------------
