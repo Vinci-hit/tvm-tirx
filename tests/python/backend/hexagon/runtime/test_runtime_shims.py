@@ -23,6 +23,7 @@ there is one, also builds two shims for the DSP to check where their
 ``syncht`` lands in the machine code.
 """
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -121,26 +122,67 @@ LIBC_STUBS = {
 }
 
 
-def hexagon_disassembly(tmp_path, source, function):
-    """``function`` of ``source`` built for Hexagon v73 at -O2, disassembled."""
-    for suffix in ("", "-20", "-19", "-18"):
+def _find_hexagon_toolchain():
+    """Find a ``(clang, llvm-objdump, is_sdk)`` pair able to target Hexagon."""
+    sdk_cc = os.environ.get("HEXAGON_CLANG")
+    if sdk_cc:
+        sdk_cc = shutil.which(sdk_cc) or (sdk_cc if Path(sdk_cc).is_file() else None)
+    if not sdk_cc:
+        for env_root in ("HEXAGON_TOOLCHAIN", "HEXAGON_TOOLS_ROOT", "DEFAULT_HEXAGON_TOOLS_ROOT"):
+            tc = os.environ.get(env_root)
+            if tc:
+                cand = Path(tc) / "bin" / "hexagon-clang"
+                if cand.is_file():
+                    sdk_cc = str(cand)
+                    break
+    if not sdk_cc:
+        sdk_cc = shutil.which("hexagon-clang")
+    if sdk_cc:
+        cc_path = Path(sdk_cc)
+        for name in ("hexagon-llvm-objdump", "llvm-objdump"):
+            sibling = cc_path.with_name(name)
+            if sibling.is_file():
+                return str(cc_path), str(sibling), True
+            found = shutil.which(name)
+            if found:
+                return str(cc_path), found, True
+    for suffix in ("", "-23", "-22", "-21", "-20", "-19", "-18"):
         cc, dump = shutil.which(f"clang{suffix}"), shutil.which(f"llvm-objdump{suffix}")
         if cc and dump:
-            break
-    else:
+            return cc, dump, False
+    return None
+
+
+def _build_dsp_object(tmp_path, source, *, mcpu="hexagonv73", extra_flags=()):
+    found = _find_hexagon_toolchain()
+    if found is None:
         pytest.skip("no clang and llvm-objdump")
-    for name, text in LIBC_STUBS.items():
-        (tmp_path / name).write_text(text)
-    resource = subprocess.run(
-        [cc, "-print-resource-dir"], capture_output=True, text=True, check=True
-    ).stdout.strip()
+    cc, dump, is_sdk = found
     obj = tmp_path / "shim.o"
-    # A host-only clang has no Hexagon target: skip then, fail on anything else.
-    build = subprocess.run(
-        [
+    if is_sdk:
+        cmd = [
+            cc,
+            "-std=c11",
+            f"-mcpu={mcpu}",
+            "-O2",
+            "-DTIRX_HEXAGON_NO_PTHREAD",
+            *extra_flags,
+            f"-I{RUNTIME}",
+            "-c",
+            str(RUNTIME / source),
+            "-o",
+            str(obj),
+        ]
+    else:
+        for name, text in LIBC_STUBS.items():
+            (tmp_path / name).write_text(text)
+        resource = subprocess.run(
+            [cc, "-print-resource-dir"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        cmd = [
             cc,
             "--target=hexagon",
-            "-mcpu=hexagonv73",
+            f"-mcpu={mcpu}",
             "-O2",
             "-ffreestanding",
             "-nostdinc",
@@ -149,20 +191,26 @@ def hexagon_disassembly(tmp_path, source, function):
             "-isystem",
             str(Path(resource) / "include"),
             "-DTIRX_HEXAGON_NO_PTHREAD",
+            *extra_flags,
             f"-I{RUNTIME}",
             "-c",
             str(RUNTIME / source),
             "-o",
             str(obj),
-        ],
-        capture_output=True,
-        text=True,
-    )
+        ]
+    # A host-only clang has no Hexagon target: skip then, fail on anything else.
+    build = subprocess.run(cmd, capture_output=True, text=True)
     if build.returncode != 0 and "target" in build.stderr and "hexagon" in build.stderr:
         pytest.skip(f"{cc} does not target Hexagon")
     assert build.returncode == 0, build.stderr
+    return obj, dump, is_sdk
+
+
+def hexagon_disassembly(tmp_path, source, function, *, mcpu="hexagonv73", extra_flags=()):
+    """``function`` of ``source`` built for Hexagon at -O2, disassembled."""
+    obj, dump, _ = _build_dsp_object(tmp_path, source, mcpu=mcpu, extra_flags=extra_flags)
     dis = subprocess.run(
-        [dump, "-d", "--no-show-raw-insn", "--mcpu=hexagonv73", str(obj)],
+        [dump, "-d", "--no-show-raw-insn", f"--mcpu={mcpu}", str(obj)],
         capture_output=True,
         text=True,
         check=True,
@@ -192,3 +240,25 @@ def test_dsp_build_drains_stores_before_the_handover(tmp_path, source, function,
     code = hexagon_disassembly(tmp_path, source, function)
     assert "syncht" in code and handover in code, code
     assert code.index("syncht") < code.index(handover), code
+
+
+def test_dsp_sdk_compiles_hmx_asm_v79(tmp_path):
+    """SDK hexagon-clang builds the full v79 HMX inline assembly (fp16 + W8A8) cleanly."""
+    found = _find_hexagon_toolchain()
+    if found is None or not found[2]:
+        pytest.skip("hexagon-clang SDK toolchain not available")
+    code = hexagon_disassembly(
+        tmp_path,
+        "tirx_hexagon_hmx.c",
+        "tirx_hexagon_hmx_run",
+        mcpu="hexagonv79",
+        extra_flags=(
+            "-mhvx",
+            "-mhvx-length=128B",
+            "-mhmx",
+            "-Wall",
+            "-Werror",
+            "-DTIRX_HEXAGON_HMX_ASM",
+        ),
+    )
+    assert code.strip()
