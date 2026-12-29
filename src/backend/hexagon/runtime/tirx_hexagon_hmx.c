@@ -399,6 +399,16 @@ static void run_w8a8(const tirx_hexagon_hmx_job* job) {
 #endif
 
 void tirx_hexagon_hmx_run(const tirx_hexagon_hmx_job* job) {
+  if (job->kind == TIRX_HEXAGON_HMX_KIND_CUSTOM) {
+    if (job->custom_fn == NULL) {
+      tirx_hexagon_fail("tirx.hexagon.hmx: custom job has NULL function");
+    }
+    job->custom_fn((const void*)job->custom_arg);
+#ifdef TIRX_HEXAGON_HMX_SYNCHT
+    drain_memory();
+#endif
+    return;
+  }
 #ifdef TIRX_HEXAGON_HMX_HAS_BODY
   if (job->kind == TIRX_HEXAGON_HMX_KIND_W8A8) {
     run_w8a8(job);
@@ -605,6 +615,27 @@ void tirx_hexagon_hmx_push_w8a8(void* out, const void* act, const void* wt, cons
       .diag = NULL,
       .kind = TIRX_HEXAGON_HMX_KIND_W8A8,
   };
+  enqueue(&job);
+}
+
+void tirx_hexagon_hmx_push_fn(tirx_hexagon_hmx_fn fn, const void* arg, uint32_t arg_bytes) {
+  if (fn == NULL) tirx_hexagon_fail("tirx.hexagon.hmx: push_fn with NULL function");
+  if (arg_bytes > TIRX_HEXAGON_HMX_CUSTOM_ARG_BYTES) {
+    tirx_hexagon_failf("tirx.hexagon.hmx: custom arg %u bytes, at most %u", (unsigned)arg_bytes,
+                       (unsigned)TIRX_HEXAGON_HMX_CUSTOM_ARG_BYTES);
+  }
+  if (arg_bytes > 0u && arg == NULL) {
+    tirx_hexagon_fail("tirx.hexagon.hmx: push_fn with NULL arg");
+  }
+  tirx_hexagon_hmx_job job = {
+      .kind = TIRX_HEXAGON_HMX_KIND_CUSTOM,
+      .custom_fn = fn,
+  };
+  if (arg_bytes > 0u) {
+    uint8_t* dst = (uint8_t*)job.custom_arg;
+    const uint8_t* src = (const uint8_t*)arg;
+    for (uint32_t i = 0; i < arg_bytes; ++i) dst[i] = src[i];
+  }
   enqueue(&job);
 }
 

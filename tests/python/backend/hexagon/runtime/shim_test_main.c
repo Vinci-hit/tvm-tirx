@@ -99,6 +99,17 @@ static void fake_wait(void* queue) {
   ++n_waited;
 }
 
+typedef struct {
+  int* dst;
+  int a;
+  int b;
+} custom_hmx_args_t;
+
+static void custom_hmx_body(const void* raw) {
+  const custom_hmx_args_t* args = (const custom_hmx_args_t*)raw;
+  *args->dst = args->a * 10 + args->b;
+}
+
 #ifdef TIRX_HEXAGON_HMX_TRACE
 /* What the jobs issue, in order: 'b' bias, 'c' clear, 'd' a deep load of n tile pairs
  * of act (a) and wt (b), 's' a store to a.  Built with -DTIRX_HEXAGON_HMX_TRACE. */
@@ -360,6 +371,16 @@ int main(int argc, char** argv) {
     tirx_hexagon_hmx_push(NULL, NULL, NULL, NULL, 1, 1, 1);
     return 0;
   }
+  if (strcmp(mode, "hmx_custom_too_large") == 0) {
+    uint8_t big[TIRX_HEXAGON_HMX_CUSTOM_ARG_BYTES + 1u];
+    memset(big, 0, sizeof(big));
+    tirx_hexagon_hmx_push_fn(custom_hmx_body, big, (uint32_t)sizeof(big));
+    return 0;
+  }
+  if (strcmp(mode, "hmx_custom_null_fn") == 0) {
+    tirx_hexagon_hmx_push_fn(NULL, NULL, 0u);
+    return 0;
+  }
   if (strcmp(mode, "hmx_pop_empty") == 0) {
     tirx_hexagon_hmx_pop();
     return 0;
@@ -442,8 +463,25 @@ int main(int argc, char** argv) {
   CHECK(submitted[7]->kind == TIRX_HEXAGON_HMX_KIND_W8A8 && submitted[7]->scales == flags);
   CHECK(submitted[7]->n_row_tiles == 3 && submitted[7]->n_col_tiles == 4);
   CHECK(submitted[7]->n_dot_tiles == 66 && submitted[6]->kind == TIRX_HEXAGON_HMX_KIND_FP16);
-  for (int i = 0; i < 5; ++i) tirx_hexagon_hmx_pop();
+  /* Custom inline HMX job copies closure payload by value and executes via tirx_hexagon_hmx_run. */
+  int custom_out = 0;
+  custom_hmx_args_t cargs = {.dst = &custom_out, .a = 7, .b = 3};
+  tirx_hexagon_hmx_push_fn(custom_hmx_body, &cargs, (uint32_t)sizeof(cargs));
+  cargs.a = 99;
+  cargs.b = 99;
+  CHECK(n_submitted == 9 && submitted[8]->kind == TIRX_HEXAGON_HMX_KIND_CUSTOM);
+  CHECK(submitted[8]->custom_fn == custom_hmx_body);
+  tirx_hexagon_hmx_run(submitted[8]);
+  CHECK(custom_out == 73);
+  for (int i = 0; i < 6; ++i) tirx_hexagon_hmx_pop();
   tirx_hexagon_hmx_bind(NULL, NULL, NULL);
+  /* Unbound custom inline HMX job runs synchronously on the caller without TIRX_HEXAGON_HMX_ASM. */
+  custom_out = 0;
+  cargs.a = 4;
+  cargs.b = 2;
+  tirx_hexagon_hmx_push_fn(custom_hmx_body, &cargs, (uint32_t)sizeof(cargs));
+  CHECK(custom_out == 42);
+  tirx_hexagon_hmx_pop();
   printf("OK\n");
   return 0;
 }

@@ -64,13 +64,19 @@ extern "C" {
 #define TIRX_HEXAGON_HMX_SKIP_COLUMNS 0u
 #define TIRX_HEXAGON_HMX_SKIP_DOTS 1u
 
-/*! \brief Job kinds: fp16 (32x32 tiles) or W8A8 int8 (64x32 act, 32x32 paired/single s8 wt). */
+/*! \brief Job kinds: fp16 (32x32 tiles), W8A8 int8, or custom inline HMX IR task function. */
 #define TIRX_HEXAGON_HMX_KIND_FP16 0u
 #define TIRX_HEXAGON_HMX_KIND_W8A8 1u
+#define TIRX_HEXAGON_HMX_KIND_CUSTOM 2u
+/*! \brief Max inline closure bytes carried by a custom inline HMX task job. */
+#define TIRX_HEXAGON_HMX_CUSTOM_ARG_BYTES 256u
 /*! \brief K-tiles per W8A8 superblock (64 tiles = 2048 elements). */
 #define TIRX_HEXAGON_HMX_W8A8_KGROUP_TILES 64u
 /*! \brief Bytes of one W8A8 bias bank (2 HVX vectors: exp<<10 and int32 bias). */
 #define TIRX_HEXAGON_HMX_W8A8_BIAS_BANK_BYTES 256u
+
+/*! \brief Entry function of an inline HMX IR task running on the HMX thread. */
+typedef void (*tirx_hexagon_hmx_fn)(const void* arg);
 
 typedef struct {
   void* out;
@@ -86,8 +92,12 @@ typedef struct {
   uint32_t mode;
   /*! \brief NULL: overwrite out; else n_row_tiles tiles D[r] computing D[r] @ out[r][c] + P@V. */
   const void* diag;
-  /*! \brief TIRX_HEXAGON_HMX_KIND_FP16 or TIRX_HEXAGON_HMX_KIND_W8A8. */
+  /*! \brief TIRX_HEXAGON_HMX_KIND_FP16, TIRX_HEXAGON_HMX_KIND_W8A8, or CUSTOM. */
   uint32_t kind;
+  /*! \brief Custom inline HMX task entry when kind == TIRX_HEXAGON_HMX_KIND_CUSTOM. */
+  tirx_hexagon_hmx_fn custom_fn;
+  /*! \brief Inline closure payload copied at push time (8-byte aligned). */
+  uint64_t custom_arg[TIRX_HEXAGON_HMX_CUSTOM_ARG_BYTES / sizeof(uint64_t)];
 } tirx_hexagon_hmx_job;
 
 /*! \brief Run one job on the calling thread, which holds the HMX lock. */
@@ -147,6 +157,12 @@ void tirx_hexagon_hmx_push_acc_masked(void* out, const void* diag, const void* a
  */
 void tirx_hexagon_hmx_push_w8a8(void* out, const void* act, const void* wt, const void* bias,
                                 uint32_t n_row_tiles_64, uint32_t n_col_tiles, uint32_t n_k_tiles);
+
+/*!
+ * \brief Lowered inline HMX task: copies ``arg_bytes`` into a job slot, drains stores with
+ * ``syncht``, and runs ``fn(slot_arg)`` on the HMX thread (or inline when unbound).
+ */
+void tirx_hexagon_hmx_push_fn(tirx_hexagon_hmx_fn fn, const void* arg, uint32_t arg_bytes);
 
 /*! \brief Lowered tirx.hexagon.hmx_pop. */
 void tirx_hexagon_hmx_pop(void);

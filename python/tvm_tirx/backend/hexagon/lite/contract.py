@@ -39,6 +39,8 @@ from tvm_ffi import structural_visit
 
 import tvm_tirx
 
+from .hmx_ir import HMX_PTR_ARG_INDICES, is_inline_hmx_op
+
 _ALLOWED_SCOPES = ("global.vtcm", "local")
 _ADDRESS_OF = "tirx.address_of"
 _EXTERN_CALLS = ("tirx.call_extern", "tirx.call_packed", "tirx.call_pure_extern")
@@ -89,7 +91,7 @@ class ContractError(ValueError):
         super().__init__("hexagon-lite IR contract violated:\n" + "\n".join(lines))
 
 
-def inspect_contract(func) -> list[Finding]:
+def inspect_contract(func, *, allow_extern: bool = False) -> list[Finding]:
     """Return every contract finding of a traced ``Function`` (empty if it conforms)."""
     findings: list[Finding] = []
 
@@ -129,9 +131,28 @@ def inspect_contract(func) -> list[Finding]:
             if op.op.has_attr("FTileOpDispatch") and op.op.get_attr("FTileOpDispatch") is not None:
                 findings.append(Finding("tile_op", f"{name} is a tile op", _span(op)))
             if name in _EXTERN_CALLS:
-                findings.append(
-                    Finding("extern_call", f"{name} hides work from the harness", _span(op))
+                fn_name = (
+                    str(op.args[0].value)
+                    if op.args and isinstance(op.args[0], tvm_tirx.ir.StringImm)
+                    else None
                 )
+                if name == "tirx.call_extern" and is_inline_hmx_op(fn_name):
+                    for idx in HMX_PTR_ARG_INDICES[fn_name]:
+                        if 1 + idx < len(op.args):
+                            target = _pointee(op.args[1 + idx])
+                            if target is not None and str(target.scope()) != "global.vtcm":
+                                findings.append(
+                                    Finding(
+                                        "hmx_not_vtcm",
+                                        f"{fn_name} addresses {target.name} ({target.scope()}); "
+                                        "HMX operands must live in VTCM",
+                                        _span(op),
+                                    )
+                                )
+                elif not allow_extern:
+                    findings.append(
+                        Finding("extern_call", f"{name} hides work from the harness", _span(op))
+                    )
             if name in _HVX_STORES:
                 target = _pointee(op.args[1])
                 if target is not None and not scope_ok(str(target.scope())):
@@ -177,8 +198,8 @@ def inspect_contract(func) -> list[Finding]:
     return findings
 
 
-def check_contract(func) -> None:
+def check_contract(func, *, allow_extern: bool = False) -> None:
     """Raise :class:`ContractError` if ``func`` breaks the contract."""
-    findings = inspect_contract(func)
+    findings = inspect_contract(func, allow_extern=allow_extern)
     if findings:
         raise ContractError(findings)

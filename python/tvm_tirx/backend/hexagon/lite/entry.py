@@ -93,6 +93,8 @@ class Session:
         self.worker_id = None
         #: How many ``with hxl.leader():`` blocks the trace is inside.
         self.leader_depth = 0
+        #: How many ``with hxl.hmx_task():`` blocks the trace is inside.
+        self.hmx_task_depth = 0
         #: VTCM bytes of buffers shared by the team, and per worker.
         self.vtcm_shared = 0
         self.vtcm_private = 0
@@ -258,11 +260,18 @@ def _declare_param(name, annotation):
     return I.arg_(name, annotation)
 
 
+#: Special ``tirx.call_extern`` names for controlled inline assembly escape hatches.
+INLINE_ASM_STMT = "__tirx_inline_asm"
+INLINE_ASM_EXPR = "__tirx_inline_asm_expr"
+
+
 def kernel(
     *,
     target: str = DEFAULT_TARGET,
     check_ir: bool = True,
     check_well_formed: bool = True,
+    check_hvx_formats: bool = True,
+    allow_extern: bool = False,
     operands: dict | None = None,
 ):
     """Trace a function with one ``hxl.device_entry`` into a Hexagon kernel.
@@ -273,6 +282,11 @@ def kernel(
     ``check_well_formed`` checks TIRx scoping and SSA well-formedness on the
     traced function, catching loop- or branch-local bindings referenced after
     their ``hxl.serial`` / ``hxl.if_`` / ``hxl.while_`` block.
+    ``check_hvx_formats`` runs :func:`~tvm_tirx.backend.hexagon.hvx_check.check_hvx_formats`
+    to reject ``qf32``/``qf16`` vs IEEE ``sf``/``hf`` format mismatches before
+    code generation.  ``allow_extern`` permits explicit ``hxl.extern`` /
+    ``hxl.inline_asm`` escape hatches while still enforcing DDR-via-DMA and
+    VTCM-only rules.
 
     ``operands`` gives the ABI as a dict instead, name to annotation in ABI
     order, for a kernel whose operands depend on how it is made (an optional
@@ -350,7 +364,13 @@ def kernel(
         if check_ir:
             from .contract import check_contract  # pylint: disable=import-outside-toplevel
 
-            check_contract(func)
+            check_contract(func, allow_extern=allow_extern)
+        if check_hvx_formats:
+            from ..hvx_check import (
+                check_hvx_formats as _check_hvx_formats,  # pylint: disable=import-outside-toplevel
+            )
+
+            _check_hvx_formats(func)
         return Kernel(func, session, target)
 
     return decorator
@@ -371,6 +391,8 @@ def _not_in_leader(session: Session, what: str, why: str):
         raise RuntimeError(
             f"{what} inside hxl.leader() (or a stream stage's before= / after=): {why}"
         )
+    if session.hmx_task_depth:
+        raise RuntimeError(f"{what} inside hxl.hmx_task(): {why}")
 
 
 def barrier():
@@ -413,7 +435,51 @@ def leader():
         session.leader_depth -= 1
 
 
-def parallel(n, *, annotations=None):
+def serial(
+    start,
+    stop=None,
+    *,
+    step=None,
+    unroll=None,
+    pipeline: bool | None = None,
+    outline: bool = False,
+    annotations: dict | None = None,
+    dtype: str | None = None,
+):
+    """``with hxl.serial(...) as i:`` with first-class Hexagon loop scheduling controls.
+
+    * ``unroll``: ``True`` (full), ``False`` (disable), or positive ``int`` (``unroll_count``).
+    * ``pipeline=False``: emit ``llvm.loop.pipeline.disable`` (for manual software pipelining).
+    * ``outline=True``: outline the loop into a ``noinline`` C helper in ``backend='c'`` to
+      isolate register pressure and worker stack frames.
+    """
+    from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
+
+    ann = dict(annotations) if annotations else {}
+    if pipeline is False:
+        ann["codegen.disable_software_pipelining"] = True
+    if outline:
+        ann["codegen_c.outline"] = True
+    return T.serial(
+        start,
+        stop,
+        step=step,
+        unroll=unroll,
+        annotations=ann or None,
+        dtype=dtype,
+    )
+
+
+@contextlib.contextmanager
+def outlined():
+    """``with hxl.outlined():`` outline a block into a ``noinline`` helper in ``backend='c'``."""
+    from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
+
+    with T.serial(1, annotations={"codegen_c.outline": True}):
+        yield
+
+
+def parallel(n, *, outline: bool = False, annotations=None):
     """``with hxl.parallel(n) as i:``: the team shares the iterations ``0 .. n-1``.
 
     Each worker runs a contiguous chunk of ``ceil(n / num_workers())``
@@ -422,11 +488,113 @@ def parallel(n, *, annotations=None):
     ``nth``.  ``T.parallel`` inside the device region; a serial loop for one
     worker.  No barrier at the end, and none allowed inside.  Every worker must
     reach it with the same ``n``, so it is not valid inside ``hxl.leader()``.
+    Set ``outline=True`` to emit the loop in a ``noinline`` C helper.
     """
     from tvm_tirx.script import tirx as T  # pylint: disable=import-outside-toplevel
 
     session = current()
     _not_in_leader(session, "hxl.parallel", "only worker 0 would run its share of the loop")
+    ann = dict(annotations) if annotations else {}
+    if outline:
+        ann["codegen_c.outline"] = True
+    ann_arg = ann or None
     if session.workers == 1:
-        return T.serial(n, annotations=annotations)
-    return T.parallel(n, annotations=annotations)
+        return T.serial(n, annotations=ann_arg)
+    return T.parallel(n, annotations=ann_arg)
+
+
+def _default_asm_constraint(expr) -> str:
+    ty = getattr(expr, "ty", None)
+    dtype = str(getattr(ty, "dtype", "")) if ty is not None else ""
+    if "x" in dtype:
+        base, _, lanes_s = dtype.rpartition("x")
+        if lanes_s.isdigit():
+            if base == "bool" and int(lanes_s) == 128:
+                return "q"
+            if int(lanes_s) >= 32:
+                return "v"
+    return "r"
+
+
+def _flatten_asm_inputs(inputs) -> list:
+    flat = []
+    for item in inputs:
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+            constraint, expr = item
+        else:
+            expr = item
+            constraint = _default_asm_constraint(expr)
+        flat.append(constraint)
+        flat.append(expr)
+    return flat
+
+
+def extern(fn_name: str, *args, dtype: str = "void", pure: bool = False):
+    """Controlled escape hatch to any C/SDK function or scalar ``Q6_R_*`` intrinsic macro.
+
+    Requires ``@hxl.kernel(allow_extern=True)``.  With ``dtype='void'`` emits a
+    statement; otherwise binds and returns the typed expression.
+    """
+    if dtype == "void":
+        I.evaluate(tvm_tirx.tirx.call_extern(fn_name, *args, ty="void"))
+        return None
+    call = (
+        tvm_tirx.tirx.call_pure_extern(fn_name, *args, ty=dtype)
+        if pure
+        else tvm_tirx.tirx.call_extern(fn_name, *args, ty=dtype)
+    )
+    return I.bind_(call)
+
+
+def inline_asm(
+    template: str,
+    *inputs,
+    clobbers: str = "memory",
+    volatile: bool = True,
+) -> None:
+    """Emit a Hexagon inline assembly statement in ``backend='c'``.
+
+    Requires ``@hxl.kernel(allow_extern=True)``.  Each entry of ``inputs`` is
+    either ``(constraint, expr)`` (e.g. ``("r", ptr)``, ``("v", vec)``) or a
+    bare expression (defaults to ``"v"`` for HVX vectors, ``"q"`` for predicates,
+    ``"r"`` for scalars and pointers).
+    """
+    flat = _flatten_asm_inputs(inputs)
+    I.evaluate(
+        tvm_tirx.tirx.call_extern(
+            INLINE_ASM_STMT,
+            template,
+            clobbers,
+            tvm_tirx.ir.IntImm("int32", 1 if volatile else 0),
+            *flat,
+            ty="void",
+        )
+    )
+
+
+def inline_asm_expr(
+    template: str,
+    out_constraint: str,
+    *inputs,
+    dtype: str = "int32",
+    clobbers: str = "",
+    volatile: bool = True,
+):
+    """Emit a value-returning Hexagon inline assembly expression in ``backend='c'``.
+
+    Requires ``@hxl.kernel(allow_extern=True)``.  ``%0`` in ``template`` refers
+    to the output (constrained by ``out_constraint``, e.g. ``"=r"`` or ``"=v"``);
+    ``%1``, ``%2``, ... refer to ``inputs`` in order.
+    """
+    flat = _flatten_asm_inputs(inputs)
+    return I.bind_(
+        tvm_tirx.tirx.call_extern(
+            INLINE_ASM_EXPR,
+            template,
+            out_constraint,
+            clobbers,
+            tvm_tirx.ir.IntImm("int32", 1 if volatile else 0),
+            *flat,
+            ty=dtype,
+        )
+    )

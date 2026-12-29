@@ -52,6 +52,8 @@ from tvm_tirx import ir, tirx
 from tvm_tirx.ir import prim
 
 from .hvx import table as hvx_table
+from .lite import entry as _lite_entry
+from .lite import hmx_ir as _hmx_ir
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _RUNTIME_DIR = _REPO_ROOT / "src" / "backend" / "hexagon" / "runtime"
@@ -286,6 +288,94 @@ static inline const DLTensor* tirx_unpack_tensor(const TVMFFIAny* a) {
 }
 """
 
+_INLINE_HMX_HELPERS = """\
+#if defined(__hexagon__)
+static inline void tirx_hmx_bias_hf(const void* scales) {
+  __asm__ __volatile__("bias = mxmem2(%0)\\n" ::"r"((uint32_t)(uintptr_t)scales) : "memory");
+}
+
+static inline void tirx_hmx_clear_hf(void) {
+  __asm__ __volatile__("mxclracc.hf\\n" ::: "memory");
+}
+
+static inline void tirx_hmx_dot_hf(const void* act, const void* wt, uint32_t n_tiles) {
+  uint32_t range = 2048u * n_tiles - 1u;
+  __asm__ __volatile__(
+      "{\\n"
+      "  activation.hf = mxmem(%1, %0):deep\\n"
+      "  weight.hf = mxmem(%2, %0)\\n"
+      "}\\n" ::"r"(range),
+      "r"(act), "r"(wt)
+      : "memory");
+}
+
+static inline void tirx_hmx_store_hf(void* out, uint32_t scale_reg) {
+  __asm__ __volatile__("mxmem(%0, %1):after.hf = acc\\n" ::"r"(out), "r"(scale_reg) : "memory");
+}
+
+static inline void tirx_hmx_bias_i8(const void* bias, uint32_t bank) {
+  uint32_t rs = ((uint32_t)(uintptr_t)bias & ~255u) | (bank & 3u);
+  __asm__ __volatile__("bias = mxmem2(%0)\\n" ::"r"(rs) : "memory");
+}
+
+static inline void tirx_hmx_clear_i8(void) {
+  __asm__ __volatile__("mxclracc\\n" ::: "memory");
+}
+
+static inline void tirx_hmx_dot_w8a8_64c(const void* act, const void* wt, uint32_t n_kt) {
+  uint32_t ar = 2048u * n_kt - 1u;
+  uint32_t wr = ((2048u * n_kt - 128u) & ~127u) | 0x7Fu;
+  __asm__ __volatile__(
+      "{\\n"
+      "  activation.ub = mxmem(%0, %1):deep:cm\\n"
+      "  weight.b = mxmem(%2, %3):deep\\n"
+      "}\\n" ::"r"(act),
+      "r"(ar), "r"(wt), "r"(wr)
+      : "memory");
+}
+
+static inline void tirx_hmx_dot_w8a8_32c(const void* act, const void* wt, uint32_t n_kt) {
+  uint32_t ar = 2048u * n_kt - 1u;
+  uint32_t wr = ((1024u * n_kt - 128u) & ~127u) | 0x7Fu;
+  __asm__ __volatile__(
+      "{\\n"
+      "  activation.ub = mxmem(%0, %1):deep:cm\\n"
+      "  weight.b = mxmem(%2, %3)\\n"
+      "}\\n" ::"r"(act),
+      "r"(ar), "r"(wt), "r"(wr)
+      : "memory");
+}
+
+static inline void tirx_hmx_cvt_store_u8(void* out, uint32_t ctrl) {
+  uint32_t range = (0x3Fu << 5);
+  __asm__ __volatile__("cvt.ub = acc(%0)\\n" ::"r"(ctrl) : "memory");
+  __asm__ __volatile__("mxmem(%0, %1):cm = cvt\\n" ::"r"(out), "r"(range) : "memory");
+}
+#else
+static inline void tirx_hmx_bias_hf(const void* scales) { (void)scales; __builtin_trap(); }
+static inline void tirx_hmx_clear_hf(void) { __builtin_trap(); }
+static inline void tirx_hmx_dot_hf(const void* act, const void* wt, uint32_t n_tiles) {
+  (void)act; (void)wt; (void)n_tiles; __builtin_trap();
+}
+static inline void tirx_hmx_store_hf(void* out, uint32_t scale_reg) {
+  (void)out; (void)scale_reg; __builtin_trap();
+}
+static inline void tirx_hmx_bias_i8(const void* bias, uint32_t bank) {
+  (void)bias; (void)bank; __builtin_trap();
+}
+static inline void tirx_hmx_clear_i8(void) { __builtin_trap(); }
+static inline void tirx_hmx_dot_w8a8_64c(const void* act, const void* wt, uint32_t n_kt) {
+  (void)act; (void)wt; (void)n_kt; __builtin_trap();
+}
+static inline void tirx_hmx_dot_w8a8_32c(const void* act, const void* wt, uint32_t n_kt) {
+  (void)act; (void)wt; (void)n_kt; __builtin_trap();
+}
+static inline void tirx_hmx_cvt_store_u8(void* out, uint32_t ctrl) {
+  (void)out; (void)ctrl; __builtin_trap();
+}
+#endif
+"""
+
 
 def _key(var) -> int:
     """Hashable identity of an IR variable (its C++ object handle)."""
@@ -436,6 +526,8 @@ class _TensorInfo:
     # or scalarized SSA locals `HVX_Vector local_vec_names[0], ...`.
     local_vecs: int | None = None
     local_vec_names: tuple[str, ...] | None = None
+    # Key of the root allocation (for alias-safe __restrict__ qualification).
+    alias_root: int | None = None
 
 
 @dataclasses.dataclass
@@ -596,14 +688,35 @@ def _is_decl_tensor(expr) -> bool:
 
 
 def _tensor_data_source(expr):
-    """Unwrap ``tirx.tensor_data_ptr`` / ``tirx.reinterpret`` to find a source ``Var``, if any."""
+    """Unwrap pointer wrappers to find the underlying tensor ``Var``, if any."""
     cur = expr
     while isinstance(cur, ir.Call) and isinstance(cur.op, ir.Op):
         if cur.op.name in ("tirx.tensor_data_ptr", "tirx.reinterpret") and len(cur.args) == 1:
             cur = cur.args[0]
             continue
+        if cur.op.name == "tirx.ptr_byte_offset" and len(cur.args) == 2:
+            cur = cur.args[0]
+            continue
+        if (
+            cur.op.name == "tirx.address_of"
+            and len(cur.args) == 1
+            and isinstance(cur.args[0], ir.TensorLoad)
+        ):
+            cur = cur.args[0].source
+            continue
         break
     return cur if isinstance(cur, ir.Var) else None
+
+
+def _c_string_literal(text: str) -> str:
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
 
 
 def _analyze_local_vector_tensors(stmt) -> dict[int, tuple[int, bool]]:
@@ -758,6 +871,7 @@ class _ModuleCodeGen:
         self.const_decls: list[str] = []
         self.helper_defs: list[str] = []
         self.func_defs: list[str] = []
+        self.uses_inline_hmx = False
         self._tmp_counter = 0
 
     def intern_const_vec(self, raw: bytes) -> str:
@@ -798,6 +912,8 @@ class _ModuleCodeGen:
 
     def finish(self) -> str:
         parts = [_PREAMBLE]
+        if self.uses_inline_hmx:
+            parts.append(_INLINE_HMX_HELPERS)
         if self.const_decls:
             parts.append("\n".join(self.const_decls))
         if self.helper_defs:
@@ -866,6 +982,7 @@ class _FuncEmitter:
         self.worker_vtcm: dict[int, tuple[dict[int, _VtcmAlloc], int]] = {}
         self._parallel_idx = 0
         self._outline_idx = 0
+        self._hmx_idx = 0
         self._tmp_idx = 0
         self._in_parallel = False
         self._static_num_task = 0
@@ -888,6 +1005,7 @@ class _FuncEmitter:
                     strides=_row_major_strides(dims),
                     scope=str(p.ty.scope),
                     align=max(1, int(p.ty.data_alignment)),
+                    alias_root=k,
                 )
                 self.var_types[k] = f"{ct}*"
             else:
@@ -1021,6 +1139,7 @@ class _FuncEmitter:
             strides=_row_major_strides(alloc.shape),
             scope="global.vtcm",
             align=alloc.align,
+            alias_root=k,
         )
         self.var_names[k] = c_name
         self.var_types[k] = f"{ct}*"
@@ -1274,6 +1393,7 @@ class _FuncEmitter:
                 align=128 if total_elems * eb >= 128 else eb,
                 local_vecs=local_vecs,
                 local_vec_names=local_vec_names,
+                alias_root=k,
             )
             self.var_names[k] = c_name
             self.tensors[k] = info
@@ -1324,7 +1444,7 @@ class _FuncEmitter:
         src_var = _tensor_data_source(data)
         src_info = self.tensors.get(_key(src_var)) if src_var is not None else None
         scope = src_info.scope if src_info is not None else str(ty.scope)
-        align = max(1, int(ty.data_alignment), src_info.align if src_info is not None else 1)
+        alias_root = src_info.alias_root if src_info is not None else k
 
         # Direct alias onto an existing tensor with the same C element type (the common
         # flattened-parameter case): reuse its C variable name directly so __restrict__ holds.
@@ -1333,6 +1453,10 @@ class _FuncEmitter:
             and isinstance(data.op, ir.Op)
             and data.op.name == "tirx.tensor_data_ptr"
         )
+        if is_direct_data:
+            align = max(1, int(ty.data_alignment), src_info.align if src_info is not None else 1)
+        else:
+            align = max(1, int(ty.data_alignment))
         if src_info is not None and is_direct_data and src_info.elem_c_type == ct:
             self.var_names[k] = src_info.c_name
             self.var_types[k] = f"{ct}*"
@@ -1347,6 +1471,7 @@ class _FuncEmitter:
                 scope=scope,
                 align=align,
                 local_vecs=src_info.local_vecs,
+                alias_root=alias_root,
             )
             return
 
@@ -1364,8 +1489,27 @@ class _FuncEmitter:
             strides=_row_major_strides(dims),
             scope=scope,
             align=align,
+            alias_root=alias_root,
         )
         out.append(f"{pad}{ct}* {c_name} = ({ct}*)({val_s});\n")
+
+    def _alias_root_counts(self, keys: list[int]) -> dict[int, int]:
+        counts: dict[int, int] = {}
+        for vk in keys:
+            info = self.tensors.get(vk)
+            if info is not None and info.alias_root is not None:
+                counts[info.alias_root] = counts.get(info.alias_root, 0) + 1
+        return counts
+
+    def _restrict_qual(self, vk: int, root_counts: dict[int, int]) -> str:
+        info = self.tensors.get(vk)
+        if (
+            info is not None
+            and info.alias_root is not None
+            and root_counts.get(info.alias_root, 0) > 1
+        ):
+            return ""
+        return " __restrict__"
 
     def _emit_outlined_for(self, stmt: ir.For, out: list[str], indent: int) -> bool:
         """Outline a loop marked ``codegen_c.outline`` into a ``noinline`` C helper.
@@ -1382,16 +1526,18 @@ class _FuncEmitter:
         if needs_penv:
             params.extend(["int32_t task_id", "TVMParallelGroupEnv* penv"])
             call_args.extend(["task_id", "penv"])
+        root_counts = self._alias_root_counts(captured)
         for vk in captured:
             vname = self.var_names[vk]
             if vk in self.tensors:
                 info = self.tensors[vk]
                 if info.local_vec_names is not None:
                     return False
+                qual = self._restrict_qual(vk, root_counts)
                 if info.local_vecs is not None:
-                    params.append(f"HVX_Vector* __restrict__ {vname}")
+                    params.append(f"HVX_Vector*{qual} {vname}")
                 else:
-                    params.append(f"{info.elem_c_type}* __restrict__ {vname}")
+                    params.append(f"{info.elem_c_type}*{qual} {vname}")
             else:
                 vt = self.var_types[vk]
                 if vt == "HVX_VectorPred":
@@ -1435,12 +1581,93 @@ class _FuncEmitter:
         out.append(f"{pad}{fn_name}({', '.join(call_args)});\n")
         return True
 
+    def _emit_hmx_task(self, stmt: ir.For, out: list[str], indent: int) -> None:
+        """Outline an ``hexagon.hmx_task`` body and enqueue it via ``tirx_hexagon_hmx_push_fn``."""
+        self.mod.uses_inline_hmx = True
+        captured = self._collect_captured_vars(stmt.body)
+        hidx = self._hmx_idx
+        self._hmx_idx += 1
+        prefix = f"__tirx_{self.export_name}_hmx{hidx}"
+
+        fields: list[str] = []
+        bparams: list[str] = []
+        bcall_args: list[str] = []
+        root_counts = self._alias_root_counts(captured)
+        for vk in captured:
+            vname = self.var_names[vk]
+            if vk in self.tensors:
+                info = self.tensors[vk]
+                if info.local_vec_names is not None or info.local_vecs is not None:
+                    raise ValueError(
+                        f"inline hmx_task cannot capture HVX local tensor {vname!r}; "
+                        "pass VTCM buffers and scalars"
+                    )
+                ct = info.elem_c_type
+                qual = self._restrict_qual(vk, root_counts)
+                fields.append(f"  {ct}* {vname};\n")
+                bparams.append(f"{ct}*{qual} {vname}")
+                bcall_args.append(f"__a->{vname}")
+            else:
+                vt = self.var_types[vk]
+                if vt in ("HVX_Vector", "HVX_VectorPair", "HVX_VectorPred"):
+                    raise ValueError(
+                        f"inline hmx_task cannot capture HVX register {vname!r} ({vt}); "
+                        "pass VTCM buffers and scalars"
+                    )
+                fields.append(f"  {vt} {vname};\n")
+                bparams.append(f"{vt} {vname}")
+                bcall_args.append(f"__a->{vname}")
+
+        prev_in_p = self._in_parallel
+        self._in_parallel = False
+        body_lines: list[str] = []
+        self._emit_stmt(stmt.body, body_lines, indent=2)
+        self._in_parallel = prev_in_p
+
+        sig = ",\n    ".join(bparams) if bparams else "void"
+        body_fn = f"static void {prefix}_body(\n    {sig}) {{\n" + "".join(body_lines) + "}\n"
+
+        pad = " " * indent
+        if fields:
+            struct_def = (
+                f"typedef struct {{\n{''.join(fields)}}} {prefix}_args_t;\n"
+                f"_Static_assert(sizeof({prefix}_args_t) <= TIRX_HEXAGON_HMX_CUSTOM_ARG_BYTES,\n"
+                '               "inline HMX task closure exceeds '
+                'TIRX_HEXAGON_HMX_CUSTOM_ARG_BYTES");\n'
+            )
+            entry_fn = (
+                f"static void {prefix}_entry(const void* __raw) {{\n"
+                f"  const {prefix}_args_t* __a = (const {prefix}_args_t*)__raw;\n"
+                f"  {prefix}_body({', '.join(bcall_args)});\n"
+                "}\n"
+            )
+            self.mod.helper_defs.append(struct_def + "\n" + body_fn + "\n" + entry_fn)
+            arg_var = self._fresh("hargs")
+            inits = ", ".join(f".{self.var_names[vk]} = {self.var_names[vk]}" for vk in captured)
+            out.append(f"{pad}{prefix}_args_t {arg_var} = {{{inits}}};\n")
+            out.append(
+                f"{pad}tirx_hexagon_hmx_push_fn({prefix}_entry, &{arg_var}, "
+                f"(uint32_t)sizeof({arg_var}));\n"
+            )
+        else:
+            entry_fn = (
+                f"static void {prefix}_entry(const void* __raw) {{\n"
+                "  (void)__raw;\n"
+                f"  {prefix}_body();\n"
+                "}\n"
+            )
+            self.mod.helper_defs.append(body_fn + "\n" + entry_fn)
+            out.append(f"{pad}tirx_hexagon_hmx_push_fn({prefix}_entry, NULL, 0u);\n")
+
     def _emit_for(
         self, stmt: ir.For, out: list[str], indent: int, *, allow_outline: bool = True
     ) -> None:
         pad = " " * indent
         kind = int(stmt.kind)
         ann = stmt.annotations if stmt.annotations is not None else {}
+        if allow_outline and ann.get(_hmx_ir.HMX_TASK_ATTR):
+            self._emit_hmx_task(stmt, out, indent)
+            return
         if (
             allow_outline
             and ann.get("codegen_c.outline")
@@ -1656,11 +1883,13 @@ class _FuncEmitter:
         # Worker body with __restrict__ pointer parameters for exact clang alias analysis.
         wparams = ["int32_t task_id", "TVMParallelGroupEnv* penv"]
         wcall_args = ["task_id", "penv"]
+        root_counts = self._alias_root_counts(captured)
         for vk in captured:
             vname = self.var_names[vk]
             if vk in self.tensors:
                 ct = self.tensors[vk].elem_c_type
-                wparams.append(f"{ct}* __restrict__ {vname}")
+                qual = self._restrict_qual(vk, root_counts)
+                wparams.append(f"{ct}*{qual} {vname}")
             else:
                 wparams.append(f"{self.var_types[vk]} {vname}")
             wcall_args.append(f"__a->{vname}")
@@ -1862,6 +2091,29 @@ class _FuncEmitter:
             if name == "tirx.hexagon.hmx_pop":
                 out.append(f"{pad}tirx_hexagon_hmx_pop();\n")
                 return
+            if (
+                name == "tirx.call_extern"
+                and v.args
+                and isinstance(v.args[0], ir.StringImm)
+                and _hmx_ir.is_inline_hmx_op(str(v.args[0].value))
+            ):
+                self._emit_inline_hmx_call(str(v.args[0].value), v.args[1:], out, indent)
+                return
+            if (
+                name == "tirx.call_extern"
+                and v.args
+                and isinstance(v.args[0], ir.StringImm)
+                and str(v.args[0].value) == _lite_entry.INLINE_ASM_STMT
+            ):
+                self._emit_inline_asm_stmt(v.args[1:], out, indent)
+                return
+            if (
+                name in ("tirx.call_extern", "tirx.call_pure_extern")
+                and _parse_dtype(v.ty)[0] == "void"
+            ):
+                expr_s = self._emit_expr(v, out, indent)
+                out.append(f"{pad}{expr_s};\n")
+                return
             if name == "tirx.hexagon.scatter_release":
                 addr = self._emit_expr(v.args[0], out, indent)
                 out.append(f"{pad}tirx_hexagon_scatter_release((void*)({addr}));\n")
@@ -1882,6 +2134,97 @@ class _FuncEmitter:
             return
         expr_s = self._emit_expr(v, out, indent)
         out.append(f"{pad}(void)({expr_s});\n")
+
+    def _emit_inline_hmx_call(self, op_name: str, raw_args, out: list[str], indent: int) -> None:
+        self.mod.uses_inline_hmx = True
+        pad = " " * indent
+        args = [self._emit_expr(a, out, indent) for a in raw_args]
+        if op_name == _hmx_ir.HMX_OP_BIAS_HF:
+            out.append(f"{pad}tirx_hmx_bias_hf((const void*)({args[0]}));\n")
+        elif op_name == _hmx_ir.HMX_OP_CLEAR_HF:
+            out.append(f"{pad}tirx_hmx_clear_hf();\n")
+        elif op_name == _hmx_ir.HMX_OP_DOT_HF:
+            out.append(
+                f"{pad}tirx_hmx_dot_hf((const void*)({args[0]}), (const void*)({args[1]}), "
+                f"(uint32_t)({args[2]}));\n"
+            )
+        elif op_name == _hmx_ir.HMX_OP_STORE_HF:
+            out.append(f"{pad}tirx_hmx_store_hf((void*)({args[0]}), (uint32_t)({args[1]}));\n")
+        elif op_name == _hmx_ir.HMX_OP_BIAS_I8:
+            out.append(f"{pad}tirx_hmx_bias_i8((const void*)({args[0]}), (uint32_t)({args[1]}));\n")
+        elif op_name == _hmx_ir.HMX_OP_CLEAR_I8:
+            out.append(f"{pad}tirx_hmx_clear_i8();\n")
+        elif op_name == _hmx_ir.HMX_OP_DOT_W8A8_64C:
+            out.append(
+                f"{pad}tirx_hmx_dot_w8a8_64c((const void*)({args[0]}), (const void*)({args[1]}), "
+                f"(uint32_t)({args[2]}));\n"
+            )
+        elif op_name == _hmx_ir.HMX_OP_DOT_W8A8_32C:
+            out.append(
+                f"{pad}tirx_hmx_dot_w8a8_32c((const void*)({args[0]}), (const void*)({args[1]}), "
+                f"(uint32_t)({args[2]}));\n"
+            )
+        elif op_name == _hmx_ir.HMX_OP_CVT_STORE_U8:
+            out.append(f"{pad}tirx_hmx_cvt_store_u8((void*)({args[0]}), (uint32_t)({args[1]}));\n")
+        else:
+            raise ValueError(f"unsupported inline HMX op {op_name!r}")
+
+    def _emit_inline_asm_stmt(self, raw_args, out: list[str], indent: int) -> None:
+        pad = " " * indent
+        template = str(raw_args[0].value)
+        clobbers_raw = str(raw_args[1].value)
+        volatile = bool(_const_int(raw_args[2]))
+        pairs = raw_args[3:]
+        if len(pairs) % 2 != 0:
+            raise ValueError("inline_asm expects (constraint, expr) pairs")
+        in_ops: list[str] = []
+        for idx in range(0, len(pairs), 2):
+            c_str = str(pairs[idx].value)
+            val_s = self._emit_expr(pairs[idx + 1], out, indent)
+            in_ops.append(f"{_c_string_literal(c_str)}({val_s})")
+        clob_list = [c.strip() for c in clobbers_raw.split(",") if c.strip()]
+        vol = " __volatile__" if volatile else ""
+        tmpl_s = _c_string_literal(template)
+        if clob_list:
+            clob_s = ", ".join(_c_string_literal(c) for c in clob_list)
+            out.append(f"{pad}__asm__{vol}({tmpl_s} : : {', '.join(in_ops)} : {clob_s});\n")
+        elif in_ops:
+            out.append(f"{pad}__asm__{vol}({tmpl_s} : : {', '.join(in_ops)});\n")
+        else:
+            out.append(f"{pad}__asm__{vol}({tmpl_s});\n")
+
+    def _emit_inline_asm_expr(self, call: ir.Call, out: list[str], indent: int) -> str:
+        pad = " " * indent
+        raw_args = call.args[1:]
+        template = str(raw_args[0].value)
+        out_c = str(raw_args[1].value)
+        clobbers_raw = str(raw_args[2].value)
+        volatile = bool(_const_int(raw_args[3]))
+        pairs = raw_args[4:]
+        if len(pairs) % 2 != 0:
+            raise ValueError("inline_asm_expr expects (constraint, expr) pairs")
+        in_ops: list[str] = []
+        for idx in range(0, len(pairs), 2):
+            c_str = str(pairs[idx].value)
+            val_s = self._emit_expr(pairs[idx + 1], out, indent)
+            in_ops.append(f"{_c_string_literal(c_str)}({val_s})")
+        clob_list = [c.strip() for c in clobbers_raw.split(",") if c.strip()]
+        tmp = self._fresh("asm")
+        ct = _c_value_type(call.ty)
+        vol = " __volatile__" if volatile else ""
+        tmpl_s = _c_string_literal(template)
+        out_op = f"{_c_string_literal(out_c)}({tmp})"
+        out.append(f"{pad}{ct} {tmp};\n")
+        if clob_list:
+            clob_s = ", ".join(_c_string_literal(c) for c in clob_list)
+            out.append(
+                f"{pad}__asm__{vol}({tmpl_s} : {out_op} : {', '.join(in_ops)} : {clob_s});\n"
+            )
+        elif in_ops:
+            out.append(f"{pad}__asm__{vol}({tmpl_s} : {out_op} : {', '.join(in_ops)});\n")
+        else:
+            out.append(f"{pad}__asm__{vol}({tmpl_s} : {out_op});\n")
+        return tmp
 
     # -- Expressions --------------------------------------------------------
 
@@ -2074,6 +2417,10 @@ class _FuncEmitter:
         if name == "tirx.tensor_data_ptr":
             (arg,) = call.args
             return f"((void*)({self._emit_expr(arg, out, indent)}))"
+        if name == "tirx.ptr_byte_offset":
+            base_s = self._emit_expr(call.args[0], out, indent)
+            off_s = self._emit_expr(call.args[1], out, indent)
+            return f"((void*)((uint8_t*)({base_s}) + (size_t)({off_s})))"
         if name == "tirx.reinterpret":
             return self._emit_reinterpret(call, out, indent)
         if name == "prim.if_then_else":
@@ -2150,6 +2497,8 @@ class _FuncEmitter:
             return f"__builtin_popcount((uint32_t)({x}))"
         if name in ("tirx.call_extern", "tirx.call_pure_extern"):
             fn_name = str(call.args[0].value)
+            if fn_name == _lite_entry.INLINE_ASM_EXPR:
+                return self._emit_inline_asm_expr(call, out, indent)
             c_args = ", ".join(self._emit_expr(a, out, indent) for a in call.args[1:])
             return f"{fn_name}({c_args})"
         raise ValueError(f"unsupported call op {name!r} in Hexagon C codegen")

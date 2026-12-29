@@ -64,6 +64,7 @@ and ``dma`` emit anything.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 
 import tvm_ffi
@@ -159,6 +160,78 @@ class VBuf:
     @property
     def vector_dtype(self) -> str:
         return _vector_dtype(self.dtype)
+
+    @property
+    def nbytes(self) -> int:
+        """Total bytes spanned by this view in its backing tensor."""
+        raw_shape = _shape_of(self.tensor)[len(self.prefix) :]
+        if not all(isinstance(d, int) for d in raw_shape):
+            raise TypeError(f"{self.name} has dynamic shape {raw_shape}; nbytes is not static")
+        return math.prod(raw_shape) * _itemsize(self.dtype)
+
+    def view_as(
+        self,
+        shape,
+        dtype: str,
+        *,
+        byte_offset=0,
+        align: int | None = None,
+        pitch: int | None = None,
+        name: str | None = None,
+    ) -> VBuf:
+        """Alias a slice of this VTCM/local buffer as a new typed :class:`VBuf` at zero VTCM cost.
+
+        ``byte_offset`` (bytes from the start of this view) may be static or a
+        runtime expression.  Static offsets are bounds- and alignment-checked at
+        trace time.  Both ``backend='c'`` and the host harness model the alias on
+        the same backing allocation (so overlapping reads/writes without a
+        barrier are still caught as races).
+        """
+        scope = str(self.tensor.ty.scope)
+        if scope not in (VTCM, "local"):
+            raise ValueError(f"view_as requires a VTCM or local buffer, got scope {scope!r}")
+        padded_shape, _, width = _vtcm_layout(shape, dtype, stages=None, align=align, pitch=pitch)
+        req_align = (
+            align if align is not None else (VECTOR_BYTES if pitch is None else _itemsize(dtype))
+        )
+        view_bytes = math.prod(padded_shape) * _itemsize(dtype)
+        off_c = _const(byte_offset)
+        if off_c is not None:
+            if off_c < 0:
+                raise ValueError(f"view_as byte_offset must be >= 0, got {off_c}")
+            if off_c % req_align != 0:
+                raise ValueError(
+                    f"view_as byte_offset={off_c} is not a multiple of alignment {req_align}"
+                )
+            if off_c + view_bytes > self.nbytes:
+                raise ValueError(
+                    f"view_as needs {off_c} + {view_bytes} = {off_c + view_bytes} B, "
+                    f"exceeding {self.name} ({self.nbytes} B)"
+                )
+        if self.prefix:
+            base_ptr = self.ptr(*((0,) * len(self.shape)))
+        else:
+            base_ptr = self.tensor.data
+        if off_c == 0:
+            data_ptr = base_ptr
+        else:
+            off_expr = (
+                tvm_tirx.ir.IntImm("int32", off_c) if isinstance(byte_offset, int) else byte_offset
+            )
+            data_ptr = tvm_tirx.tirx.ptr_byte_offset(
+                base_ptr, off_expr, ty=tvm_tirx.ir.PtrType(dtype, scope)
+            )
+        view_name = name or f"{self.name}_{dtype}"
+        ty = I.Tensor(padded_shape, dtype, scope=scope, align=req_align)
+        tensor = I.bind_(I.decl_tensor(data_ptr, ty_args=[ty]), name=view_name)
+        context = getattr(entry._TLS, "trace", None)  # pylint: disable=protected-access
+        if context is not None and is_shared(self.tensor):
+            context.shared_tensors.append(tensor)
+        return VBuf(
+            tensor,
+            name=view_name,
+            width=width if width != padded_shape[-1] else None,
+        )
 
     def __getitem__(self, index):
         """Fix the next leading index: ``buf[stage]`` or ``buf[stage][row]``."""
@@ -447,6 +520,82 @@ def hmx_tiles_bytes(count: int, *, stages: int | None = None) -> int:
     return vtcm_bytes((count, HMX_TILE_ELEMS), "float16", stages=stages, align=HMX_TILE_BYTES)
 
 
+def vtcm_arena(nbytes: int, *, align: int = HMX_TILE_BYTES, name: str = "arena") -> VBuf:
+    """Allocate a raw byte-addressed VTCM scratchpad pool for multi-view ``.view_as(...)`` reuse."""
+    if not isinstance(nbytes, int) or nbytes < 1:
+        raise ValueError(f"vtcm_arena nbytes must be a positive int, got {nbytes!r}")
+    return vtcm((padded(nbytes, "uint8"),), "uint8", align=align, name=name)
+
+
+def vscatter(region: Rows, offsets, value, *, mask=None, acc: bool = False) -> None:
+    """One ``vscatter`` (or accumulating ``vscatter +=`` with ``acc=True``) into VTCM ``region``.
+
+    Mirrors :meth:`VBuf.vgather`: ``offsets`` gives byte offsets into ``region``
+    (32 words for 4-byte elements, 64 halfwords for 2-byte elements).  Follow
+    with :func:`scatter_release` before DMA, HMX, scalar reads, or kernel exit.
+    """
+    if not isinstance(region, Rows):
+        raise TypeError("vscatter takes its region as hxl.rows(...) of a VTCM view")
+    if region.scope != VTCM:
+        raise ValueError("vscatter writes VTCM only: use hxl.vtcm for the target region")
+    size = _itemsize(region.dtype)
+    if size not in (2, 4):
+        raise ValueError(f"vscatter moves 2- or 4-byte elements; region holds {region.dtype}")
+    if _const(region.n) is not None and _const(region.n) < 1:
+        raise ValueError("a vscatter region needs at least one row")
+    n_lanes = lanes(region.dtype)
+    off_dtype = str(offsets.ty.dtype)
+    if off_dtype not in (f"int{8 * size}x{n_lanes}", f"uint{8 * size}x{n_lanes}"):
+        raise ValueError(
+            f"vscatter of {region.dtype} takes {n_lanes} integer offsets of {8 * size} bits, "
+            f"got {off_dtype}"
+        )
+    limit = region.limit
+    if size == 2:
+        bound = min(_upper_bound(limit), region.extent_bytes - 1)
+        if bound >= HALFWORD_REGION:
+            raise ValueError(
+                f"a vscatter of 2-byte elements addresses its region with 16-bit offsets: "
+                f"this one may span {bound + 1} bytes, more than {HALFWORD_REGION}"
+            )
+    form = "Vw" if size == 4 else "Vh"
+    where = T.reinterpret(region.ptr(), ty="int32")
+    if str(value.ty.dtype) != "int32x32":
+        value = T.reinterpret(value, ty="int32x32")
+    stem = "vscatteracc" if acc else "vscatter"
+    if mask is None:
+        getattr(T.hvx, f"{stem}_RM{form}V")(where, limit, offsets, value)
+    else:
+        getattr(T.hvx, f"{stem}_QRM{form}V")(mask, where, limit, offsets, value)
+
+
+def scatter_release(addr) -> None:
+    """Wait for this thread's outstanding HVX ``vgather``/``vscatter`` operations to VTCM."""
+    T.hexagon.scatter_release(addr)
+
+
+def l2fetch(ptr, width_bytes, height=1, stride_bytes=None) -> None:
+    """Emit a 2-D L2 cache prefetch (``Q6_l2fetch_AR`` / ``Q6_l2fetch_AP``)."""
+    if stride_bytes is None:
+        stride_bytes = width_bytes
+    w = _const(width_bytes)
+    h = _const(height)
+    s = _const(stride_bytes)
+    if None not in (w, h, s):
+        if 0 <= w <= 0xFF and 0 <= h <= 0xFF and 0 <= s <= 0xFF:
+            T.hexagon.l2fetch_AR(ptr, ((s & 0xFF) << 16) | ((w & 0xFF) << 8) | (h & 0xFF))
+            return
+        desc = tvm_tirx.ir.IntImm(
+            "int64", ((s & 0xFFFF) << 32) | ((w & 0xFFFF) << 16) | (h & 0xFFFF)
+        )
+        T.hexagon.l2fetch_AP(ptr, desc)
+        return
+    w64 = T.cast(width_bytes, "int64") & tvm_tirx.ir.IntImm("int64", 0xFFFF)
+    h64 = T.cast(height, "int64") & tvm_tirx.ir.IntImm("int64", 0xFFFF)
+    s64 = T.cast(stride_bytes, "int64") & tvm_tirx.ir.IntImm("int64", 0xFFFF)
+    T.hexagon.l2fetch_AP(ptr, (s64 << 32) | (w64 << 16) | h64)
+
+
 def is_shared(tensor) -> bool:
     """Whether a VTCM tensor of the kernel being traced is shared by the team."""
     context = getattr(entry._TLS, "trace", None)  # pylint: disable=protected-access
@@ -624,3 +773,24 @@ def dma(dst: Rows, src: Rows, *, nrows=None):
     if cap is not None and _const(n) is not None and _const(n) > cap:
         raise ValueError(f"DMA moves {_const(n)} rows into a {cap}-row destination")
     T.hexagon.dma_push(dst.ptr(), src.ptr(), dst.pitch_bytes, src.pitch_bytes, src.row_bytes, n)
+
+
+#: Hardware UDMA row_size field limit (16 bits).
+MAX_DMA_ROW_BYTES = 65535
+
+
+def dma_1d(dst_ptr, src_ptr, nbytes, *, dummy: bool = False) -> None:
+    """Push one 1-D byte-addressed DMA copy (for irregular/ragged/MoE/paged-KV transfers)."""
+    c = _const(nbytes)
+    if c is not None and not 0 <= c <= MAX_DMA_ROW_BYTES:
+        raise ValueError(
+            f"dma_1d transfers at most {MAX_DMA_ROW_BYTES} bytes per descriptor, got {c}; "
+            "use dma_2d or split into chunks"
+        )
+    nrows = 0 if dummy else 1
+    T.hexagon.dma_push(dst_ptr, src_ptr, nbytes, nbytes, nbytes, nrows)
+
+
+def dma_2d(dst_ptr, src_ptr, dst_stride_bytes, src_stride_bytes, row_bytes, nrows) -> None:
+    """Push one raw 2-D byte-addressed DMA copy with arbitrary dynamic strides and counts."""
+    T.hexagon.dma_push(dst_ptr, src_ptr, dst_stride_bytes, src_stride_bytes, row_bytes, nrows)

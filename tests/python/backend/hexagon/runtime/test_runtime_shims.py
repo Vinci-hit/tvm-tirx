@@ -97,6 +97,8 @@ def test_masked_hmx_jobs_issue_only_the_flagged_tiles(trace_driver):
         ("vtcm_unbound", "no VTCM bound"),
         ("vtcm_workers_overflow", "6 workers need 4096 bytes, 2048 bound"),
         ("hmx_unbound", "built without TIRX_HEXAGON_HMX_ASM"),
+        ("hmx_custom_too_large", "custom arg 257 bytes, at most 256"),
+        ("hmx_custom_null_fn", "push_fn with NULL function"),
         ("hmx_pop_empty", "hmx_pop with no outstanding job"),
         ("hmx_masked_mode", "masked job mode 2"),
         ("hmx_masked_too_many", "65 flagged tiles a row, at most 64"),
@@ -229,6 +231,7 @@ def hexagon_disassembly(tmp_path, source, function, *, mcpu="hexagonv73", extra_
         ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_acc", "callr"),
         ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_acc_masked", "callr"),
         ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_w8a8", "callr"),
+        ("tirx_hexagon_hmx.c", "tirx_hexagon_hmx_push_fn", "callr"),
         # a worker arrives at the barrier with an LL/SC add
         ("tirx_hexagon_parallel.c", "TVMBackendParallelBarrier", "memw_locked"),
     ],

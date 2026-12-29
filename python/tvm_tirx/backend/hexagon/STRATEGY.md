@@ -73,14 +73,35 @@ working on `backend/hexagon` MUST follow these rules.
          P4 `bc=1024` `57.437 ms` (**1.05×**), P4 `bc=2048` `58.709 ms` (**1.02×**).
      - Further FA prefill tuning is paused unless a new workload demands it; FA decode remains
        deferred behind `MUL_MAT`.
-   - **Priority 2 — HMX `MUL_MAT` (`f16`, `q4_0`, `q8_0`) (ACTIVE)**:
-     - Step 1: Complete real-device SM8750 baseline via `backend="c"` for the repacked
-       576B/1088B `q4_0`/`q8_0` and `f16` kernels (`m=4096, k=14336`, `n=1, 8, 512`) with
-       clean/poison/fallback proof against native HTP `MM_SELECT=3` (W8A8/HVX) and `MM_SELECT=2`
-       (fp16 HMX) (see `MUL_MAT_DEVICE_TEST.md`).
-     - Step 2: Add runtime dynamic `m` (token count), close `f16` & `MM_SELECT=2` fp16 HMX gaps,
-       add decode HVX path (`m <= 4`) if HMX lags on GEMV, and implement W8A8 int8 HMX
-       (`q4_0`/`q8_0`) to beat native `MM_SELECT=3` before touching smaller ops.
+   - **Priority 2 — HMX `MUL_MAT` (`f16`, `q4_0`, `q8_0`) (CLOSED on SM8750 at `b39159cf6` Decode / `611627b0e` Prefill)**:
+     - **Dynamic `m` + dual execution paths**: dynamic token count `m` (`max_m=512` W8A8 int8 HMX
+       Prefill, `max_m=4` 6-worker private-ring HVX Decode GEMV), compiled via `backend="c"` +
+       Qualcomm SDK `hexagon-clang`, all 15 exported kernels within the 8 MiB SM8750 VTCM budget.
+     - **Verified SM8750 Decode results (`b39159cf6`, `workers=6`, `-b HTP0`, 16/16 clean, 0/0 NaN/Inf, max rel L2 `0.0198%`)**:
+       - **15/16 shapes faster than native HTP** (median 7.873× faster than Stage 1C): up to
+         **1.570×** (`Q8_0 4×4096×14336`), **1.469×** (`Q8_0 4×4096×4096`), **1.393×**
+         (`F16 4×4096×4096`), **1.248×** (`Q4_0 4×4096×14336`); only `F16 1×4096×4096` tied at
+         `0.976×`. (`F16 1/4×4096×14336` excluded as unsupported by native host `supports_op`.)
+     - **Verified SM8750 W8A8 Prefill results (`611627b0e`, `workers=6`, `-b HTP0`, `FWHT=0`, 12/12 clean, 0/0 NaN/Inf, max rel L2 `0.7448%`)**:
+       - **8/12 shapes faster than native HTP (`FWHT=0`)**, including **all `M=512` shapes**
+         (`Q4_0 512×4096×4096` `0.5903 ms` **1.122×** / 29.10 TOPS, `Q4_0 512×14336×4096`
+         `1.4932 ms` **1.105×** / 40.27 TOPS, `Q4_0 512×4096×14336` `2.4003 ms` **1.096×** /
+         25.05 TOPS, `Q8_0 512×4096×4096` `0.6544 ms` **1.043×**, `Q8_0 512×4096×14336`
+         `2.6437 ms` **1.024×**), plus `Q4_0 128×4096×14336` (**1.014×**) and
+         `Q8_0 128×4096×4096` (**1.013×**); 7-group output epilogue matches native's 10
+         packets/group-quad with zero vector stack spills.
+   - **Agent-Native Hexagon IR Closure (post-Priority 2)**:
+     - **Inline HMX IR** (`hxl.hmx_task` + `hxl.hmx.*` + generic `tirx_hexagon_hmx_push_fn`):
+       breaks the black-box HMX C shim so arbitrary HMX kernels and fusions are authored in TIRx,
+       checked by the host harness, and lowered to `-mhmx` inline assembly by `codegen_c.py`.
+     - **Arbitrary-op & low-level control primitives**: multi-view VTCM arena aliasing
+       (`hxl.vtcm_arena` / `VBuf.view_as` with alias-safe `__restrict__` and harness race checks),
+       irregular 1D/2D DMA (`hxl.dma_1d`, `hxl.dma_2d`), `hxl.vscatter`/`scatter_release`/`l2fetch`,
+       first-class loop controls (`hxl.serial(..., unroll=, pipeline=, outline=)`, `hxl.outlined`),
+       and opt-in `allow_extern=True` escape hatches (`hxl.extern`, `hxl.inline_asm*`).
+     - **Agent guardrails & ASM loop feedback**: static HVX `qf32`/`qf16` vs IEEE `sf`/`hf` format
+       checker (`hvx_check.py`) and structured `hexagon-llvm-objdump` loop/stack/spill analyzer
+       (`inspect_asm.py`).
 4. **Make dynamic shapes mandatory for production readiness.**
    - Before integrating additional ops into `llama.cpp`, make the primary axes (`nq`, `nkv` for
      FA; `m` for `MUL_MAT`) runtime `PrimVar` arguments with fixed VTCM tile sizes (`Br`, `Bc`,

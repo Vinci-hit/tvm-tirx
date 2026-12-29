@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -39,6 +39,7 @@ from tvm_tirx import ir
 from tvm_tirx.ir import prim
 
 from .. import dma, hmx
+from ..lite import hmx_ir as _hmx_ir
 from . import hvx_sem
 from .hb import Allocation, Event, HBState, render
 from .report import Report
@@ -73,6 +74,29 @@ class _Return(Exception):
     pass
 
 
+@dataclass
+class _InlineHmxState:
+    """Mutable HMX register file and staged VTCM writes during one inline ``hmx_task``."""
+
+    job: object
+    fp16_scale: np.ndarray = field(default_factory=lambda: np.ones(hmx.TILE, dtype=np.float32))
+    fp16_bias: np.ndarray = field(default_factory=lambda: np.zeros(hmx.TILE, dtype=np.float32))
+    fp16_acc: np.ndarray = field(
+        default_factory=lambda: np.zeros((hmx.TILE, hmx.TILE), dtype=np.float32)
+    )
+    i8_shift: list = field(
+        default_factory=lambda: [np.zeros(hmx.W8A8_COL_TILE, dtype=np.int64) for _ in range(4)]
+    )
+    i8_ib: list = field(
+        default_factory=lambda: [np.zeros(hmx.W8A8_COL_TILE, dtype=np.int64) for _ in range(4)]
+    )
+    i8_acc: np.ndarray = field(
+        default_factory=lambda: np.zeros((hmx.W8A8_ROW_TILE, 2 * hmx.W8A8_COL_TILE), dtype=np.int64)
+    )
+    shadow: dict = field(default_factory=dict)
+    writes: list = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class Pointer:
     alloc: Allocation
@@ -81,18 +105,21 @@ class Pointer:
 
 @dataclass(frozen=True)
 class TensorValue:
-    """A tensor bound to its allocation: element ``idx`` lives at ``offset + dot(idx, strides)``."""
+    """A tensor bound to its allocation: element ``idx`` lives at ``byte_offset``."""
 
     alloc: Allocation
     shape: tuple
     dtype: np.dtype
     strides: tuple  # elements
     offset: int = 0  # elements
+    byte_offset_base: int = 0  # bytes
 
     def byte_offset(self, indices) -> int:
         return (
-            self.offset + sum(i * s for i, s in zip(indices, self.strides))
-        ) * self.dtype.itemsize
+            self.byte_offset_base
+            + (self.offset + sum(i * s for i, s in zip(indices, self.strides)))
+            * self.dtype.itemsize
+        )
 
 
 def np_dtype(dtype) -> np.dtype:
@@ -200,6 +227,8 @@ class Interpreter:
         self.hmx_jobs: deque = deque()
         #: One byte every hmx_push / hmx_pop writes, so unordered users of the queue race.
         self._hmx_queue: Allocation | None = None
+        #: Active inline HMX task register state while interpreting an ``hmx_task``.
+        self._hmx_state: _InlineHmxState | None = None
 
     # -- per-thread state ----------------------------------------------------
 
@@ -510,6 +539,10 @@ class Interpreter:
         if isinstance(stmt, ir.Bind):
             self.env[_key(stmt.var)] = self.bind_value(stmt.var, stmt.value)
         elif isinstance(stmt, ir.For):
+            ann = stmt.annotations if stmt.annotations is not None else {}
+            if ann.get(_hmx_ir.HMX_TASK_ATTR):
+                self._exec_hmx_task(stmt)
+                return
             begin, end, step = (self.eval_int(x) for x in (stmt.begin, stmt.end, stmt.step))
             iters = range(begin, end, step)
             ctx = self.ctx
@@ -551,6 +584,14 @@ class Interpreter:
                 self.exec_dma(value, stmt)
             elif hmx.is_hmx_call(value):
                 self.exec_hmx(value, stmt)
+            elif (
+                isinstance(value, ir.Call)
+                and value.op.name == "tirx.call_extern"
+                and value.args
+                and isinstance(value.args[0], ir.StringImm)
+                and _hmx_ir.is_inline_hmx_op(str(value.args[0].value))
+            ):
+                self._exec_inline_hmx_op(value, stmt)
             elif isinstance(value, ir.Call) and value.op.name == "tirx.cpu_parallel_barrier":
                 self.exec_barrier(stmt)
             else:
@@ -615,6 +656,19 @@ class Interpreter:
             name = var.name if worker is None else f"{var.name} (thread {worker})"
             alloc = self.allocate(name, str(ty.scope), nbytes)
             return TensorValue(alloc, shape, dtype, strides)
+        if isinstance(value, ir.Call) and value.op.name == "tirx.decl_tensor":
+            ptr = self.pointer(value.args[0])
+            ty = value.ty_args[0] if value.ty_args else value.ty
+            shape, dtype, strides = self.tensor_type_layout(ty, value)
+            nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+            if ptr.offset < 0 or ptr.offset + nbytes > len(ptr.alloc.data):
+                self._once(
+                    "out_of_bounds",
+                    f"decl_tensor {var.name} [{ptr.offset}..{ptr.offset + nbytes}) leaves "
+                    f"{ptr.alloc.name} ({len(ptr.alloc.data)} B) at `{_where(self._stmt)}`",
+                )
+                raise Stopped()
+            return TensorValue(ptr.alloc, shape, dtype, strides, byte_offset_base=ptr.offset)
         return self.eval(value)
 
     # -- tensors -----------------------------------------------------------
@@ -683,6 +737,15 @@ class Interpreter:
     def pointer(self, expr) -> Pointer:
         if isinstance(expr, ir.Call) and expr.op.name == "tirx.reinterpret":
             return self.pointer(expr.args[0])  # an address as an int32, for vgather/vscatter
+        if isinstance(expr, ir.Call) and expr.op.name == "tirx.tensor_data_ptr":
+            tensor = self.tensor(expr.args[0])
+            return Pointer(
+                tensor.alloc,
+                tensor.byte_offset_base + tensor.offset * tensor.dtype.itemsize,
+            )
+        if isinstance(expr, ir.Call) and expr.op.name == "tirx.ptr_byte_offset":
+            base = self.pointer(expr.args[0])
+            return Pointer(base.alloc, base.offset + self.eval_int(expr.args[1]))
         if isinstance(expr, ir.Call) and expr.op.name == "tirx.address_of":
             (arg,) = expr.args
             if isinstance(arg, ir.TensorLoad):
@@ -994,6 +1057,298 @@ class Interpreter:
                 "(TIRX_HEXAGON_HMX_MAX_JOBS): pop the oldest before pushing more.",
             )
 
+    def _exec_hmx_task(self, stmt):
+        if self._hmx_state is not None:
+            raise Unsupported("nested hmx_task", stmt)
+        self._use_hmx_queue("hmx_task", stmt)
+        caller_thread = self.ctx.thread
+        job = self.hb.fork(caller_thread, "hmx", f"inline HMX task of {caller_thread.name}")
+        if self.hmx_jobs:
+            self.hb.join(job, self.hmx_jobs[-1]["job"])
+        state = _InlineHmxState(job=job)
+        begin, end, step = (self.eval_int(x) for x in (stmt.begin, stmt.end, stmt.step))
+        self.ctx.thread = job
+        self._hmx_state = state
+        try:
+            self._loop(stmt, range(begin, end, step))
+        finally:
+            self.ctx.thread = caller_thread
+            self._hmx_state = None
+        outs = [entry[0] for entry in state.writes]
+        payload = [entry[1] for entry in state.writes]
+        self.hmx_jobs.append(
+            {"job": job, "out": outs, "payload": payload, "node": stmt, "by": caller_thread.name}
+        )
+        if len(self.hmx_jobs) > hmx.MAX_JOBS:
+            self._once(
+                "hmx_queue_overflow",
+                f"{len(self.hmx_jobs)} HMX jobs outstanding at `{_where(stmt)}`; the runtime "
+                f"holds {hmx.MAX_JOBS}",
+                hint=f"At most {hmx.MAX_JOBS} HMX jobs may be outstanding "
+                "(TIRX_HEXAGON_HMX_MAX_JOBS): pop the oldest before pushing more.",
+            )
+
+    def _inline_hmx_check_ptr(self, op_name: str, label: str, ptr: Pointer, align: int, stmt):
+        problems = []
+        if ptr.alloc.scope != "global.vtcm":
+            problems.append(f"{label} is {ptr.alloc.name} in {ptr.alloc.scope}, not VTCM")
+        if ptr.offset % align:
+            problems.append(
+                f"{label} is at byte {ptr.offset} of {ptr.alloc.name}, not {align}-byte aligned"
+            )
+        if problems:
+            self._once("hmx_operand", f"{op_name} at `{_where(stmt)}`: " + "; ".join(problems))
+
+    def _inline_hmx_read(
+        self,
+        state: _InlineHmxState,
+        op_name: str,
+        label: str,
+        ptr: Pointer,
+        size: int,
+        align: int,
+        call,
+        stmt,
+    ) -> bytes:
+        self._inline_hmx_check_ptr(op_name, label, ptr, align, stmt)
+        got = self._access(
+            state.job,
+            ptr.alloc,
+            [(ptr.offset, ptr.offset + size)],
+            False,
+            f"HMX {label} read",
+            stmt,
+        )
+        if sum(e - s for s, e in got) != size or ptr.offset + size > len(ptr.alloc.data):
+            raise Unsupported(f"{op_name} {label} leaves its tensor", call)
+        buf = state.shadow.get(id(ptr.alloc), ptr.alloc.data)
+        return buf[ptr.offset : ptr.offset + size].tobytes()
+
+    def _inline_hmx_write(
+        self,
+        state: _InlineHmxState,
+        op_name: str,
+        label: str,
+        ptr: Pointer,
+        data: bytes,
+        align: int,
+        call,
+        stmt,
+    ) -> None:
+        self._inline_hmx_check_ptr(op_name, label, ptr, align, stmt)
+        size = len(data)
+        if ptr.offset + size > len(ptr.alloc.data):
+            raise Unsupported(f"{op_name} {label} leaves its tensor", call)
+        span = self._access(
+            state.job,
+            ptr.alloc,
+            [(ptr.offset, ptr.offset + size)],
+            True,
+            f"HMX {label} write",
+            stmt,
+        )
+        arr = np.frombuffer(data, dtype=np.uint8)
+        shadow = state.shadow.get(id(ptr.alloc))
+        if shadow is None:
+            shadow = ptr.alloc.data.copy()
+            state.shadow[id(ptr.alloc)] = shadow
+        for s, e in span:
+            chunk = arr[s - ptr.offset : e - ptr.offset].copy()
+            shadow[s:e] = chunk
+            ptr.alloc.initialized[s:e] = True
+            state.writes.append(((ptr.alloc, s, e), chunk))
+
+    def _exec_inline_hmx_op(self, call, stmt):
+        op_name = str(call.args[0].value)
+        state = self._hmx_state
+        if state is None:
+            raise Unsupported(f"{op_name} called outside hmx_task", call)
+        args = call.args[1:]
+        if op_name == _hmx_ir.HMX_OP_BIAS_HF:
+            raw = self._inline_hmx_read(
+                state, op_name, "scales", self.pointer(args[0]), hmx.SCALES_BYTES, 256, call, stmt
+            )
+            sb = np.frombuffer(raw[:128], dtype=np.float16).astype(np.float32)
+            state.fp16_scale = sb[0::2].copy()
+            state.fp16_bias = sb[1::2].copy()
+            return
+        if op_name == _hmx_ir.HMX_OP_CLEAR_HF:
+            state.fp16_acc.fill(0.0)
+            return
+        if op_name == _hmx_ir.HMX_OP_DOT_HF:
+            act_ptr, wt_ptr = self.pointer(args[0]), self.pointer(args[1])
+            n_tiles = self.eval_int(args[2])
+            if not 1 <= n_tiles <= 32:
+                self._once(
+                    "hmx_operand",
+                    f"{op_name} at `{_where(stmt)}`: n_tiles={n_tiles} must be in 1..32",
+                )
+                return
+            size = n_tiles * hmx.TILE_BYTES
+            a_raw = self._inline_hmx_read(
+                state, op_name, "act", act_ptr, size, hmx.TILE_BYTES, call, stmt
+            )
+            w_raw = self._inline_hmx_read(
+                state, op_name, "wt", wt_ptr, size, hmx.TILE_BYTES, call, stmt
+            )
+            a = np.frombuffer(a_raw, dtype=np.float16).reshape(n_tiles, -1)
+            w = np.frombuffer(w_raw, dtype=np.float16).reshape(n_tiles, -1)
+            with np.errstate(all="ignore"):
+                for t in range(n_tiles):
+                    state.fp16_acc += hmx.from_tile(a[t]).astype(np.float32) @ hmx.from_tile(
+                        w[t]
+                    ).astype(np.float32)
+            return
+        if op_name == _hmx_ir.HMX_OP_STORE_HF:
+            out_ptr = self.pointer(args[0])
+            scale_reg = self.eval_int(args[1])
+            if scale_reg != 0:
+                raise Unsupported(f"{op_name} non-zero scale_reg={scale_reg}", call)
+            with np.errstate(all="ignore"):
+                tile = hmx.to_tile(
+                    (state.fp16_acc * state.fp16_scale + state.fp16_bias).astype(np.float16)
+                )
+            self._inline_hmx_write(
+                state, op_name, "out", out_ptr, tile.tobytes(), hmx.TILE_BYTES, call, stmt
+            )
+            return
+        if op_name == _hmx_ir.HMX_OP_BIAS_I8:
+            bank = self.eval_int(args[1])
+            if not 0 <= bank <= 3:
+                self._once(
+                    "hmx_operand", f"{op_name} at `{_where(stmt)}`: bank={bank} must be in 0..3"
+                )
+                return
+            raw = self._inline_hmx_read(
+                state,
+                op_name,
+                "bias",
+                self.pointer(args[0]),
+                hmx.W8A8_BIAS_BANK_BYTES,
+                hmx.W8A8_BIAS_BANK_BYTES,
+                call,
+                stmt,
+            )
+            b_i32 = np.frombuffer(raw, dtype=np.int32).reshape(2, hmx.W8A8_COL_TILE)
+            state.i8_shift[bank] = (24 - (b_i32[0] >> 10)).astype(np.int64)
+            state.i8_ib[bank] = b_i32[1].astype(np.int64)
+            return
+        if op_name == _hmx_ir.HMX_OP_CLEAR_I8:
+            state.i8_acc.fill(0)
+            return
+        if op_name == _hmx_ir.HMX_OP_DOT_W8A8_64C:
+            act_ptr, wt_ptr = self.pointer(args[0]), self.pointer(args[1])
+            n_kt = self.eval_int(args[2])
+            if not 1 <= n_kt <= 32:
+                self._once(
+                    "hmx_operand", f"{op_name} at `{_where(stmt)}`: n_kt={n_kt} must be in 1..32"
+                )
+                return
+            a_raw = self._inline_hmx_read(
+                state,
+                op_name,
+                "act",
+                act_ptr,
+                n_kt * hmx.W8A8_ACT_TILE_BYTES,
+                hmx.W8A8_ACT_TILE_BYTES,
+                call,
+                stmt,
+            )
+            w_raw = self._inline_hmx_read(
+                state,
+                op_name,
+                "wt",
+                wt_ptr,
+                n_kt * (2 * hmx.W8A8_WT_TILE_BYTES),
+                hmx.W8A8_ACT_TILE_BYTES,
+                call,
+                stmt,
+            )
+            a = (
+                np.frombuffer(a_raw, dtype=np.uint8)
+                .reshape(n_kt, hmx.W8A8_ROW_TILE, hmx.W8A8_K_TILE)
+                .transpose(1, 0, 2)
+                .reshape(hmx.W8A8_ROW_TILE, -1)
+                .astype(np.int64)
+            )
+            w_both = np.frombuffer(w_raw, dtype=np.int8).reshape(n_kt, 2, 8, hmx.W8A8_COL_TILE, 4)
+            w0 = w_both[:, 0].transpose(0, 1, 3, 2).reshape(-1, hmx.W8A8_COL_TILE).astype(np.int64)
+            w1 = w_both[:, 1].transpose(0, 1, 3, 2).reshape(-1, hmx.W8A8_COL_TILE).astype(np.int64)
+            state.i8_acc[:, : hmx.W8A8_COL_TILE] += a @ w0
+            state.i8_acc[:, hmx.W8A8_COL_TILE :] += a @ w1
+            return
+        if op_name == _hmx_ir.HMX_OP_DOT_W8A8_32C:
+            act_ptr, wt_ptr = self.pointer(args[0]), self.pointer(args[1])
+            n_kt = self.eval_int(args[2])
+            if not 1 <= n_kt <= 64:
+                self._once(
+                    "hmx_operand", f"{op_name} at `{_where(stmt)}`: n_kt={n_kt} must be in 1..64"
+                )
+                return
+            a_raw = self._inline_hmx_read(
+                state,
+                op_name,
+                "act",
+                act_ptr,
+                n_kt * hmx.W8A8_ACT_TILE_BYTES,
+                hmx.W8A8_ACT_TILE_BYTES,
+                call,
+                stmt,
+            )
+            w_raw = self._inline_hmx_read(
+                state,
+                op_name,
+                "wt",
+                wt_ptr,
+                n_kt * hmx.W8A8_WT_TILE_BYTES,
+                hmx.W8A8_WT_TILE_BYTES,
+                call,
+                stmt,
+            )
+            a = (
+                np.frombuffer(a_raw, dtype=np.uint8)
+                .reshape(n_kt, hmx.W8A8_ROW_TILE, hmx.W8A8_K_TILE)
+                .transpose(1, 0, 2)
+                .reshape(hmx.W8A8_ROW_TILE, -1)
+                .astype(np.int64)
+            )
+            w0 = (
+                np.frombuffer(w_raw, dtype=np.int8)
+                .reshape(n_kt, 8, hmx.W8A8_COL_TILE, 4)
+                .transpose(0, 1, 3, 2)
+                .reshape(-1, hmx.W8A8_COL_TILE)
+                .astype(np.int64)
+            )
+            state.i8_acc[:, : hmx.W8A8_COL_TILE] += a @ w0
+            return
+        if op_name == _hmx_ir.HMX_OP_CVT_STORE_U8:
+            out_ptr = self.pointer(args[0])
+            ctrl = self.eval_int(args[1])
+            bank = (ctrl >> 12) & 3
+            sat_mode = (ctrl >> 1) & 1
+            acc_half = (
+                state.i8_acc[:, : hmx.W8A8_COL_TILE]
+                if bank < 2
+                else state.i8_acc[:, hmx.W8A8_COL_TILE :]
+            )
+            shifted = (acc_half + state.i8_ib[bank]) >> state.i8_shift[bank]
+            if sat_mode == 0:
+                plane = np.clip(shifted, 0, 255).astype(np.uint8)
+            else:
+                plane = (shifted & 0xFF).astype(np.uint8)
+            self._inline_hmx_write(
+                state,
+                op_name,
+                "out",
+                out_ptr,
+                plane.tobytes(),
+                hmx.W8A8_ACT_TILE_BYTES,
+                call,
+                stmt,
+            )
+            return
+        raise Unsupported(f"unsupported inline HMX op {op_name}", call)
+
     def dma_retire(self, entry):
         payload = np.frombuffer(entry["payload"], dtype=np.uint8)
         pos = 0
@@ -1111,7 +1466,7 @@ class Interpreter:
             return self.eval(t) if bool(self.eval(c)) else self.eval(f)
         if name == "prim.likely":
             return self.eval(call.args[0])
-        if name == "tirx.address_of":
+        if name in ("tirx.address_of", "tirx.tensor_data_ptr", "tirx.ptr_byte_offset"):
             return self.pointer(call)
         if name == "tirx.reinterpret":
             value = self.eval(call.args[0])

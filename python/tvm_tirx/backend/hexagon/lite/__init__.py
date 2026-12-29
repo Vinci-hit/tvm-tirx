@@ -65,6 +65,7 @@ See ``README.md`` next to this file for the authoring guide.
 
 from tvm_tirx.script import tirx as _T
 
+from ..hvx_check import HVXFormatError, check_hvx_formats, inspect_hvx_formats
 from . import idioms
 from .contract import ContractError, check_contract, inspect_contract
 from .entry import (
@@ -72,22 +73,34 @@ from .entry import (
     VTCMOverflowError,
     barrier,
     device_entry,
+    extern,
+    inline_asm,
+    inline_asm_expr,
     kernel,
     leader,
     num_workers,
+    outlined,
     parallel,
+    serial,
     vtcm_budget,
     worker_id,
 )
+from .hmx_ir import hmx, hmx_pop, hmx_task
 from .memory import (
     Rows,
     VBuf,
     dma,
+    dma_1d,
+    dma_2d,
     hmx_tiles,
     hmx_tiles_bytes,
+    l2fetch,
     local,
     rows,
+    scatter_release,
+    vscatter,
     vtcm,
+    vtcm_arena,
     vtcm_bytes,
 )
 from .pipeline import Stage, copies, stage, stream
@@ -104,6 +117,7 @@ def __getattr__(name):
 
 __all__ = [
     "ContractError",
+    "HVXFormatError",
     "Kernel",
     "Rows",
     "Stage",
@@ -111,24 +125,40 @@ __all__ = [
     "VTCMOverflowError",
     "barrier",
     "check_contract",
+    "check_hvx_formats",
     "copies",
     "device_entry",
     "dma",
+    "dma_1d",
+    "dma_2d",
+    "extern",
     "hexagon",
+    "hmx",
+    "hmx_pop",
+    "hmx_task",
     "hmx_tiles",
     "hmx_tiles_bytes",
     "hvx",
     "idioms",
+    "inline_asm",
+    "inline_asm_expr",
     "inspect_contract",
+    "inspect_hvx_formats",
     "kernel",
+    "l2fetch",
     "leader",
     "local",
     "num_workers",
+    "outlined",
     "parallel",
     "rows",
+    "scatter_release",
+    "serial",
     "stage",
     "stream",
+    "vscatter",
     "vtcm",
+    "vtcm_arena",
     "vtcm_budget",
     "vtcm_bytes",
     "worker_id",
