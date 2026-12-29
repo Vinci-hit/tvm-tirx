@@ -220,11 +220,14 @@ def stream(
     loads : [(slots, src)] or [(slots, src, release)]
         ``slots`` is a VTCM buffer with ``depth`` stages; ``src(t)`` returns the
         DDR rows (``hxl.rows``) task ``t`` reads into ``slots[t % depth]``.  In
-        a ``shared=True`` load-only stream, an optional ``release`` stage index
+        a ``shared=True`` stream, an optional ``release`` stage index
         (``0 <= release < len(stages)``, in non-decreasing order across loads)
         lets a buffer be refilled right after the barrier closing stage
         ``release``, requiring only ``depth + release`` slots (default
-        ``depth=2``) instead of ``len(stages) + 1``.
+        ``depth=2``) instead of ``len(stages) + 1``.  When combined with
+        ``stores``, every load must have ``release == 0``, and each store buffer
+        needs ``depth`` slots (stores are popped at stage 0 before the barrier
+        to free slots for the last stage of the same iteration).
     stores : [(slots, dst)]
         ``dst(t)`` returns the DDR rows that ``slots[t % depth]`` goes to.
     compute : (t, ins, outs) -> None, or hxl.stage(...)
@@ -265,9 +268,12 @@ def stream(
     if early_release:
         if not shared:
             raise ValueError("per-load release stages are only supported for shared=True streams")
-        if stores:
-            raise ValueError("per-load release stages cannot be combined with stores")
         releases = [rel for _, _, rel in parsed_loads]
+        if stores and any(rel != 0 for rel in releases):
+            raise ValueError(
+                "per-load release with stores requires all load release stages to be 0, "
+                f"got {releases}"
+            )
         if releases != sorted(releases):
             raise ValueError(
                 f"loads with release stages must be in non-decreasing stage order, got {releases}"
@@ -336,15 +342,21 @@ def stream(
         for b in range(fill_depth):
 
             def fill(b=b):
-                for slots, _ in stores:
-                    push_dummy(slots, b)
+                if not early_release:
+                    for slots, _ in stores:
+                        push_dummy(slots, b)
                 for slots, src, _, _ in load_specs:
                     push_load(slots, src, b, b)
 
             _guarded(b < n, fill)
 
     def pops():
-        for _ in range(len(stores) + len(load_specs)):
+        n_pops = len(load_specs) if early_release else len(stores) + len(load_specs)
+        for _ in range(n_pops):
+            T.hexagon.dma_pop()
+
+    def pop_stores():
+        for _ in range(len(stores)):
             T.hexagon.dma_pop()
 
     if shared:
@@ -383,8 +395,18 @@ def stream(
 
                 if k == 0 or stages[k].before is not None:
                     _guarded(active, before)
+                has_store_pops = not (isinstance(n, int) and n <= fill_depth)
+                if k == 0 and early_release and stores and has_store_pops:
+                    store_pop_cond = _between(i, n_stages + fill_depth - 1, n + n_stages - 1)
+
+                    def before_stores():
+                        with entry.leader():
+                            pop_stores()
+
+                    _guarded(store_pop_cond, before_stores)
                 _guarded(meet, entry.barrier)
-                has_after = (not early_release and k == 0) or stages[k - 1].after is not None
+                after_k0 = (not early_release or bool(stores)) and k == 0
+                has_after = after_k0 or stages[k - 1].after is not None
                 if has_after:
                     _guarded(ended, after)
                 if early_release and not (isinstance(n, int) and n <= fill_depth):

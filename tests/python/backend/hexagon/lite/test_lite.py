@@ -2997,7 +2997,62 @@ def test_shared_stream_per_load_early_release(n_tasks):
     assert report.verdict == "clean", report.format()
 
 
+@pytest.mark.parametrize("n_tasks", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("depth", [2, 3])
+def test_shared_stream_per_load_early_release_with_stores(n_tasks, depth):
+    # Two-stage shared stream: load X is released after stage 0 (needs only `depth` slots)
+    # and store Y also uses `depth` slots (no dummy prologue stores; popped before stage 0).
+    @hxl.kernel()
+    def k(
+        X: hxl.Tensor((2 * n_tasks, 32), F32),
+        Y: hxl.Tensor((2 * n_tasks, 32), F32),
+    ):
+        x_slots = hxl.vtcm((2, 32), F32, stages=depth, name="x")
+        mid = hxl.vtcm((2, 32), F32, stages=2, name="mid")
+        y_slots = hxl.vtcm((2, 32), F32, stages=depth, name="y")
+        hxl.device_entry(workers=2)
+
+        def s0(t, ins, _outs):
+            one = hi.splat_f32(1.0)
+            with hxl.parallel(2) as r:
+                mid[t % 2].vstore(r, 0, hi.add_f32(ins[0].vload(r, 0), one))
+
+        def s1(t, _ins, outs):
+            two = hi.splat_f32(2.0)
+            with hxl.parallel(2) as r:
+                outs[0].vstore(r, 0, hi.add_f32(mid[t % 2].vload(r, 0), two))
+
+        hxl.stream(
+            n_tasks,
+            loads=[(x_slots, lambda t: hxl.rows(X, 2 * t, 2), 0)],
+            stores=[(y_slots, lambda t: hxl.rows(Y, 2 * t, 2))],
+            stages=[hxl.stage(s0), hxl.stage(s1)],
+            depth=depth,
+            shared=True,
+        )
+
+    rng = np.random.default_rng(10 * depth + n_tasks)
+    x = rng.integers(-10, 11, (2 * n_tasks, 32)).astype(F32)
+    report = k.check({"X": x, "Y": np.zeros_like(x)}, {"Y": x + 3}, rtol=0)
+    assert report.verdict == "clean", report.format()
+
+
 def test_shared_stream_per_load_early_release_checks_arguments():
+    with pytest.raises(ValueError, match="all load release stages to be 0"):
+
+        @hxl.kernel()
+        def bad_store_release(A: hxl.Tensor((4, 32), F32), Y: hxl.Tensor((4, 32), F32)):
+            a = hxl.vtcm((1, 32), F32, stages=3)
+            y = hxl.vtcm((1, 32), F32, stages=2)
+            hxl.device_entry(workers=2)
+            hxl.stream(
+                4,
+                loads=[(a, lambda t: hxl.rows(A, t, 1), 1)],
+                stores=[(y, lambda t: hxl.rows(Y, t, 1))],
+                stages=[hxl.stage(), hxl.stage(), hxl.stage()],
+                depth=2,
+                shared=True,
+            )
     with pytest.raises(ValueError, match="non-decreasing stage order"):
 
         @hxl.kernel()

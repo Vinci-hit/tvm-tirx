@@ -450,11 +450,16 @@ def test_matmul_decode_dynamic_m(weights, k_chunk):
 def test_matmul_decode_layout_fits_sm8750_budget():
     budget = hxl.vtcm_budget()
     for weights in matmul.WEIGHTS:
-        plan = matmul.decode_layout(None, 4096, 14336, weights=weights, max_m=4)
-        assert plan.vtcm <= budget, (weights, plan)
-    # q4_0 and q8_0 stream an entire column tile of k=14336 in one DMA chunk.
+        for n, k in ((4096, 4096), (4096, 14336), (14336, 4096)):
+            plan = matmul.decode_layout(None, n, k, weights=weights, max_m=4)
+            assert plan.vtcm <= budget and plan.n_prefetch >= 2, (weights, n, k, plan)
+    # q4_0 and q8_0 stream an entire column tile of k=14336 in one packed DMA chunk.
     assert matmul.decode_layout(None, 4096, 14336, weights="q4_0").k_blocks == 1
     assert matmul.decode_layout(None, 4096, 14336, weights="q8_0").k_blocks == 1
+    # k=4096 uses deep prefetch rings (16 for q4_0, 8 for q8_0, 4 for f16).
+    assert matmul.decode_layout(None, 4096, 4096, weights="q4_0").n_prefetch >= 8
+    assert matmul.decode_layout(None, 4096, 4096, weights="q8_0").n_prefetch >= 4
+    assert matmul.decode_layout(None, 4096, 4096, weights="f16").n_prefetch >= 4
 
 
 @pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
@@ -491,11 +496,31 @@ def test_matmul_w8a8_dynamic_m(weights):
 
 @pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
 def test_matmul_w8a8_multi_k_group(weights):
-    # k=2112 = 66 K-tiles -> 1 full 64-tile superblock (2048 elems) + 2-tile tail group.
+    # k=2112 = 66 K-tiles -> 2 groups (specialized 2-group epilogue: 64 + 2 tiles).
     kernel = matmul.make_w8a8_kernel(8, 64, 2112, weights=weights, nc=2, act_rows=8, workers=6)
     data = matmul.hmx_inputs(8, 64, 2112, seed=41, weights=weights)
     ref = functools.partial(matmul.hmx_reference, weights=weights)
     assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(2112)))
+
+
+def test_matmul_w8a8_three_k_groups():
+    # k=4128 = 129 K-tiles -> 3 groups (general multi-group loop: 64 + 64 + 1 tiles).
+    kernel = matmul.make_w8a8_kernel(4, 64, 4128, weights="q4_0", nc=2, act_rows=8, workers=6)
+    data = matmul.hmx_inputs(4, 64, 4128, seed=43, weights="q4_0")
+    ref = functools.partial(matmul.hmx_reference, weights="q4_0")
+    assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(4128)))
+
+
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+def test_matmul_w8a8_non_divisor_nc_tail(weights):
+    # n=256 (8 col tiles) with nc=6 -> 6-tile full chunk + 2-tile even tail chunk.
+    kernel = matmul.make_w8a8_kernel(
+        None, 256, 64, weights=weights, nc=6, m_block=64, act_rows=24, workers=6
+    )
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    for m in (1, 7, 64):
+        data = matmul.hmx_inputs(m, 256, 64, seed=400 + m, weights=weights)
+        assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(64)))
 
 
 def test_matmul_w8a8_with_one_rescale_buffer_is_a_race():
@@ -515,14 +540,14 @@ def test_matmul_w8a8_layout_fits_sm8750_budget():
             plan = matmul.w8a8_layout(None, n, k, weights=weights, max_m=512)
             assert plan.vtcm <= budget, (weights, n, k, plan)
             assert plan.nc >= 2 and plan.nc % 2 == 0, (weights, n, k, plan)
-    # 512x4096x14336: 2 passes (256 rows/block) for q4_0, 3 passes (192 rows) for q8_0.
+    # 512x4096x14336: 2 passes (256 rows/block) for both q4_0 (x_stages=2) and q8_0 (x_stages=1).
     p_q4 = matmul.w8a8_layout(None, 4096, 14336, weights="q4_0", max_m=512)
     p_q8 = matmul.w8a8_layout(None, 4096, 14336, weights="q8_0", max_m=512)
-    assert (p_q4.m_tiles_64, p_q4.blocks, p_q4.nc) == (4, 2, 2), p_q4
-    assert (p_q8.m_tiles_64, p_q8.blocks, p_q8.nc) == (3, 3, 2), p_q8
-    # k=4096 fits all 512 tokens in a single pass with nc=4 (2x paired 64-col HMX).
+    assert (p_q4.m_tiles_64, p_q4.blocks, p_q4.nc, p_q4.x_stages) == (4, 2, 2, 2), p_q4
+    assert (p_q8.m_tiles_64, p_q8.blocks, p_q8.nc, p_q8.x_stages) == (4, 2, 2, 1), p_q8
+    # k=4096 fits all 512 tokens in a single pass with nc=6 (12 superblocks = 2/worker).
     p_4k = matmul.w8a8_layout(None, 4096, 4096, weights="q4_0", max_m=512)
-    assert (p_4k.m_tiles_64, p_4k.blocks, p_4k.nc) == (8, 1, 4), p_4k
+    assert (p_4k.m_tiles_64, p_4k.blocks, p_4k.nc) == (8, 1, 6), p_4k
 
 
 # One KV block (decode); two query row tiles with the window mask, where some rows

@@ -73,7 +73,7 @@ import tvm_tirx.backend.hexagon.lite as hxl
 from tvm_tirx.backend.hexagon import quant
 from tvm_tirx.backend.hexagon.kernels import blocking
 from tvm_tirx.backend.hexagon.lite import idioms as hi
-from tvm_tirx.ir import IntImm, prim
+from tvm_tirx.ir import IntImm
 
 #: Weight rows per stream task that :func:`layout` tries, widest first.
 NB_CHOICES = (8, 4, 2, 1)
@@ -513,7 +513,10 @@ def make_hmx_kernel(
 
 W8A8_ROW_TILE = 64
 W8A8_KGROUP_TILES = 64
-W8A8_ACT_ROWS_CHOICES = (64, 32, 16, 8, 4)
+W8A8_ACT_ROWS_CHOICES = (64, 48, 32, 24, 16, 12, 8, 4)
+# Automatic search prefers 24 rows (6 workers x 4-row quad) so all workers stay
+# busy without starving weight/output buffers, then steps down only if needed.
+_W8A8_AUTO_ACT_ROWS = (24, 16, 12, 8, 4)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -524,21 +527,23 @@ class W8A8Layout:
     m_tiles_64: int
     #: Output 32-column tiles per HMX job (even pairs use 64-col deep loads).
     nc: int
-    #: Activation f32 rows per DMA slice during quantization (divides 64, multiple of 4).
+    #: Activation f32 rows in the shared quantize staging buffer (multiple of 4).
     act_rows: int
     #: Activation blocks: every weight tile streams this many times.
     blocks: int
     #: VTCM bytes of the kernel.
     vtcm: int
+    #: Pipeline stages for the activation quantize staging buffer (2 or 1).
+    x_stages: int = 2
 
 
-def _w8a8_sizes(mct64, nc, act_rows, kt, weights, depth, w_i8_stages):
+def _w8a8_sizes(mct64, nc, act_rows, kt, weights, depth, w_i8_stages, x_stages=2):
     """The VTCM buffers of :func:`make_w8a8_kernel`, in bytes, by name."""
     n_groups = -(-kt // W8A8_KGROUP_TILES)
     k_slot_cols = min(kt, W8A8_KGROUP_TILES) * TILE
     w_i8_tiles = (nc * kt + 1) & ~1
     return {
-        "x": hxl.vtcm_bytes((act_rows, k_slot_cols), "float32", stages=2),
+        "x": hxl.vtcm_bytes((act_rows, k_slot_cols), "float32", stages=x_stages),
         "act": hxl.vtcm_bytes((mct64 * kt, 2048), "uint8", align=2048),
         "act_scales": hxl.vtcm_bytes((n_groups, mct64 * W8A8_ROW_TILE), "int32"),
         "wq": hxl.vtcm_bytes(
@@ -564,27 +569,33 @@ def w8a8_layout(
     nc: int | None = None,
     m_block: int | None = None,
     act_rows: int | None = None,
-    depth: int = 3,
+    depth: int = 2,
     w_i8_stages: int = 2,
+    x_stages: int | None = None,
     budget: int | None = None,
     max_m: int = 512,
 ) -> W8A8Layout:
     """Plan the VTCM layout for :func:`make_w8a8_kernel` (W8A8 int8 HMX).
 
     Prefers paired even ``nc`` (64-col HMX deep loads = 2x MAC throughput) over
-    unpaired ``nc=1``, then minimizes activation blocks (weight passes), then
-    maximizes ``nc`` and ``act_rows``.
+    unpaired ``nc=1``, allowing a short even tail chunk when ``nc`` does not
+    divide ``n // 32``.  Minimizes activation blocks (weight passes), then
+    6-worker weight-rescale wave count, then prefers keeping all 6 workers busy
+    during activation quantization (``act_rows >= 24``) and double-buffered
+    activation staging (``x_stages=2``), then fewer stream chunks.
     """
     if weights not in quant.FORMATS:
         raise ValueError(f"W8A8 weights must be one of {quant.FORMATS}, got {weights!r}")
-    if n % TILE or (nc is not None and (nc < 1 or n % (TILE * nc))):
-        raise ValueError(f"n={n} must be a multiple of {TILE * (nc or 1)}")
+    if n % TILE or (nc is not None and (nc < 1 or nc > n // TILE)):
+        raise ValueError(f"n={n} must be a multiple of {TILE} with 1 <= nc <= {n // TILE}")
     if k % TILE or k < TILE:
         raise ValueError(f"k={k}: {weights} weights come in blocks of 32, k must be a multiple")
     if m_block is not None and (m_block < W8A8_ROW_TILE or m_block % W8A8_ROW_TILE):
         raise ValueError(f"m_block={m_block} must be whole 64-row tiles")
     if act_rows is not None and act_rows not in W8A8_ACT_ROWS_CHOICES:
         raise ValueError(f"act_rows={act_rows} must be one of {W8A8_ACT_ROWS_CHOICES}")
+    if x_stages is not None and x_stages not in (1, 2):
+        raise ValueError(f"x_stages={x_stages!r} must be 1 or 2")
     if m is None:
         if not isinstance(max_m, int) or max_m < 1:
             raise ValueError(f"max_m={max_m!r} must be a positive int")
@@ -593,25 +604,46 @@ def w8a8_layout(
         if not isinstance(m, int) or m < 1:
             raise ValueError(f"m={m!r} must be a positive int or None")
         plan_m = m
-    mt64, kt = -(-plan_m // W8A8_ROW_TILE), k // TILE
+    mt64, kt, n_col_tiles = -(-plan_m // W8A8_ROW_TILE), k // TILE, n // TILE
+    n_groups = -(-kt // W8A8_KGROUP_TILES)
     budget = hxl.vtcm_budget() if budget is None else budget
 
-    def best_act_rows(mct64, c):
-        if act_rows is not None:
-            return act_rows
-        for ar in W8A8_ACT_ROWS_CHOICES:
-            if sum(_w8a8_sizes(mct64, c, ar, kt, weights, depth, w_i8_stages).values()) <= budget:
-                return ar
+    ar_choices = (act_rows,) if act_rows is not None else _W8A8_AUTO_ACT_ROWS
+    xs_choices = (x_stages,) if x_stages is not None else (2, 1)
+
+    def best_act_cfg(mct64, c):
+        # Prefer all 6 workers busy (ar >= 24) before double-buffered staging (x_stages=2).
+        for ar in ar_choices:
+            for xs in xs_choices:
+                vtcm = sum(_w8a8_sizes(mct64, c, ar, kt, weights, depth, w_i8_stages, xs).values())
+                if vtcm <= budget:
+                    return ar, xs
         return None
 
-    def make_plan(mct64, c, ar):
-        vtcm = sum(_w8a8_sizes(mct64, c, ar, kt, weights, depth, w_i8_stages).values())
-        return W8A8Layout(mct64, c, ar, -(-mt64 // mct64), vtcm)
+    def make_plan(mct64, c, ar, xs):
+        vtcm = sum(_w8a8_sizes(mct64, c, ar, kt, weights, depth, w_i8_stages, xs).values())
+        return W8A8Layout(mct64, c, ar, -(-mt64 // mct64), vtcm, xs)
+
+    def score(cand: W8A8Layout):
+        full_c, tail_c = divmod(n_col_tiles, cand.nc)
+        waves = -(-(cand.nc * n_groups) // 6) * full_c
+        if tail_c:
+            waves += -(-(tail_c * n_groups) // 6)
+        n_chunks = full_c + (1 if tail_c else 0)
+        return (cand.blocks, waves, -min(cand.act_rows, 24), -cand.x_stages, n_chunks, -cand.nc)
 
     if nc is not None:
         choice_groups = [[nc]]
     else:
-        even = [c for c in (8, 4, 2) if n % (TILE * c) == 0 and (c <= 2 or n // (TILE * c) >= 4)]
+        # Even candidates: allow a non-divisor tail only when n_col_tiles is even
+        # (so every tail chunk is also even and uses paired 64-col HMX loads).
+        even = [
+            c
+            for c in (12, 8, 6, 4, 2)
+            if c <= n_col_tiles
+            and (n_col_tiles % c == 0 or (n_col_tiles % 2 == 0 and n_col_tiles >= 4 * c))
+            and (c <= 2 or n_col_tiles >= 4 * c)
+        ]
         choice_groups = [even, [1]] if even else [[1]]
 
     for choices in choice_groups:
@@ -621,36 +653,28 @@ def w8a8_layout(
                 mct64 = (
                     m_block // W8A8_ROW_TILE if m is None else min(mt64, m_block // W8A8_ROW_TILE)
                 )
-                ar = best_act_rows(mct64, c)
-                if ar is None:
-                    ar = act_rows or W8A8_ACT_ROWS_CHOICES[-1]
-                cand = make_plan(mct64, c, ar)
-                if best is None or (cand.blocks, -cand.nc, -cand.act_rows) < (
-                    best.blocks,
-                    -best.nc,
-                    -best.act_rows,
-                ):
+                cfg = best_act_cfg(mct64, c)
+                ar, xs = cfg if cfg is not None else (ar_choices[-1], xs_choices[-1])
+                cand = make_plan(mct64, c, ar, xs)
+                if best is None or score(cand) < score(best):
                     best = cand
                 continue
-            most = blocking.first_fit(mt64, lambda r, c=c: best_act_rows(r, c) is not None)
+            most = blocking.first_fit(mt64, lambda r, c=c: best_act_cfg(r, c) is not None)
             if not most:
                 continue
             mct64 = most if m is None else blocking.balanced(mt64, most)
-            ar = best_act_rows(mct64, c)
-            if ar is None:
+            cfg = best_act_cfg(mct64, c)
+            if cfg is None:
                 mct64 = most
-                ar = best_act_rows(mct64, c)
-            cand = make_plan(mct64, c, ar)
-            if best is None or (cand.blocks, -cand.nc, -cand.act_rows) < (
-                best.blocks,
-                -best.nc,
-                -best.act_rows,
-            ):
+                cfg = best_act_cfg(mct64, c)
+            ar, xs = cfg
+            cand = make_plan(mct64, c, ar, xs)
+            if best is None or score(cand) < score(best):
                 best = cand
         if best is not None:
             return best
     fallback_nc = nc if nc is not None else 1
-    return make_plan(1, fallback_nc, act_rows or W8A8_ACT_ROWS_CHOICES[-1])
+    return make_plan(1, fallback_nc, ar_choices[-1], xs_choices[-1])
 
 
 def make_w8a8_kernel(
@@ -662,8 +686,9 @@ def make_w8a8_kernel(
     nc: int | None = None,
     m_block: int | None = None,
     act_rows: int | None = None,
-    depth: int = 3,
+    depth: int = 2,
     w_i8_stages: int = 2,
+    x_stages: int | None = None,
     workers: int = 6,
     budget: int | None = None,
     max_m: int = 512,
@@ -689,19 +714,27 @@ def make_w8a8_kernel(
         act_rows=act_rows,
         depth=depth,
         w_i8_stages=w_i8_stages,
+        x_stages=x_stages,
         budget=budget,
         max_m=max_m,
     )
-    mct64, nc, slice_rows = plan.m_tiles_64, plan.nc, plan.act_rows
+    mct64, nc, slice_rows, x_st = plan.m_tiles_64, plan.nc, plan.act_rows, plan.x_stages
     kt = k // TILE
+    n_col_tiles = n // TILE
     n_groups = -(-kt // W8A8_KGROUP_TILES)
     full_groups, tail_kt = divmod(kt, W8A8_KGROUP_TILES)
-    n_chunks = n // (TILE * nc)
+    n_chunks = -(-n_col_tiles // nc)
+    has_nc_tail = (n_col_tiles % nc) != 0
+    all_even_chunks = (nc % 2 == 0) and (n_col_tiles % 2 == 0)
     rows = mct64 * W8A8_ROW_TILE
     k_slot_cols = min(kt, W8A8_KGROUP_TILES) * TILE
     w_i8_tiles = (nc * kt + 1) & ~1
-    quads_per_slice = slice_rows // 4
-    w_type = hxl.Tensor((n // TILE * kt, quant.TILE_BYTES[weights]), "uint8")
+    # Each participating worker streams independent 4*q-row slices from its own
+    # disjoint rows of shared x_slots (0 internal barriers during quantization).
+    active_w = min(workers, slice_rows // 4)
+    w_rows = max(d for d in (64, 32, 16, 8, 4) if d * active_w <= slice_rows)
+    quads_per_w = w_rows // 4
+    w_type = hxl.Tensor((n_col_tiles * kt, quant.TILE_BYTES[weights]), "uint8")
     m_sym = hxl.dynamic("m", "int32") if dynamic_m else m
 
     @hxl.kernel()
@@ -710,7 +743,7 @@ def make_w8a8_kernel(
         X: hxl.Tensor((m_sym, k), "float32"),
         Y: hxl.Tensor((m_sym, n), "float32"),
     ):
-        x_slots = hxl.vtcm((slice_rows, k_slot_cols), "float32", stages=2, name="x")
+        x_slots = hxl.vtcm((slice_rows, k_slot_cols), "float32", stages=x_st, name="x")
         act = hxl.vtcm((mct64 * kt, 2048), "uint8", align=2048, name="act")
         act_scales = hxl.vtcm((n_groups, rows), "int32", name="act_scales")
         w_slots = hxl.vtcm(
@@ -727,46 +760,52 @@ def make_w8a8_kernel(
         y_slots = hxl.vtcm((rows, nc * TILE), "float32", stages=depth, name="y")
         hxl.device_entry(workers=workers)
 
-        def quantize_groups(row0, nrows, n_active_slices, g_start, n_g, kt_cnt):
-            """Stream and quantize ``n_g`` K-groups of ``kt_cnt`` K-tiles each."""
+        def quantize_groups(row0, nrows, n_q_chunks, g_start, n_g, kt_cnt):
+            """Independently stream and quantize ``n_g`` K-groups of ``kt_cnt`` K-tiles."""
             k_cols = kt_cnt * TILE
             is_static = isinstance(nrows, int)
-            whole_slices = is_static and (nrows % slice_rows == 0)
+            whole_chunks = is_static and (nrows % w_rows == 0)
+            w_row0 = hi.let(hxl.worker_id() * w_rows, name="w_row0") if active_w > 1 else 0
 
-            def load_slice(t):
-                g_off = t // n_active_slices if n_g > 1 else 0
-                s = t % n_active_slices if n_g > 1 else t
+            def push_x(slot, task):
+                g_off = task // n_q_chunks if n_g > 1 else 0
+                c_idx = task % n_q_chunks if n_g > 1 else task
                 g = g_start + g_off
-                sr0 = s * slice_rows
-                if whole_slices:
-                    nr = slice_rows
-                elif is_static and n_active_slices == 1:
+                sr0 = c_idx * w_rows
+                if whole_chunks:
+                    nr = w_rows
+                elif is_static and n_q_chunks == 1:
                     nr = nrows
                 else:
-                    nr = hxl.min(slice_rows, nrows - sr0)
-                return hxl.rows(X, row0 + sr0, nr, cols=(g * W8A8_KGROUP_TILES * TILE, k_cols))
+                    nr = hxl.min(w_rows, nrows - sr0)
+                hxl.dma(
+                    hxl.rows(x_slots[slot], w_row0, nr, cols=(0, k_cols)),
+                    hxl.rows(X, row0 + sr0, nr, cols=(g * W8A8_KGROUP_TILES * TILE, k_cols)),
+                )
 
-            def compute_slice(t, ins, _outs):
-                g_off = hi.let(t // n_active_slices, name="g_off") if n_g > 1 else 0
-                s = hi.let(t % n_active_slices, name="s") if n_g > 1 else t
+            def run_x(slot, task):
+                g_off = hi.let(task // n_q_chunks, name="g_off") if n_g > 1 else 0
+                c_idx = hi.let(task % n_q_chunks, name="c_idx") if n_g > 1 else task
                 g = g_start + g_off
                 kt_base = g * W8A8_KGROUP_TILES
-                r_slice = hi.let(s * slice_rows, name="r_slice")
-                rt = hi.let(r_slice // W8A8_ROW_TILE, name="rt")
-                rg_base = hi.let((r_slice % W8A8_ROW_TILE) // 4, name="rg_base")
-                tile_base = hi.let(rt * kt + kt_base, name="tbase")
-                with hxl.parallel(quads_per_slice) as q:
-                    r_abs = hi.let(r_slice + 4 * q, name="r_abs")
-                    if whole_slices:
+                r_slice = hi.let(c_idx * w_rows, name="r_slice")
+
+                def do_quad(q):
+                    r_abs = hi.let(r_slice + 4 * q, name="r_abs") if quads_per_w > 1 else r_slice
+                    rt = hi.let(r_abs // W8A8_ROW_TILE, name="rt")
+                    rg = hi.let((r_abs % W8A8_ROW_TILE) // 4, name="rg")
+                    tile_base = hi.let(rt * kt + kt_base, name="tbase")
+                    x_r0 = w_row0 + 4 * q if quads_per_w > 1 else w_row0
+                    if whole_chunks:
                         hi.w8a8_quantize_act_quad(
                             act,
                             act_scales,
-                            ins[0],
+                            x_slots[slot],
                             tile_base=tile_base,
-                            rg=rg_base + q,
+                            rg=rg,
                             g=g,
                             scale_row0=r_abs,
-                            x_row0=4 * q,
+                            x_row0=x_r0,
                             kt_cnt=kt_cnt,
                             valid_rows=4,
                         )
@@ -776,12 +815,12 @@ def make_w8a8_kernel(
                                 hi.w8a8_quantize_act_quad(
                                     act,
                                     act_scales,
-                                    ins[0],
+                                    x_slots[slot],
                                     tile_base=tile_base,
-                                    rg=rg_base + q,
+                                    rg=rg,
                                     g=g,
                                     scale_row0=r_abs,
-                                    x_row0=4 * q,
+                                    x_row0=x_r0,
                                     kt_cnt=kt_cnt,
                                     valid_rows=4,
                                 )
@@ -791,28 +830,59 @@ def make_w8a8_kernel(
                                         hi.w8a8_quantize_act_quad(
                                             act,
                                             act_scales,
-                                            ins[0],
+                                            x_slots[slot],
                                             tile_base=tile_base,
-                                            rg=rg_base + q,
+                                            rg=rg,
                                             g=g,
                                             scale_row0=r_abs,
-                                            x_row0=4 * q,
+                                            x_row0=x_r0,
                                             kt_cnt=kt_cnt,
                                             valid_rows=nrows - r_abs,
                                         )
                                     with hxl.else_():
                                         v_zp = H.Vb_vsplat_R(0x80)
                                         with hxl.serial(kt_cnt) as k_i:
-                                            act.vstore(tile_base + k_i, (rg_base + q) * 128, v_zp)
+                                            act.vstore(tile_base + k_i, rg * 128, v_zp)
                                         for r_i in range(4):
                                             act_scales.store(g, r_abs + r_i, IntImm("int32", 0))
 
-            hxl.stream(
-                n_g * n_active_slices,
-                loads=[(x_slots, load_slice)],
-                compute=compute_slice,
-                shared=True,
-            )
+                if quads_per_w == 1:
+                    do_quad(0)
+                else:
+                    with hxl.serial(quads_per_w) as q:
+                        do_quad(q)
+
+            def run_worker():
+                if active_w == 1:
+                    begin, count = 0, n_g * n_q_chunks
+                else:
+                    begin, count = hi.split(n_g * n_q_chunks, workers=active_w)
+                if x_st == 1:
+                    with hxl.serial(count) as t:
+                        push_x(0, begin + t)
+                        hxl.hexagon.dma_pop()
+                        run_x(0, begin + t)
+                else:
+                    with hxl.if_(count > 0):
+                        with hxl.then_():
+                            push_x(0, begin)
+                            with hxl.if_(count > 1):
+                                with hxl.then_():
+                                    push_x(1, begin + 1)
+                            with hxl.serial(count) as t:
+                                s = hi.let(t % 2, name="xs")
+                                hxl.hexagon.dma_pop()
+                                run_x(s, begin + t)
+                                with hxl.if_(t + 2 < count):
+                                    with hxl.then_():
+                                        push_x(s, begin + t + 2)
+
+            if active_w < workers:
+                with hxl.if_(hxl.worker_id() < active_w):
+                    with hxl.then_():
+                        run_worker()
+            else:
+                run_worker()
 
         def block(row0, nrows, _more):
             """Rows ``row0 .. row0 + nrows - 1`` of ``X`` against all of ``Wt``."""
@@ -822,21 +892,21 @@ def make_w8a8_kernel(
                 if is_static
                 else hi.let((nrows + W8A8_ROW_TILE - 1) // W8A8_ROW_TILE, name="mt64")
             )
-            n_active_slices = (
-                -(-nrows // slice_rows)
+            n_q_chunks = (
+                -(-nrows // w_rows)
                 if is_static
-                else hi.let((nrows + slice_rows - 1) // slice_rows, name="n_act_slices")
+                else hi.let((nrows + w_rows - 1) // w_rows, name="n_q_chunks")
             )
             if full_groups:
-                quantize_groups(row0, nrows, n_active_slices, 0, full_groups, W8A8_KGROUP_TILES)
+                quantize_groups(row0, nrows, n_q_chunks, 0, full_groups, W8A8_KGROUP_TILES)
             if tail_kt:
-                quantize_groups(row0, nrows, n_active_slices, full_groups, 1, tail_kt)
+                quantize_groups(row0, nrows, n_q_chunks, full_groups, 1, tail_kt)
 
             # Fill any trailing inactive 4-row quads inside the last 64-row tile with zp=0x80.
             pad_start_q = (
-                n_active_slices * quads_per_slice
+                n_q_chunks * quads_per_w
                 if is_static
-                else hi.let(n_active_slices * quads_per_slice, name="pad_q0")
+                else hi.let(n_q_chunks * quads_per_w, name="pad_q0")
             )
             total_q = mt64 * 16 if is_static else hi.let(mt64 * 16, name="total_q")
 
@@ -851,7 +921,6 @@ def make_w8a8_kernel(
                     with hxl.serial(n_groups) as g_i:
                         for r_i in range(4):
                             act_scales.store(g_i, q_abs * 4 + r_i, IntImm("int32", 0))
-                hxl.barrier()
 
             if is_static:
                 if total_q > pad_start_q:
@@ -860,8 +929,13 @@ def make_w8a8_kernel(
                 with hxl.if_(total_q > pad_start_q):
                     with hxl.then_():
                         fill_pad_quads(total_q - pad_start_q)
+            # Single team barrier after all workers finish quantizing and padding activations.
+            hxl.barrier()
 
-            def rescale_superblock(t, ins, ct, g, kt_cnt):
+            def cur_nc_of(t):
+                return hxl.min(nc, n_col_tiles - t * nc) if has_nc_tail else nc
+
+            def rescale_superblock(t, ins, ct, g, kt_cnt, cur_nc):
                 kt_base = g * W8A8_KGROUP_TILES
                 src_base = hi.let(ct * kt + kt_base, name="w_src_base")
                 scale_idx = hi.let(ct * n_groups + g, name="w_sc_idx")
@@ -881,7 +955,7 @@ def make_w8a8_kernel(
                         bias_idx=bias_idx,
                         kt_cnt=kt_cnt,
                     )
-                elif nc % 2 == 0:
+                elif all_even_chunks:
                     dst_base = hi.let(((ct // 2) * kt + kt_base) * 2 + (ct % 2), name="w_dst_base")
                     hi.w8a8_rescale_weight_superblock(
                         w_dst,
@@ -897,7 +971,8 @@ def make_w8a8_kernel(
                         kt_cnt=kt_cnt,
                     )
                 else:
-                    with hxl.if_(ct < nc - 1):
+                    paired_end = cur_nc - (cur_nc % 2)
+                    with hxl.if_(ct < paired_end):
                         with hxl.then_():
                             dst_base = hi.let(
                                 ((ct // 2) * kt + kt_base) * 2 + (ct % 2), name="w_dst_pair"
@@ -932,19 +1007,20 @@ def make_w8a8_kernel(
                             )
 
             def rescale(t, ins, _outs):
-                with hxl.parallel(nc * n_groups) as task:
+                cur_nc = hi.let(cur_nc_of(t), name="cur_nc") if has_nc_tail else nc
+                with hxl.parallel(cur_nc * n_groups) as task:
                     ct = hi.let(task // n_groups, name="ct") if n_groups > 1 else task
                     g = hi.let(task % n_groups, name="g") if n_groups > 1 else 0
                     if tail_kt == 0:
-                        rescale_superblock(t, ins, ct, g, W8A8_KGROUP_TILES)
+                        rescale_superblock(t, ins, ct, g, W8A8_KGROUP_TILES, cur_nc)
                     elif full_groups == 0:
-                        rescale_superblock(t, ins, ct, g, tail_kt)
+                        rescale_superblock(t, ins, ct, g, tail_kt, cur_nc)
                     else:
                         with hxl.if_(g < full_groups):
                             with hxl.then_():
-                                rescale_superblock(t, ins, ct, g, W8A8_KGROUP_TILES)
+                                rescale_superblock(t, ins, ct, g, W8A8_KGROUP_TILES, cur_nc)
                             with hxl.else_():
-                                rescale_superblock(t, ins, ct, g, tail_kt)
+                                rescale_superblock(t, ins, ct, g, tail_kt, cur_nc)
 
             def start(t, _ins, _outs):
                 hxl.hexagon.hmx_push_w8a8(
@@ -953,7 +1029,7 @@ def make_w8a8_kernel(
                     w_i8[t % w_i8_stages].ptr(0, 0),
                     w_bias[t % 2].ptr(0, 0),
                     mt64,
-                    nc,
+                    cur_nc_of(t),
                     kt,
                 )
 
@@ -961,6 +1037,7 @@ def make_w8a8_kernel(
                 hxl.hexagon.hmx_pop()
 
             def convert(t, _ins, outs):
+                cur_nc = hi.let(cur_nc_of(t), name="cur_nc") if has_nc_tail else nc
                 hi.w8a8_rows_from_tiles(
                     outs[0],
                     out[t % 2],
@@ -968,17 +1045,22 @@ def make_w8a8_kernel(
                     w_scales[t % 2],
                     nrows,
                     mt64,
-                    nc,
+                    cur_nc,
                     n_groups,
                     parallel=True,
                 )
 
+            def load_w(t):
+                return hxl.rows(Wt, t * nc * kt, cur_nc_of(t) * kt)
+
+            def store_y(t):
+                y_cols = hi.let(cur_nc_of(t) * TILE, name="y_cols") if has_nc_tail else nc * TILE
+                return hxl.rows(Y, row0, nrows, cols=(t * nc * TILE, y_cols))
+
             hxl.stream(
                 n_chunks,
-                loads=[(w_slots, lambda t: hxl.rows(Wt, t * nc * kt, nc * kt))],
-                stores=[
-                    (y_slots, lambda t: hxl.rows(Y, row0, nrows, cols=(t * nc * TILE, nc * TILE)))
-                ],
+                loads=[(w_slots, load_w, 0)],
+                stores=[(y_slots, store_y)],
                 stages=[
                     hxl.stage(rescale, after=start),
                     hxl.stage(convert, before=wait),
@@ -990,6 +1072,9 @@ def make_w8a8_kernel(
         blocking.for_blocks(m_sym, rows, block)
 
     return matmul_w8a8
+
+
+DECODE_PREFETCH_CHOICES = (16, 12, 8, 6, 4, 3, 2)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1004,6 +1089,8 @@ class DecodeLayout:
     k_blocks: int
     #: Total VTCM bytes (shared activation staging + ``workers`` private rings).
     vtcm: int
+    #: Per-worker weight DMA prefetch depth (ring slots).
+    n_prefetch: int = 2
 
 
 def decode_layout(
@@ -1015,6 +1102,7 @@ def decode_layout(
     workers: int = 6,
     max_m: int = 4,
     k_chunk: int | None = None,
+    n_prefetch: int | None = None,
     budget: int | None = None,
 ) -> DecodeLayout:
     """Plan the VTCM layout for :func:`make_decode_kernel` (small-batch HVX GEMV)."""
@@ -1032,37 +1120,68 @@ def decode_layout(
         if not isinstance(m, int) or m < 1:
             raise ValueError(f"m={m!r} must be a positive int or None")
         max_rows = m
-    kt = -(-k // TILE)
+    kt, n_col_tiles = -(-k // TILE), n // TILE
     quantized = weights != "f16"
     if k_chunk is not None and (not isinstance(k_chunk, int) or not 1 <= k_chunk <= kt):
         raise ValueError(f"k_chunk={k_chunk!r} must be an int in 1..{kt}")
+    if n_prefetch is not None and (not isinstance(n_prefetch, int) or n_prefetch < 1):
+        raise ValueError(f"n_prefetch={n_prefetch!r} must be a positive int")
     budget = hxl.vtcm_budget() if budget is None else budget
 
+    x_vecs = 9 if quantized else 16
     shared = hxl.vtcm_bytes((max_rows, kt * TILE), "float32") + hxl.vtcm_bytes(
-        (max_rows * kt, 32), "int32"
+        (max_rows * kt, x_vecs * TILE), "int32"
     )
-    if quantized:
-        shared += hxl.vtcm_bytes((max_rows, kt), "int32")
+    max_c = -(-n_col_tiles // workers)
+    y_bytes = hxl.vtcm_bytes((max_rows, max_c * TILE), "float32")
 
-    def size(kc):
-        if quantized:
+    def size(kc, npref):
+        packed = quantized and (kt % 2 == 0) and (kc % 2 == 0)
+        if packed:
+            w_bytes = hxl.vtcm_bytes(
+                (kc // 2, 2 * quant.TILE_BYTES[weights]), "uint8", stages=npref
+            )
+        elif quantized:
             w_bytes = hxl.vtcm_bytes(
                 (kc, quant.TILE_BYTES[weights]),
                 "uint8",
-                stages=2,
+                stages=npref,
                 pitch=quant.TILE_PITCH[weights],
             )
         else:
-            w_bytes = hxl.hmx_tiles_bytes(kc, stages=2)
-        y_bytes = hxl.vtcm_bytes((max_rows, TILE), "float32", stages=2)
+            w_bytes = hxl.hmx_tiles_bytes(kc, stages=npref)
         return shared + workers * (w_bytes + y_bytes)
 
+    min_pref = n_prefetch if n_prefetch is not None else 2
     if k_chunk is not None:
         kc = k_chunk
     else:
-        most = blocking.largest(kt, lambda c: size(c) <= budget)
-        kc = blocking.balanced(kt, most) if most else 1
-    return DecodeLayout(max_rows, kc, -(-kt // kc), size(kc))
+        # Prefer even k_chunk for quantized even-kt shapes so pairs stream contiguously (1D DMA).
+        step = 2 if (quantized and kt % 2 == 0) else 1
+        kc = None
+        for cand in range(kt, 0, -step):
+            if size(cand, min_pref) <= budget:
+                kb = -(-kt // cand)
+                bal = -(-kt // kb)
+                if step == 2 and bal % 2:
+                    bal += 1
+                kc = bal if (bal <= kt and size(bal, min_pref) <= budget) else cand
+                break
+        if kc is None:
+            most = blocking.largest(kt, lambda c: size(c, min_pref) <= budget)
+            kc = blocking.balanced(kt, most) if most else 1
+
+    k_blocks = -(-kt // kc)
+    if n_prefetch is not None:
+        npref = n_prefetch
+    else:
+        max_useful = max(2, max_c * k_blocks)
+        npref = 2
+        for cand in DECODE_PREFETCH_CHOICES:
+            if cand <= max_useful and size(kc, cand) <= budget:
+                npref = cand
+                break
+    return DecodeLayout(max_rows, kc, k_blocks, size(kc, npref), npref)
 
 
 def make_decode_kernel(
@@ -1074,18 +1193,20 @@ def make_decode_kernel(
     workers: int = 6,
     max_m: int = 4,
     k_chunk: int | None = None,
+    n_prefetch: int | None = None,
     budget: int | None = None,
 ):
     """Low-latency HVX GEMV decode over the same tiled ``Wt`` as :func:`make_hmx_kernel`.
 
     Intended for small batches (``m = 1..max_m``, default ``max_m=4``) where
     32-row HMX padding and per-chunk team barriers waste bandwidth.  The team
-    stages and packs ``X`` once (Q8_0 per-32-element blocks for ``q4_0`` /
-    ``q8_0``, interleaved f16 word pairs for ``f16``), meets at a single
-    barrier, and then splits the ``n // 32`` output column tiles across the
-    ``workers`` independent per-worker DMA rings with zero barriers inside the
-    weight loop.  ``q4_0`` and ``q8_0`` use ``Q6_Vw_vrmpyacc_VwVbVb`` directly
-    on the tiled weights without dequantizing to fp16.
+    stages and pre-splats ``X`` once into aligned HVX vectors (9 vectors per
+    32-elem block for ``q4_0`` / ``q8_0``, 16 for ``f16``) via ``V_vdelta_VV``,
+    eliminating scalar VTCM loads in the weight loop.  Workers then stream their
+    column tiles independently through a deep loads-only prefetch ring (1D
+    contiguous packed pairs for quantized even-``k`` shapes), compute with
+    register-scalarized ``32x1`` / ``32x4`` / ``32x2`` v79 IEEE float loops,
+    and write their output slice to DDR in one final 2D DMA.
     """
     H = hxl.hvx
     dynamic_m = m is None
@@ -1097,17 +1218,22 @@ def make_decode_kernel(
         workers=workers,
         max_m=max_m,
         k_chunk=k_chunk,
+        n_prefetch=n_prefetch,
         budget=budget,
     )
-    max_rows, kc, k_blocks = plan.max_m, plan.k_chunk, plan.k_blocks
+    max_rows, kc, k_blocks, npref = plan.max_m, plan.k_chunk, plan.k_blocks, plan.n_prefetch
     kt, n_col_tiles = -(-k // TILE), n // TILE
+    max_c = -(-n_col_tiles // workers)
     tail = k % TILE
     quantized = weights != "f16"
+    packed = quantized and (kt % 2 == 0) and (kc % 2 == 0)
+    x_vecs = 9 if quantized else 16
     if quantized:
         w_type = hxl.Tensor((n_col_tiles * kt, quant.TILE_BYTES[weights]), "uint8")
     else:
         w_type = hxl.Tensor((n_col_tiles * kt, 1024), "float16")
     m_sym = hxl.dynamic("m", "int32") if dynamic_m else m
+    n_acc = 4 if max_rows >= 4 else (2 if max_rows >= 2 else 1)
 
     @hxl.kernel()
     def matmul_decode(
@@ -1115,33 +1241,41 @@ def make_decode_kernel(
         X: hxl.Tensor((m_sym, k), "float32"),
         Y: hxl.Tensor((m_sym, n), "float32"),
     ):
-        # Shared activation buffers: written once before the independent GEMV loop.
+        # Shared activation staging: written once before the independent GEMV loop.
         x_raw = hxl.vtcm((max_rows, kt * TILE), "float32", name="x_raw")
-        x_pack = hxl.vtcm((max_rows * kt, 32), "int32", name="x_pack")
-        if quantized:
-            xd = hxl.vtcm((max_rows, kt), "int32", name="xd")
+        x_act = hxl.vtcm((max_rows * kt, x_vecs * TILE), "int32", name="x_act")
         hxl.device_entry(workers=workers)
 
-        uses_single = (not dynamic_m and m == 1) or dynamic_m
-        uses_multi = (not dynamic_m and m > 1) or (dynamic_m and max_rows > 1)
-        if quantized:
+        if packed:
+            w_slots = hxl.vtcm(
+                (kc // 2, 2 * quant.TILE_BYTES[weights]),
+                "uint8",
+                stages=npref,
+                name="wq",
+            )
+        elif quantized:
             w_slots = hxl.vtcm(
                 (kc, quant.TILE_BYTES[weights]),
                 "uint8",
-                stages=2,
+                stages=npref,
                 pitch=quant.TILE_PITCH[weights],
                 name="wq",
             )
         else:
-            w_slots = hxl.hmx_tiles(kc, stages=2, name="w")
-        # Keep loop-carried and call-spanning accumulators in IEEE float32 (never raw qf32):
-        # HVX v79 drops 4 hidden qf32 bits on vmem stack stores, and QuIC clang's qfp spill
-        # pass can miscompile spilled qf32 loop-carried PHIs.
-        acc1 = hxl.local((TILE,), "float32", name="acc1") if uses_single else None
-        acc = hxl.local((max_rows * TILE,), "float32", name="acc") if uses_multi else None
-        y_slots = hxl.vtcm((max_rows, TILE), "float32", stages=2, name="y")
+            w_slots = hxl.hmx_tiles(kc, stages=npref, name="w")
+        y_out = hxl.vtcm((max_rows, max_c * TILE), "float32", name="y_out")
 
-        # 1. Stage X once into shared VTCM and pack/quantize across all workers.
+        # Separate 1-vector local accumulators so codegen scalarizes every lane
+        # into an HVX register (zero HVX_Vector[] stack arrays, zero qf32 spills).
+        if quantized:
+            acc_regs = [hxl.local((TILE,), "float32", name=f"acc{i}") for i in range(n_acc)]
+            acc_lo = acc_hi = None
+        else:
+            acc_regs = None
+            acc_lo = [hxl.local((TILE,), "float32", name=f"acclo{i}") for i in range(n_acc)]
+            acc_hi = [hxl.local((TILE,), "float32", name=f"acchi{i}") for i in range(n_acc)]
+
+        # 1. Stage X once into shared VTCM and pre-splat across all workers.
         if tail:
             with hxl.leader():
                 with hxl.serial(m_sym) as r:
@@ -1150,23 +1284,27 @@ def make_decode_kernel(
 
         def pack_block(r, kb):
             vx = x_raw.vload(r, kb * TILE)
+            row_kb = kb if (isinstance(r, int) and r == 0) else hi.let(r * kt + kb, name="xrow")
             if quantized:
                 amax = hi.reduce_max_f32(hi.abs_f32(vx))
-                d_a = hi.mul_f32(amax, hi.splat_f32(1.0 / 127.0))
-                xd.store(r, kb, hi.let(H.R_vextract_VR(d_a, 0)))
-                inv = hi.mul_f32(hi.inverse_f32_guard(amax), hi.splat_f32(127.0))
-                v_s = hi.mul_f32(vx, inv)
+                d_a = hi.let(H.Vsf_vmpy_VsfVsf(amax, hi.splat_f32(1.0 / 127.0)))
+                x_act.vstore(row_kb, 8 * TILE, d_a)
+                inv = hi.let(H.Vsf_vmpy_VsfVsf(hi.inverse_f32_guard(amax), hi.splat_f32(127.0)))
+                v_s = hi.let(H.Vsf_vmpy_VsfVsf(vx, inv))
                 bias = H.V_vmux_QVV(
                     H.Q_vcmp_gt_VsfVsf(v_s, hi.zero()),
                     hi.splat_f32(0.5),
                     hi.splat_f32(-0.5),
                 )
-                v_i32 = hi.let(H.Vw_equals_Vsf(hi.add_f32(v_s, bias)))
+                v_i32 = hi.let(H.Vw_equals_Vsf(H.Vsf_vadd_VsfVsf(v_s, bias)))
                 v_h = hi.let(H.Vh_vpack_VwVw_sat(v_i32, v_i32))
                 v_b = hi.let(H.Vb_vpack_VhVh_sat(v_h, v_h))
-                x_pack.vstore(r * kt + kb, 0, v_b)
+                for g in range(8):
+                    x_act.vstore(row_kb, g * TILE, hi.splat_lane_f32(v_b, g))
             else:
-                x_pack.vstore(r * kt + kb, 0, hi.f32_to_f16(vx, hi.zero()))
+                v_hf = hi.f32_to_f16(vx, hi.zero())
+                for p in range(16):
+                    x_act.vstore(row_kb, p * TILE, hi.splat_lane_f32(v_hf, p))
 
         if not dynamic_m and m == 1:
             with hxl.parallel(kt) as kb:
@@ -1176,181 +1314,296 @@ def make_decode_kernel(
                 pack_block(hi.let(u // kt, name="r"), hi.let(u % kt, name="kb"))
         hxl.barrier()
 
-        # 2. Each worker independently streams its share of column tiles (0 barriers).
+        # 2. Each worker independently streams its column tiles (0 barriers).
         c_begin, c_count = hi.split(n_col_tiles)
 
-        def emit_zero_acc(single_row: bool):
-            if single_row:
-                acc1.vstore(0, H.V_vzero())
-            else:
-                with hxl.serial(m_sym) as r:
-                    acc.vstore(r * TILE, H.V_vzero())
+        def emit_quant_scale_acc(v_scale_w, sums, row_kbs, v_one_f16):
+            v_dw = hi.let(H.V_lo_W(H.Wsf_vmpy_VhfVhf(H.Vh_vshuff_Vh(v_scale_w), v_one_f16)))
+            for i, (v_sum, x_kb) in enumerate(zip(sums, row_kbs)):
+                v_comb = H.Vsf_vmpy_VsfVsf(v_dw, x_act.vload(x_kb, 8 * TILE))
+                v_term = H.Vsf_vmpy_VsfVsf(H.Vsf_equals_Vw(v_sum), v_comb)
+                acc_regs[i].vstore(0, H.Vsf_vadd_VsfVsf(acc_regs[i].vload(0), v_term))
 
-        def emit_dot_tile(w_buf, b, kb, single_row: bool):
-            if weights == "q4_0":
-                mask_0f, v_eight = H.Vb_vsplat_R(0x0F), H.Vb_vsplat_R(8)
-                if single_row:
-                    # Stream one nibble plane at a time so live HVX regs stay <= 10 (0 spills).
-                    vb0 = hi.let(w_buf.vload(b, 0))
-                    w_lo0 = hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb0, mask_0f), v_eight))
-                    w_hi0 = hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb0, 4), v_eight))
-                    s0 = hi.let(H.Vw_vrmpy_VbVb(w_lo0, H.V_vsplat_R(x_pack.load(kb, 0))))
-                    s1 = hi.let(H.Vw_vrmpy_VbVb(w_hi0, H.V_vsplat_R(x_pack.load(kb, 1))))
-                    for p in range(1, 4):
-                        vb = hi.let(w_buf.vload(b, 128 * p))
-                        w_lo = hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight))
-                        w_hi = hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight))
-                        s0 = hi.let(
-                            H.Vw_vrmpyacc_VwVbVb(s0, w_lo, H.V_vsplat_R(x_pack.load(kb, 2 * p)))
-                        )
-                        s1 = hi.let(
-                            H.Vw_vrmpyacc_VwVbVb(s1, w_hi, H.V_vsplat_R(x_pack.load(kb, 2 * p + 1)))
-                        )
-                    dot_sf = hi.let(H.Vsf_equals_Vw(H.Vw_vadd_VwVw(s0, s1)))
-                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q4_0"]))[0]
-                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(0, kb)))
-                    term = hi.let(H.Vqf32_vmpy_VsfVsf(dot_sf, d_comb))
-                    acc1.vstore(0, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc1.vload(0))))
-                else:
-                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q4_0"]))[0]
-                    w_lo, w_hi = [], []
-                    for p in range(4):
-                        vb = hi.let(w_buf.vload(b, 128 * p))
-                        w_lo.append(hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight)))
-                        w_hi.append(hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight)))
-                    with hxl.serial(m_sym, unroll=False) as r:
-                        row_kb = r * kt + kb
-                        s0 = hi.let(H.Vw_vrmpy_VbVb(w_lo[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
-                        s1 = hi.let(H.Vw_vrmpy_VbVb(w_hi[0], H.V_vsplat_R(x_pack.load(row_kb, 1))))
-                        for p in range(1, 4):
-                            s0 = hi.let(
-                                H.Vw_vrmpyacc_VwVbVb(
-                                    s0, w_lo[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p))
-                                )
-                            )
-                            s1 = hi.let(
-                                H.Vw_vrmpyacc_VwVbVb(
-                                    s1, w_hi[p], H.V_vsplat_R(x_pack.load(row_kb, 2 * p + 1))
-                                )
-                            )
-                        dot_sf = hi.let(H.Vsf_equals_Vw(H.Vw_vadd_VwVw(s0, s1)))
-                        d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
-                        term = hi.let(H.Vqf32_vmpy_VsfVsf(dot_sf, d_comb))
-                        off = r * TILE
-                        acc.vstore(off, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc.vload(off))))
-            elif weights == "q8_0":
-                if single_row:
-                    s = hi.let(H.Vw_vrmpy_VbVb(w_buf.vload(b, 0), H.V_vsplat_R(x_pack.load(kb, 0))))
-                    for p in range(1, 8):
-                        s = hi.let(
-                            H.Vw_vrmpyacc_VwVbVb(
-                                s, w_buf.vload(b, 128 * p), H.V_vsplat_R(x_pack.load(kb, p))
-                            )
-                        )
-                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q8_0"]))[0]
-                    d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(0, kb)))
-                    term = hi.let(H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vw(s), d_comb))
-                    acc1.vstore(0, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc1.vload(0))))
-                else:
-                    v_dw = hi.f16_to_f32(w_buf.vload(b, quant.SCALES_AT["q8_0"]))[0]
-                    wp = [w_buf.vload(b, 128 * p) for p in range(8)]
-                    with hxl.serial(m_sym, unroll=False) as r:
-                        row_kb = r * kt + kb
-                        s = hi.let(H.Vw_vrmpy_VbVb(wp[0], H.V_vsplat_R(x_pack.load(row_kb, 0))))
-                        for p in range(1, 8):
-                            s = hi.let(
-                                H.Vw_vrmpyacc_VwVbVb(s, wp[p], H.V_vsplat_R(x_pack.load(row_kb, p)))
-                            )
-                        d_comb = hi.mul_f32(v_dw, H.V_vsplat_R(xd.load(r, kb)))
-                        term = hi.let(H.Vqf32_vmpy_VsfVsf(H.Vsf_equals_Vw(s), d_comb))
-                        off = r * TILE
-                        acc.vstore(off, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(term, acc.vload(off))))
-            else:
-
-                def acc_f16_row(r):
-                    row_kb = kb if single_row else r * kt + kb
-                    prod0 = hi.let(
-                        H.Wqf32_vmpy_VhfVhf(w_buf.vload(b, 0), H.V_vsplat_R(x_pack.load(row_kb, 0)))
-                    )
-                    lo_q = hi.let(H.V_lo_W(prod0))
-                    hi_q = hi.let(H.V_hi_W(prod0))
-                    for p in range(1, 16):
-                        prod = hi.let(
-                            H.Wqf32_vmpy_VhfVhf(
-                                w_buf.vload(b, 64 * p), H.V_vsplat_R(x_pack.load(row_kb, p))
-                            )
-                        )
-                        lo_q = hi.let(H.Vqf32_vadd_Vqf32Vqf32(lo_q, H.V_lo_W(prod)))
-                        hi_q = hi.let(H.Vqf32_vadd_Vqf32Vqf32(hi_q, H.V_hi_W(prod)))
-                    tile_qf = hi.let(H.Vqf32_vadd_Vqf32Vqf32(lo_q, hi_q))
-                    if single_row:
-                        acc1.vstore(0, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(tile_qf, acc1.vload(0))))
+        def emit_q4_planes(get_plane, row_kbs, mask_0f, v_eight):
+            n_r = len(row_kbs)
+            if n_r == 1:
+                x_kb = row_kbs[0]
+                for i in range(4):
+                    vb = get_plane(i)
+                    w_lo = hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight))
+                    w_hi = hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight))
+                    x0 = x_act.vload(x_kb, (2 * i) * TILE)
+                    x1 = x_act.vload(x_kb, (2 * i + 1) * TILE)
+                    if i == 0:
+                        s0 = hi.let(H.Vw_vrmpy_VbVb(w_lo, x0))
+                        s1 = hi.let(H.Vw_vrmpy_VbVb(w_hi, x1))
                     else:
-                        off = r * TILE
-                        acc.vstore(
-                            off, hi.from_qf32(H.Vqf32_vadd_Vqf32Vsf(tile_qf, acc.vload(off)))
-                        )
+                        s0 = hi.let(H.Vw_vrmpyacc_VwVbVb(s0, w_lo, x0))
+                        s1 = hi.let(H.Vw_vrmpyacc_VwVbVb(s1, w_hi, x1))
+                return [hi.let(H.Vw_vadd_VwVw(s0, s1))]
+            sums = [None] * n_r
+            for i in range(4):
+                vb = get_plane(i)
+                w_lo = hi.let(H.Vb_vsub_VbVb(H.V_vand_VV(vb, mask_0f), v_eight))
+                w_hi = hi.let(H.Vb_vsub_VbVb(H.Vub_vlsr_VubR(vb, 4), v_eight))
+                for r, x_kb in enumerate(row_kbs):
+                    x0 = x_act.vload(x_kb, (2 * i) * TILE)
+                    x1 = x_act.vload(x_kb, (2 * i + 1) * TILE)
+                    if i == 0:
+                        s = hi.let(H.Vw_vrmpy_VbVb(w_lo, x0))
+                    else:
+                        s = hi.let(H.Vw_vrmpyacc_VwVbVb(sums[r], w_lo, x0))
+                    sums[r] = hi.let(H.Vw_vrmpyacc_VwVbVb(s, w_hi, x1))
+            return sums
 
-                if single_row:
-                    acc_f16_row(0)
+        def emit_q8_planes(get_plane, row_kbs):
+            n_r = len(row_kbs)
+            sums = [None] * n_r
+            for g in range(8):
+                v_w = get_plane(g)
+                for r, x_kb in enumerate(row_kbs):
+                    x_v = x_act.vload(x_kb, g * TILE)
+                    if g == 0:
+                        sums[r] = hi.let(H.Vw_vrmpy_VbVb(v_w, x_v))
+                    else:
+                        sums[r] = hi.let(H.Vw_vrmpyacc_VwVbVb(sums[r], v_w, x_v))
+            return sums
+
+        def run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, row_exprs):
+            n_r = len(row_exprs)
+            row_bases = [
+                0 if (isinstance(r_e, int) and r_e == 0) else hi.let(r_e * kt, name=f"xbase{i}")
+                for i, r_e in enumerate(row_exprs)
+            ]
+
+            def x_kbs(kb):
+                return [kb if rb == 0 else rb + kb for rb in row_bases]
+
+            def load_w_vec(row, off):
+                return hi.let(w_buf.vload(row, off)) if n_r > 1 else w_buf.vload(row, off)
+
+            if quantized:
+                if k_blocks == 1:
+                    for i in range(n_r):
+                        acc_regs[i].vstore(0, H.V_vzero())
                 else:
-                    with hxl.serial(m_sym, unroll=False) as r:
-                        acc_f16_row(r)
+                    with hxl.if_(kb_idx == 0):
+                        with hxl.then_():
+                            for i in range(n_r):
+                                acc_regs[i].vstore(0, H.V_vzero())
+                        with hxl.else_():
+                            for i, r_e in enumerate(row_exprs):
+                                acc_regs[i].vstore(0, y_out.vload(r_e, c_local * TILE))
 
-        def emit_store_y(y_buf, single_row: bool):
-            if single_row:
-                y_buf.vstore(0, 0, acc1.vload(0))
+                v_one_f16 = hi.splat_f16(1.0)
+                if packed:
+                    k_pairs = k_cnt // 2 if isinstance(k_cnt, int) else hi.let(k_cnt // 2)
+                    if weights == "q4_0":
+                        mask_0f, v_eight = H.Vb_vsplat_R(0x0F), H.Vb_vsplat_R(8)
+                        with hxl.serial(k_pairs, unroll=False) as p:
+                            kb_even = 2 * p if k_blocks == 1 else kb0 + 2 * p
+                            kbs0 = x_kbs(kb_even)
+                            sums0 = emit_q4_planes(
+                                lambda i: hi.let(w_buf.vload(p, 128 * i)), kbs0, mask_0f, v_eight
+                            )
+                            v4 = hi.let(w_buf.vload(p, 512))
+                            emit_quant_scale_acc(v4, sums0, kbs0, v_one_f16)
+                            v_prev = [v4]
+
+                            def next_q4(i):
+                                v_next = hi.let(w_buf.vload(p, 128 * (5 + i)))
+                                vb = hi.let(H.V_valign_VVR(v_next, v_prev[0], 64))
+                                v_prev[0] = v_next
+                                return vb
+
+                            kbs1 = x_kbs(kb_even + 1)
+                            sums1 = emit_q4_planes(next_q4, kbs1, mask_0f, v_eight)
+                            emit_quant_scale_acc(
+                                H.V_vror_VR(v_prev[0], 64), sums1, kbs1, v_one_f16
+                            )
+                    else:
+                        with hxl.serial(k_pairs, unroll=False) as p:
+                            kb_even = 2 * p if k_blocks == 1 else kb0 + 2 * p
+                            kbs0 = x_kbs(kb_even)
+                            sums0 = emit_q8_planes(lambda g: load_w_vec(p, 128 * g), kbs0)
+                            v8 = hi.let(w_buf.vload(p, 1024))
+                            emit_quant_scale_acc(v8, sums0, kbs0, v_one_f16)
+                            v_prev = [v8]
+
+                            def next_q8(g):
+                                v_next = hi.let(w_buf.vload(p, 128 * (9 + g)))
+                                v_w = hi.let(H.V_valign_VVR(v_next, v_prev[0], 64))
+                                v_prev[0] = v_next
+                                return v_w
+
+                            kbs1 = x_kbs(kb_even + 1)
+                            sums1 = emit_q8_planes(next_q8, kbs1)
+                            emit_quant_scale_acc(
+                                H.V_vror_VR(v_prev[0], 64), sums1, kbs1, v_one_f16
+                            )
+                else:
+                    if weights == "q4_0":
+                        mask_0f, v_eight = H.Vb_vsplat_R(0x0F), H.Vb_vsplat_R(8)
+                        with hxl.serial(k_cnt, unroll=False) as b:
+                            kbs = x_kbs(b if k_blocks == 1 else kb0 + b)
+                            sums = emit_q4_planes(
+                                lambda i: hi.let(w_buf.vload(b, 128 * i)), kbs, mask_0f, v_eight
+                            )
+                            emit_quant_scale_acc(
+                                w_buf.vload(b, quant.SCALES_AT["q4_0"]), sums, kbs, v_one_f16
+                            )
+                    else:
+                        with hxl.serial(k_cnt, unroll=False) as b:
+                            kbs = x_kbs(b if k_blocks == 1 else kb0 + b)
+                            sums = emit_q8_planes(lambda g: load_w_vec(b, 128 * g), kbs)
+                            emit_quant_scale_acc(
+                                w_buf.vload(b, quant.SCALES_AT["q8_0"]), sums, kbs, v_one_f16
+                            )
+
+                for i, r_e in enumerate(row_exprs):
+                    y_out.vstore(r_e, c_local * TILE, acc_regs[i].vload(0))
             else:
-                with hxl.serial(m_sym) as r:
-                    y_buf.vstore(r, 0, acc.vload(r * TILE))
+                for i in range(n_r):
+                    acc_lo[i].vstore(0, H.V_vzero())
+                    acc_hi[i].vstore(0, H.V_vzero())
+                with hxl.serial(k_cnt, unroll=False) as b:
+                    kbs = x_kbs(b if k_blocks == 1 else kb0 + b)
+                    aw = [
+                        hi.let(H.W_vcombine_VV(acc_hi[i].vload(0), acc_lo[i].vload(0)))
+                        for i in range(n_r)
+                    ]
+                    for p in range(16):
+                        v_w = load_w_vec(b, 64 * p)
+                        for i, x_kb in enumerate(kbs):
+                            aw[i] = hi.let(
+                                H.Wsf_vmpyacc_WsfVhfVhf(aw[i], v_w, x_act.vload(x_kb, p * TILE))
+                            )
+                    for i in range(n_r):
+                        acc_lo[i].vstore(0, H.V_lo_W(aw[i]))
+                        acc_hi[i].vstore(0, H.V_hi_W(aw[i]))
+                if k_blocks == 1:
+                    for i, r_e in enumerate(row_exprs):
+                        y_out.vstore(
+                            r_e,
+                            c_local * TILE,
+                            H.Vsf_vadd_VsfVsf(acc_lo[i].vload(0), acc_hi[i].vload(0)),
+                        )
+                else:
+                    with hxl.if_(kb_idx == 0):
+                        with hxl.then_():
+                            for i, r_e in enumerate(row_exprs):
+                                y_out.vstore(
+                                    r_e,
+                                    c_local * TILE,
+                                    H.Vsf_vadd_VsfVsf(acc_lo[i].vload(0), acc_hi[i].vload(0)),
+                                )
+                        with hxl.else_():
+                            for i, r_e in enumerate(row_exprs):
+                                v_chunk = hi.let(
+                                    H.Vsf_vadd_VsfVsf(acc_lo[i].vload(0), acc_hi[i].vload(0))
+                                )
+                                y_out.vstore(
+                                    r_e,
+                                    c_local * TILE,
+                                    H.Vsf_vadd_VsfVsf(y_out.vload(r_e, c_local * TILE), v_chunk),
+                                )
 
-        def compute(t, ins, outs):
-            w_buf, y_buf = ins[0], outs[0]
+        def compute(t, ins, _outs):
+            w_buf = ins[0]
             if k_blocks == 1:
-                kb0, k_cnt = 0, kt
+                c_local, kb_idx, kb0, k_cnt = t, 0, 0, kt
             else:
+                c_local = hi.let(t // k_blocks, name="c_local")
                 kb_idx = hi.let(t % k_blocks, name="kb_idx")
                 kb0 = hi.let(kb_idx * kc, name="kb0")
                 k_cnt = kc if kt % kc == 0 else hi.let(hxl.min(kc, kt - kb0), name="k_cnt")
 
-            def run_mode(single_row: bool):
-                if k_blocks == 1:
-                    emit_zero_acc(single_row)
-                else:
-                    with hxl.if_(kb_idx == 0):
-                        with hxl.then_():
-                            emit_zero_acc(single_row)
-                with hxl.serial(k_cnt, unroll=False) as b:
-                    emit_dot_tile(w_buf, b, b if k_blocks == 1 else kb0 + b, single_row)
-                if k_blocks == 1:
-                    emit_store_y(y_buf, single_row)
-                else:
-                    with hxl.if_(kb_idx == k_blocks - 1):
-                        with hxl.then_():
-                            emit_store_y(y_buf, single_row)
+            def run_general():
+                with hxl.serial(m_sym // 2) as rp:
+                    run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [2 * rp, 2 * rp + 1])
+                with hxl.if_((m_sym % 2) != 0):
+                    with hxl.then_():
+                        run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [m_sym - 1])
 
             if (not dynamic_m and m == 1) or (dynamic_m and max_rows == 1):
-                run_mode(True)
+                run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [0])
+            elif not dynamic_m and m == 4:
+                run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [0, 1, 2, 3])
+            elif not dynamic_m and m == 2:
+                run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [0, 1])
             elif not dynamic_m:
-                run_mode(False)
+                for r0 in range(0, m - 1, 2):
+                    run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [r0, r0 + 1])
+                if m % 2:
+                    run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [m - 1])
+            elif max_rows >= 4:
+                with hxl.if_(m_sym == 1):
+                    with hxl.then_():
+                        run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [0])
+                    with hxl.else_():
+                        with hxl.if_(m_sym == 4):
+                            with hxl.then_():
+                                run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [0, 1, 2, 3])
+                            with hxl.else_():
+                                run_general()
             else:
                 with hxl.if_(m_sym == 1):
                     with hxl.then_():
-                        run_mode(True)
+                        run_rows(w_buf, c_local, kb_idx, kb0, k_cnt, [0])
                     with hxl.else_():
-                        run_mode(False)
+                        run_general()
 
-        if k_blocks == 1:
+        if packed:
+            pair_bytes = 2 * quant.TILE_BYTES[weights]
+            kt_pairs, kc_pairs = kt // 2, kc // 2
+            if k_blocks == 1:
+
+                def load_w_packed(t):
+                    return hxl.rows(
+                        Wt,
+                        (c_begin + t) * kt_pairs,
+                        kt_pairs,
+                        cols=(0, pair_bytes),
+                        pitch=pair_bytes,
+                    )
+
+                hxl.stream(
+                    c_count,
+                    loads=[(w_slots, load_w_packed)],
+                    compute=compute,
+                    depth=npref,
+                )
+            else:
+
+                def load_chunk_packed(t):
+                    c = c_begin + t // k_blocks
+                    p0 = (t % k_blocks) * kc_pairs
+                    if kt_pairs % kc_pairs == 0:
+                        cnt_p = kc_pairs
+                    else:
+                        cnt_p = hxl.min(kc_pairs, kt_pairs - p0)
+                    return hxl.rows(
+                        Wt,
+                        c * kt_pairs + p0,
+                        cnt_p,
+                        cols=(0, pair_bytes),
+                        pitch=pair_bytes,
+                    )
+
+                hxl.stream(
+                    c_count * k_blocks,
+                    loads=[(w_slots, load_chunk_packed)],
+                    compute=compute,
+                    depth=npref,
+                )
+        elif k_blocks == 1:
             hxl.stream(
                 c_count,
                 loads=[(w_slots, lambda t: hxl.rows(Wt, (c_begin + t) * kt, kt))],
-                stores=[
-                    (y_slots, lambda t: hxl.rows(Y, 0, m_sym, cols=((c_begin + t) * TILE, TILE)))
-                ],
                 compute=compute,
+                depth=npref,
             )
         else:
-            m_expr = m_sym if dynamic_m else IntImm("int32", m_sym)
 
             def load_chunk(t):
                 c = c_begin + t // k_blocks
@@ -1358,17 +1611,21 @@ def make_decode_kernel(
                 cnt = kc if kt % kc == 0 else hxl.min(kc, kt - kb0)
                 return hxl.rows(Wt, c * kt + kb0, cnt)
 
-            def store_col(t):
-                c = c_begin + t // k_blocks
-                nr = prim.if_then_else((t % k_blocks) == (k_blocks - 1), m_expr, IntImm("int32", 0))
-                return hxl.rows(Y, 0, nr, cols=(c * TILE, TILE))
-
             hxl.stream(
                 c_count * k_blocks,
                 loads=[(w_slots, load_chunk)],
-                stores=[(y_slots, store_col)],
                 compute=compute,
+                depth=npref,
             )
+
+        # 3. Flush this worker's entire output slice to DDR in one 2D DMA.
+        with hxl.if_(c_count > 0):
+            with hxl.then_():
+                y_cols = hi.let(c_count * TILE, name="y_cols")
+                hi.copy(
+                    hxl.rows(Y, 0, m_sym, cols=(c_begin * TILE, y_cols)),
+                    hxl.rows(y_out, 0, m_sym, cols=(0, y_cols)),
+                )
 
     return matmul_decode
 
