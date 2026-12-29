@@ -1492,11 +1492,13 @@ def test_hmx_jobs_in_a_stream_are_clean(schedule):
 
 
 def test_one_hmx_out_buffer_in_a_staged_stream_is_a_race():
-    # Job t overwrites the tiles finish(t - 1) is still copying.  The interpreter
-    # lands HMX output at the pop, so the values even come out right: only the
-    # happens-before check sees it.
+    # Job t overwrites the tiles finish(t - 1) is still copying.  Consecutive HMX
+    # jobs execute strictly FIFO on the single HMX unit (so job t - 1 and job t do
+    # not race with each other), while job t's write still races with finish(t - 1)'s
+    # read.  The interpreter lands HMX output at the pop, so the values even come
+    # out right: only the happens-before check sees it.
     report = hmx_chain_check("one_out_buffer")
-    assert {"write_read", "write_write"} <= kinds(report), report.format()
+    assert "write_read" in kinds(report), report.format()
     assert "mismatch" not in kinds(report), report.format()
 
 
