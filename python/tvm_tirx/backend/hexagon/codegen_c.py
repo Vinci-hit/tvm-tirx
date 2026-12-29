@@ -1475,19 +1475,32 @@ class _FuncEmitter:
             if loop_div != 1:
                 self.var_div[k] = loop_div
 
-        if ann.get("tirx.disable_unroll"):
-            out.append(f"{pad}#pragma clang loop unroll(disable)\n")
-            out.append(f"{pad}#pragma clang loop interleave(disable)\n")
-        elif ann.get("tirx.pragma_unroll") is not None:
-            pu = ann.get("tirx.pragma_unroll")
-            pu_c = _const_int(pu)
-            if isinstance(pu, bool) or pu_c == 1:
-                out.append(f"{pad}#pragma clang loop unroll(full)\n")
-            elif pu_c is not None and pu_c > 1:
-                out.append(f"{pad}#pragma clang loop unroll_count({pu_c})\n")
         if ann.get("codegen.disable_software_pipelining"):
-            out.append(f"{pad}#pragma clang loop pipeline(disable)\n")
-        out.append(f"{pad}#pragma clang loop vectorize(disable)\n")
+            # Qualcomm SDK Clang drops llvm.loop.pipeline.disable when combined
+            # with interleave(disable) or vectorize(disable) on the same loop.
+            if ann.get("tirx.disable_unroll"):
+                out.append(f"{pad}#pragma clang loop pipeline(disable) unroll(disable)\n")
+            else:
+                out.append(f"{pad}#pragma clang loop pipeline(disable)\n")
+                if ann.get("tirx.pragma_unroll") is not None:
+                    pu = ann.get("tirx.pragma_unroll")
+                    pu_c = _const_int(pu)
+                    if isinstance(pu, bool) or pu_c == 1:
+                        out.append(f"{pad}#pragma clang loop unroll(full)\n")
+                    elif pu_c is not None and pu_c > 1:
+                        out.append(f"{pad}#pragma clang loop unroll_count({pu_c})\n")
+        else:
+            if ann.get("tirx.disable_unroll"):
+                out.append(f"{pad}#pragma clang loop unroll(disable)\n")
+                out.append(f"{pad}#pragma clang loop interleave(disable)\n")
+            elif ann.get("tirx.pragma_unroll") is not None:
+                pu = ann.get("tirx.pragma_unroll")
+                pu_c = _const_int(pu)
+                if isinstance(pu, bool) or pu_c == 1:
+                    out.append(f"{pad}#pragma clang loop unroll(full)\n")
+                elif pu_c is not None and pu_c > 1:
+                    out.append(f"{pad}#pragma clang loop unroll_count({pu_c})\n")
+            out.append(f"{pad}#pragma clang loop vectorize(disable)\n")
 
         if step_c == 1:
             out.append(f"{pad}for ({vt} {vname} = {begin_s}; {vname} < {end_s}; ++{vname}) {{\n")

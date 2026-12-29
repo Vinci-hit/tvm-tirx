@@ -18,6 +18,7 @@
 
 import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -158,7 +159,9 @@ def test_emit_c_w8a8_matmul(weights):
     assert "Q6_Vqf32_vmpy_VsfRsf(" in c_src
     assert "Q6_R_vextract_VR(" in c_src
     assert "Q6_Wsf_vmpy_VhfVhf(" in c_src
-    assert "#pragma clang loop pipeline(disable)" in c_src
+    assert "#pragma clang loop pipeline(disable) unroll(disable)\n" in c_src
+    # pipeline(disable) must immediately precede `for (` without interleave/vectorize pragmas.
+    assert re.search(r"#pragma clang loop pipeline\(disable\) unroll\(disable\)\n\s*for \(", c_src)
     # Multi-group W8A8 (n_groups=3) disables unrolling on the group loop and accumulates in f32.
     multi = matmul.make_w8a8_kernel(None, 128, 4160, weights=weights, nc=2, m_block=64, workers=6)
     multi_c = codegen_c.emit_c({f"mm_w8a8_mg_{weights}": multi})
@@ -169,7 +172,7 @@ def test_emit_c_w8a8_matmul(weights):
     split_k = matmul.make_w8a8_kernel(None, 96, 2048, weights=weights, nc=3, m_block=64, workers=6)
     split_c = codegen_c.emit_c({f"mm_w8a8_split_{weights}": split_k})
     assert "w_part" in split_c
-    assert "#pragma clang loop pipeline(disable)" in split_c
+    assert "#pragma clang loop pipeline(disable) unroll(disable)\n" in split_c
 
 
 def test_clang_flags_for_sm8750():
@@ -230,3 +233,21 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         assert "__tvm_ffi_mm_q8_w8a8" in nm.stdout
         assert "__tvm_ffi_mm_q4_w8a8_tail" in nm.stdout
         assert "__tvm_ffi_mm_q4_w8a8_split" in nm.stdout
+    # Confirm SDK clang preserves llvm.loop.pipeline.disable in LLVM IR for W8A8 rescale loops.
+    target_flag = [] if Path(cc).name.startswith("hexagon-") else ["--target=hexagon"]
+    ir_cmd = [
+        cc,
+        *target_flag,
+        "-std=c11",
+        "-O3",
+        *codegen_c.clang_flags_for_target("qcom/sm8750"),
+        *(f"-I{d}" for d in codegen_c._include_dirs()),  # pylint: disable=protected-access
+        "-S",
+        "-emit-llvm",
+        str(objs[0].with_suffix(".c")),
+        "-o",
+        "-",
+    ]
+    ir_proc = subprocess.run(ir_cmd, capture_output=True, text=True, check=False)
+    assert ir_proc.returncode == 0, ir_proc.stderr
+    assert "llvm.loop.pipeline.disable" in ir_proc.stdout

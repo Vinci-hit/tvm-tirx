@@ -1200,7 +1200,7 @@ def w8a8_rows_from_tiles(
         v_sc = let(act_scales.vload(g, r_blk))
         return [let(H.R_vextract_VR(v_sc, byte_off + 4 * q)) for q in range(4)]
 
-    def emit_g1_tile(rt, rg, row0, c, v_dw_qf, da0):
+    def emit_g1_tile(rt, rg, row0, c, v_dw_qf, da0_of):
         tidx = let((rt * nc + c) * 2, name="tidx")
         v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
         v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
@@ -1210,11 +1210,11 @@ def w8a8_rows_from_tiles(
             for sub, v_i32 in enumerate((H.V_lo_W(vp_i32), H.V_hi_W(vp_i32))):
                 q = 2 * pair_idx + sub
                 prod = H.Vqf32_vmpy_Vqf32Vqf32(
-                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v_i32), da0[q]), v_dw_qf
+                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v_i32), da0_of(q)), v_dw_qf
                 )
                 dst.vstore(row0 + q, c * F32_LANES, from_qf32(prod))
 
-    def emit_g2_tile(rt, rg, row0, c, v_dw0, v_dw1, da0, da1):
+    def emit_g2_tile(rt, rg, row0, c, v_dw0, v_dw1, da0_of, da1_of):
         tidx0 = let((rt * nc + c) * 2, name="tidx0")
         tidx1 = let(((mt64 + rt) * nc + c) * 2, name="tidx1")
         v_hi0 = let(H.V_vxor_VV(out_tiles.vload(tidx0, rg * 128), sign_80))
@@ -1231,10 +1231,10 @@ def w8a8_rows_from_tiles(
             for sub, (v0_i32, v1_i32) in enumerate(subs):
                 q = 2 * pair_idx + sub
                 prod0 = H.Vqf32_vmpy_Vqf32Vqf32(
-                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v0_i32), da0[q]), v_dw0
+                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v0_i32), da0_of(q)), v_dw0
                 )
                 prod1 = H.Vqf32_vmpy_Vqf32Vqf32(
-                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v1_i32), da1[q]), v_dw1
+                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v1_i32), da1_of(q)), v_dw1
                 )
                 dst.vstore(
                     row0 + q,
@@ -1285,8 +1285,15 @@ def w8a8_rows_from_tiles(
                         row0 = let(rq * 4, name="row0")
                         r_blk = let((rq // 8) * F32_LANES, name="r_blk")
                         byte_off = let((rq % 8) * 16, name="byte_off")
-                        da0 = load_da(0, r_blk, byte_off)
-                        emit_g1_tile(rt, rg, row0, c, v_dw_qf, da0)
+                        v_sc0 = let(act_scales.vload(0, r_blk))
+                        emit_g1_tile(
+                            rt,
+                            rg,
+                            row0,
+                            c,
+                            v_dw_qf,
+                            lambda q: let(H.R_vextract_VR(v_sc0, byte_off + 4 * q)),
+                        )
                 else:
                     v_dw0 = to_qf32(w_scales.vload(c * 2, 0))
                     v_dw1 = to_qf32(w_scales.vload(c * 2 + 1, 0))
@@ -1297,9 +1304,18 @@ def w8a8_rows_from_tiles(
                         row0 = let(rq * 4, name="row0")
                         r_blk = let((rq // 8) * F32_LANES, name="r_blk")
                         byte_off = let((rq % 8) * 16, name="byte_off")
-                        da0 = load_da(0, r_blk, byte_off)
-                        da1 = load_da(1, r_blk, byte_off)
-                        emit_g2_tile(rt, rg, row0, c, v_dw0, v_dw1, da0, da1)
+                        v_sc0 = let(act_scales.vload(0, r_blk))
+                        v_sc1 = let(act_scales.vload(1, r_blk))
+                        emit_g2_tile(
+                            rt,
+                            rg,
+                            row0,
+                            c,
+                            v_dw0,
+                            v_dw1,
+                            lambda q: let(H.R_vextract_VR(v_sc0, byte_off + 4 * q)),
+                            lambda q: let(H.R_vextract_VR(v_sc1, byte_off + 4 * q)),
+                        )
 
         def run_row_parallel():
             loop_ctx = entry.parallel(n_quads) if parallel else T.serial(n_quads)
@@ -1315,7 +1331,7 @@ def w8a8_rows_from_tiles(
                     with T.serial(nc) as c:
                         IRBuilder.name("c", c)
                         v_dw_qf = to_qf32(w_scales.vload(c, 0))
-                        emit_g1_tile(rt, rg, row0, c, v_dw_qf, da0)
+                        emit_g1_tile(rt, rg, row0, c, v_dw_qf, lambda q: da0[q])
                 else:
                     da0 = load_da(0, r_blk, byte_off)
                     da1 = load_da(1, r_blk, byte_off)
@@ -1323,7 +1339,9 @@ def w8a8_rows_from_tiles(
                         IRBuilder.name("c", c)
                         v_dw0 = to_qf32(w_scales.vload(c * 2, 0))
                         v_dw1 = to_qf32(w_scales.vload(c * 2 + 1, 0))
-                        emit_g2_tile(rt, rg, row0, c, v_dw0, v_dw1, da0, da1)
+                        emit_g2_tile(
+                            rt, rg, row0, c, v_dw0, v_dw1, lambda q: da0[q], lambda q: da1[q]
+                        )
 
         if parallel and nw > 1:
             if isinstance(nc, int):
