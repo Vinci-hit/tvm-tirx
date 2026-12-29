@@ -630,7 +630,16 @@ def w8a8_layout(
         if tail_c:
             waves += -(-(tail_c * n_groups) // 6)
         n_chunks = full_c + (1 if tail_c else 0)
-        return (cand.blocks, waves, -min(cand.act_rows, 24), -cand.x_stages, n_chunks, -cand.nc)
+        tie_m = -cand.m_tiles_64 if m is None else cand.m_tiles_64
+        return (
+            cand.blocks,
+            waves,
+            -min(cand.act_rows, 24),
+            -cand.x_stages,
+            n_chunks,
+            -cand.nc,
+            tie_m,
+        )
 
     if nc is not None:
         choice_groups = [[nc]]
@@ -662,15 +671,13 @@ def w8a8_layout(
             most = blocking.first_fit(mt64, lambda r, c=c: best_act_cfg(r, c) is not None)
             if not most:
                 continue
-            mct64 = most if m is None else blocking.balanced(mt64, most)
-            cfg = best_act_cfg(mct64, c)
-            if cfg is None:
-                mct64 = most
+            for mct64 in range(most, 0, -1):
                 cfg = best_act_cfg(mct64, c)
-            ar, xs = cfg
-            cand = make_plan(mct64, c, ar, xs)
-            if best is None or score(cand) < score(best):
-                best = cand
+                if cfg is None:
+                    continue
+                cand = make_plan(mct64, c, *cfg)
+                if best is None or score(cand) < score(best):
+                    best = cand
         if best is not None:
             return best
     fallback_nc = nc if nc is not None else 1
