@@ -16,6 +16,7 @@
 # under the License.
 """Tests for inline HMX IR (``hxl.hmx_task`` + ``hxl.hmx.*``) across harness and C codegen."""
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -262,7 +263,7 @@ def test_inline_hmx_guardrails_and_race_detection():
                 with hxl.hmx_task():
                     hxl.hmx.clear_hf()
 
-    with pytest.raises(RuntimeError, match="inside hxl.hmx_task"):
+    with pytest.raises(RuntimeError, match=r"inside hxl\.hmx_task"):
 
         @hxl.kernel()
         def bad_barrier(X: hxl.Tensor((1, 1024), F16)):
@@ -347,6 +348,6 @@ def test_sdk_hexagon_clang_compiles_inline_hmx_v79(tmp_path):
         ).stdout
         assert "mxclracc.hf" in dis
         assert "activation.hf" in dis
-        assert "mxclracc\n" in dis or "mxclracc }" in dis
+        assert re.search(r"\bmxclracc\b(?!\.hf)", dis)
         assert "activation.ub" in dis
         assert "cvt.ub" in dis
