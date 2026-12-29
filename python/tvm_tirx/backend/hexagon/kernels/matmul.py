@@ -537,13 +537,60 @@ class W8A8Layout:
     x_stages: int = 2
 
 
-def _w8a8_sizes(mct64, nc, act_rows, kt, weights, depth, w_i8_stages, x_stages=2):
+def _w8a8_split_rescale(n_col_tiles: int, nc: int, kt: int, workers: int) -> tuple[bool, int]:
+    """Whether W8A8 weight rescaling splits remainder superblocks across ``workers``."""
+    if workers <= 1 or n_col_tiles % nc != 0 or kt % W8A8_KGROUP_TILES != 0:
+        return False, 0
+    n_groups = kt // W8A8_KGROUP_TILES
+    rem = (nc * n_groups) % workers
+    if rem == 0 or workers % rem != 0:
+        return False, 0
+    if W8A8_KGROUP_TILES // (workers // rem) < 2:
+        return False, 0
+    return True, rem
+
+
+def _w8a8_reuse_w_i8(
+    nc: int,
+    kt: int,
+    w_i8_stages: int,
+    workers: int,
+    act_rows: int | None,
+    x_stages: int | None,
+) -> int:
+    """Return K-groups per activation DMA chunk when reusing ``w_i8`` for staging, else 0."""
+    if act_rows is not None or x_stages is not None or w_i8_stages < 2:
+        return 0
+    if kt % W8A8_KGROUP_TILES != 0:
+        return 0
+    n_groups = kt // W8A8_KGROUP_TILES
+    w_i8_tiles = (nc * kt + 1) & ~1
+    tiles_per_group_row = W8A8_KGROUP_TILES // 8
+    max_groups = w_i8_tiles // (4 * workers * tiles_per_group_row)
+    if max_groups < 1:
+        return 0
+    return min(n_groups, max_groups)
+
+
+def _w8a8_sizes(
+    mct64,
+    nc,
+    act_rows,
+    kt,
+    weights,
+    depth,
+    w_i8_stages,
+    x_stages=2,
+    *,
+    reuse_w_i8: bool = False,
+    split_rem: int = 0,
+    workers: int = 6,
+):
     """The VTCM buffers of :func:`make_w8a8_kernel`, in bytes, by name."""
     n_groups = -(-kt // W8A8_KGROUP_TILES)
     k_slot_cols = min(kt, W8A8_KGROUP_TILES) * TILE
     w_i8_tiles = (nc * kt + 1) & ~1
-    return {
-        "x": hxl.vtcm_bytes((act_rows, k_slot_cols), "float32", stages=x_stages),
+    sizes = {
         "act": hxl.vtcm_bytes((mct64 * kt, 2048), "uint8", align=2048),
         "act_scales": hxl.vtcm_bytes((n_groups, mct64 * W8A8_ROW_TILE), "int32"),
         "wq": hxl.vtcm_bytes(
@@ -558,6 +605,11 @@ def _w8a8_sizes(mct64, nc, act_rows, kt, weights, depth, w_i8_stages, x_stages=2
         "out": hxl.vtcm_bytes((n_groups * mct64 * nc * 2, 2048), "uint8", stages=2, align=2048),
         "y": hxl.vtcm_bytes((mct64 * W8A8_ROW_TILE, nc * TILE), "float32", stages=depth),
     }
+    if not reuse_w_i8:
+        sizes["x"] = hxl.vtcm_bytes((act_rows, k_slot_cols), "float32", stages=x_stages)
+    if split_rem:
+        sizes["w_part"] = hxl.vtcm_bytes((workers * 2 + split_rem, TILE), "int32")
+    return sizes
 
 
 def w8a8_layout(
@@ -572,6 +624,7 @@ def w8a8_layout(
     depth: int = 2,
     w_i8_stages: int = 2,
     x_stages: int | None = None,
+    workers: int = 6,
     budget: int | None = None,
     max_m: int = 512,
 ) -> W8A8Layout:
@@ -580,8 +633,8 @@ def w8a8_layout(
     Prefers paired even ``nc`` (64-col HMX deep loads = 2x MAC throughput) over
     unpaired ``nc=1``, allowing a short even tail chunk when ``nc`` does not
     divide ``n // 32``.  Minimizes activation blocks (weight passes), then
-    6-worker weight-rescale wave count, then prefers keeping all 6 workers busy
-    during activation quantization (``act_rows >= 24``) and double-buffered
+    weight-rescale wave count, then prefers keeping all workers busy during
+    activation quantization (``act_rows >= 4 * workers``) and double-buffered
     activation staging (``x_stages=2``), then fewer stream chunks.
     """
     if weights not in quant.FORMATS:
@@ -611,34 +664,53 @@ def w8a8_layout(
     ar_choices = (act_rows,) if act_rows is not None else _W8A8_AUTO_ACT_ROWS
     xs_choices = (x_stages,) if x_stages is not None else (2, 1)
 
+    def total_vtcm(mct64, c, ar, xs):
+        reuse = _w8a8_reuse_w_i8(c, kt, w_i8_stages, workers, act_rows, x_stages) > 0
+        _, split_rem = _w8a8_split_rescale(n_col_tiles, c, kt, workers)
+        return sum(
+            _w8a8_sizes(
+                mct64,
+                c,
+                ar,
+                kt,
+                weights,
+                depth,
+                w_i8_stages,
+                xs,
+                reuse_w_i8=reuse,
+                split_rem=split_rem,
+                workers=workers,
+            ).values()
+        )
+
     def best_act_cfg(mct64, c):
+        if _w8a8_reuse_w_i8(c, kt, w_i8_stages, workers, act_rows, x_stages) > 0:
+            ar, xs = 4 * workers, 2
+            return (ar, xs) if total_vtcm(mct64, c, ar, xs) <= budget else None
         # Prefer all 6 workers busy (ar >= 24) before double-buffered staging (x_stages=2).
         for ar in ar_choices:
             for xs in xs_choices:
-                vtcm = sum(_w8a8_sizes(mct64, c, ar, kt, weights, depth, w_i8_stages, xs).values())
-                if vtcm <= budget:
+                if total_vtcm(mct64, c, ar, xs) <= budget:
                     return ar, xs
         return None
 
     def make_plan(mct64, c, ar, xs):
-        vtcm = sum(_w8a8_sizes(mct64, c, ar, kt, weights, depth, w_i8_stages, xs).values())
-        return W8A8Layout(mct64, c, ar, -(-mt64 // mct64), vtcm, xs)
+        return W8A8Layout(mct64, c, ar, -(-mt64 // mct64), total_vtcm(mct64, c, ar, xs), xs)
 
     def score(cand: W8A8Layout):
         full_c, tail_c = divmod(n_col_tiles, cand.nc)
-        waves = -(-(cand.nc * n_groups) // 6) * full_c
+        waves = -(-(cand.nc * n_groups) // workers) * full_c
         if tail_c:
-            waves += -(-(tail_c * n_groups) // 6)
+            waves += -(-(tail_c * n_groups) // workers)
         n_chunks = full_c + (1 if tail_c else 0)
-        tie_m = -cand.m_tiles_64 if m is None else cand.m_tiles_64
         return (
             cand.blocks,
             waves,
-            -min(cand.act_rows, 24),
+            -min(cand.act_rows, 4 * workers),
             -cand.x_stages,
             n_chunks,
             -cand.nc,
-            tie_m,
+            cand.m_tiles_64,
         )
 
     if nc is not None:
@@ -663,7 +735,12 @@ def w8a8_layout(
                     m_block // W8A8_ROW_TILE if m is None else min(mt64, m_block // W8A8_ROW_TILE)
                 )
                 cfg = best_act_cfg(mct64, c)
-                ar, xs = cfg if cfg is not None else (ar_choices[-1], xs_choices[-1])
+                if cfg is not None:
+                    ar, xs = cfg
+                elif _w8a8_reuse_w_i8(c, kt, w_i8_stages, workers, act_rows, x_stages) > 0:
+                    ar, xs = 4 * workers, 2
+                else:
+                    ar, xs = ar_choices[-1], xs_choices[-1]
                 cand = make_plan(mct64, c, ar, xs)
                 if best is None or score(cand) < score(best):
                     best = cand
@@ -681,6 +758,8 @@ def w8a8_layout(
         if best is not None:
             return best
     fallback_nc = nc if nc is not None else 1
+    if _w8a8_reuse_w_i8(fallback_nc, kt, w_i8_stages, workers, act_rows, x_stages) > 0:
+        return make_plan(1, fallback_nc, 4 * workers, 2)
     return make_plan(1, fallback_nc, ar_choices[-1], xs_choices[-1])
 
 
@@ -722,6 +801,7 @@ def make_w8a8_kernel(
         depth=depth,
         w_i8_stages=w_i8_stages,
         x_stages=x_stages,
+        workers=workers,
         budget=budget,
         max_m=max_m,
     )
@@ -736,10 +816,15 @@ def make_w8a8_kernel(
     rows = mct64 * W8A8_ROW_TILE
     k_slot_cols = min(kt, W8A8_KGROUP_TILES) * TILE
     w_i8_tiles = (nc * kt + 1) & ~1
+    x_k_groups = _w8a8_reuse_w_i8(nc, kt, w_i8_stages, workers, act_rows, x_stages)
+    reuse_w_i8 = x_k_groups > 0
+    split_rescale, split_rem = _w8a8_split_rescale(n_col_tiles, nc, kt, workers)
+    split_parts = workers // split_rem if split_rescale else 1
+    split_full_waves = (nc * n_groups) // workers if split_rescale else 0
     # Each participating worker streams independent 4*q-row slices from its own
-    # disjoint rows of shared x_slots (0 internal barriers during quantization).
-    active_w = min(workers, slice_rows // 4)
-    w_rows = max(d for d in (64, 32, 16, 8, 4) if d * active_w <= slice_rows)
+    # disjoint rows of shared x_slots (or w_i8 during the disjoint activation phase).
+    active_w = workers if reuse_w_i8 else min(workers, slice_rows // 4)
+    w_rows = 4 if reuse_w_i8 else max(d for d in (64, 32, 16, 8, 4) if d * active_w <= slice_rows)
     quads_per_w = w_rows // 4
     w_type = hxl.Tensor((n_col_tiles * kt, quant.TILE_BYTES[weights]), "uint8")
     m_sym = hxl.dynamic("m", "int32") if dynamic_m else m
@@ -750,7 +835,11 @@ def make_w8a8_kernel(
         X: hxl.Tensor((m_sym, k), "float32"),
         Y: hxl.Tensor((m_sym, n), "float32"),
     ):
-        x_slots = hxl.vtcm((slice_rows, k_slot_cols), "float32", stages=x_st, name="x")
+        x_slots = (
+            None
+            if reuse_w_i8
+            else hxl.vtcm((slice_rows, k_slot_cols), "float32", stages=x_st, name="x")
+        )
         act = hxl.vtcm((mct64 * kt, 2048), "uint8", align=2048, name="act")
         act_scales = hxl.vtcm((n_groups, rows), "int32", name="act_scales")
         w_slots = hxl.vtcm(
@@ -763,9 +852,124 @@ def make_w8a8_kernel(
         w_i8 = hxl.vtcm((w_i8_tiles, 1024), "uint8", stages=w_i8_stages, align=2048, name="w_i8")
         w_scales = hxl.vtcm((nc * n_groups, TILE), "float32", stages=2, name="w_scales")
         w_bias = hxl.vtcm((nc * n_groups * 4, TILE), "int32", stages=2, align=256, name="w_bias")
+        w_part = (
+            hxl.vtcm((workers * 2 + split_rem, TILE), "int32", name="w_part")
+            if split_rescale
+            else None
+        )
         out = hxl.vtcm((n_groups * mct64 * nc * 2, 2048), "uint8", stages=2, align=2048, name="out")
         y_slots = hxl.vtcm((rows, nc * TILE), "float32", stages=depth, name="y")
         hxl.device_entry(workers=workers)
+
+        def quantize_reused(row0, nrows, n_q_chunks):
+            """Double-buffer wide K-chunks of ``X`` directly through ``w_i8[0..1]``."""
+            tiles_per_grp = W8A8_KGROUP_TILES // 8
+            x_row_tiles_1k = x_k_groups * tiles_per_grp
+            x_row_bytes = x_row_tiles_1k * 1024
+            n_k_chunks = -(-n_groups // x_k_groups)
+            full_kc, rem_g = divmod(n_groups, x_k_groups)
+            is_static = isinstance(nrows, int)
+            whole_chunks = is_static and (nrows % 4 == 0)
+            w_row0 = hi.let(hxl.worker_id() * 4, name="w_row0") if workers > 1 else 0
+            x_tile_row0 = hi.let(w_row0 * x_row_tiles_1k, name="x_tr0") if workers > 1 else 0
+
+            def push_span(slot, sr0, nr, g0, ng):
+                col_f32 = g0 * W8A8_KGROUP_TILES * TILE
+                width_f32 = ng * W8A8_KGROUP_TILES * TILE
+                hxl.dma(
+                    hxl.rows(w_i8[slot], w_row0, nr, cols=(0, width_f32 * 4), pitch=x_row_bytes),
+                    hxl.rows(X, row0 + sr0, nr, cols=(col_f32, width_f32)),
+                )
+
+            def push_x(slot, task):
+                c_idx = task // n_k_chunks if n_k_chunks > 1 else task
+                kc = task % n_k_chunks if n_k_chunks > 1 else 0
+                sr0 = c_idx * 4
+                if whole_chunks:
+                    nr = 4
+                elif is_static and n_q_chunks == 1:
+                    nr = nrows
+                else:
+                    nr = hxl.min(4, nrows - sr0)
+                if rem_g == 0:
+                    push_span(slot, sr0, nr, kc * x_k_groups, x_k_groups)
+                else:
+                    g_full = 0 if full_kc == 1 else kc * x_k_groups
+                    with hxl.if_(kc < full_kc):
+                        with hxl.then_():
+                            push_span(slot, sr0, nr, g_full, x_k_groups)
+                        with hxl.else_():
+                            push_span(slot, sr0, nr, full_kc * x_k_groups, rem_g)
+
+            def run_span(slot, r_abs, rt, rg, g0, ng):
+                def emit_groups(valid_rows):
+                    def run_one(dg):
+                        g = g0 + dg
+                        tile_base = hi.let(rt * kt + g * W8A8_KGROUP_TILES, name="tbase")
+                        hi.w8a8_quantize_act_quad(
+                            act,
+                            act_scales,
+                            w_i8[slot],
+                            tile_base=tile_base,
+                            rg=rg,
+                            g=g,
+                            scale_row0=r_abs,
+                            x_row0=x_tile_row0,
+                            kt_cnt=W8A8_KGROUP_TILES,
+                            valid_rows=valid_rows,
+                            x_row_tiles_1k=x_row_tiles_1k,
+                            x_col_tiles_1k=dg * tiles_per_grp,
+                        )
+
+                    if ng == 1:
+                        run_one(0)
+                    else:
+                        with hxl.serial(ng, unroll=False) as dg:
+                            run_one(dg)
+
+                if whole_chunks:
+                    emit_groups(4)
+                else:
+                    with hxl.if_(r_abs + 4 <= nrows):
+                        with hxl.then_():
+                            emit_groups(4)
+                        with hxl.else_():
+                            emit_groups(nrows - r_abs)
+
+            def run_x(slot, task):
+                c_idx = hi.let(task // n_k_chunks, name="c_idx") if n_k_chunks > 1 else task
+                kc = hi.let(task % n_k_chunks, name="kc") if n_k_chunks > 1 else 0
+                r_abs = hi.let(c_idx * 4, name="r_abs")
+                rt = hi.let(r_abs // W8A8_ROW_TILE, name="rt")
+                rg = hi.let((r_abs % W8A8_ROW_TILE) // 4, name="rg")
+                if rem_g == 0:
+                    run_span(slot, r_abs, rt, rg, kc * x_k_groups, x_k_groups)
+                else:
+                    g_full = 0 if full_kc == 1 else kc * x_k_groups
+                    with hxl.if_(kc < full_kc):
+                        with hxl.then_():
+                            run_span(slot, r_abs, rt, rg, g_full, x_k_groups)
+                        with hxl.else_():
+                            run_span(slot, r_abs, rt, rg, full_kc * x_k_groups, rem_g)
+
+            total_tasks = n_k_chunks * n_q_chunks
+            if workers == 1:
+                begin, count = 0, total_tasks
+            else:
+                begin, count = hi.split(total_tasks, workers=workers)
+            with hxl.if_(count > 0):
+                with hxl.then_():
+                    push_x(0, begin)
+                    with hxl.if_(count > 1):
+                        with hxl.then_():
+                            push_x(1, begin + 1)
+                    with hxl.serial(count) as t:
+                        s = hi.let(t % 2, name="xs")
+                        hxl.hexagon.dma_pop()
+                        run_x(s, begin + t)
+                        with hxl.if_(t + 2 < count):
+                            with hxl.then_():
+                                push_x(s, begin + t + 2)
 
         def quantize_groups(row0, nrows, n_q_chunks, g_start, n_g, kt_cnt):
             """Independently stream and quantize ``n_g`` K-groups of ``kt_cnt`` K-tiles."""
@@ -904,10 +1108,13 @@ def make_w8a8_kernel(
                 if is_static
                 else hi.let((nrows + w_rows - 1) // w_rows, name="n_q_chunks")
             )
-            if full_groups:
-                quantize_groups(row0, nrows, n_q_chunks, 0, full_groups, W8A8_KGROUP_TILES)
-            if tail_kt:
-                quantize_groups(row0, nrows, n_q_chunks, full_groups, 1, tail_kt)
+            if reuse_w_i8:
+                quantize_reused(row0, nrows, n_q_chunks)
+            else:
+                if full_groups:
+                    quantize_groups(row0, nrows, n_q_chunks, 0, full_groups, W8A8_KGROUP_TILES)
+                if tail_kt:
+                    quantize_groups(row0, nrows, n_q_chunks, full_groups, 1, tail_kt)
 
             # Fill any trailing inactive 4-row quads inside the last 64-row tile with zp=0x80.
             pad_start_q = (
@@ -1013,7 +1220,97 @@ def make_w8a8_kernel(
                                 kt_cnt=kt_cnt,
                             )
 
+            def rescale_subblock(t, ins, ct, g, kt_lo, kt_hi, wid, r_idx, p_idx):
+                kt_base = g * W8A8_KGROUP_TILES
+                src_base = hi.let(ct * kt + kt_base, name="w_src_sub")
+                w_dst = w_i8[t % w_i8_stages]
+
+                def store_partials(v_max_sf, v_sum_w, v_l1_w):
+                    w_part.vstore(wid * 2, 0, v_sum_w)
+                    w_part.vstore(wid * 2 + 1, 0, v_l1_w)
+                    with hxl.if_(p_idx == 0):
+                        with hxl.then_():
+                            w_part.vstore(workers * 2 + r_idx, 0, v_max_sf)
+
+                if nc == 1:
+                    got = hi.w8a8_rescale_weight_range(
+                        w_dst,
+                        ins[0],
+                        weights,
+                        src_base=src_base,
+                        dst_base=kt_base,
+                        dst_stride=1,
+                        kt_cnt=W8A8_KGROUP_TILES,
+                        kt_lo=kt_lo,
+                        kt_hi=kt_hi,
+                    )
+                    store_partials(*got)
+                elif all_even_chunks:
+                    dst_base = hi.let(((ct // 2) * kt + kt_base) * 2 + (ct % 2), name="w_dst_sub")
+                    got = hi.w8a8_rescale_weight_range(
+                        w_dst,
+                        ins[0],
+                        weights,
+                        src_base=src_base,
+                        dst_base=dst_base,
+                        dst_stride=2,
+                        kt_cnt=W8A8_KGROUP_TILES,
+                        kt_lo=kt_lo,
+                        kt_hi=kt_hi,
+                    )
+                    store_partials(*got)
+                else:
+                    paired_end = nc - (nc % 2)
+                    with hxl.if_(ct < paired_end):
+                        with hxl.then_():
+                            dst_base = hi.let(
+                                ((ct // 2) * kt + kt_base) * 2 + (ct % 2), name="w_dst_sp"
+                            )
+                            got = hi.w8a8_rescale_weight_range(
+                                w_dst,
+                                ins[0],
+                                weights,
+                                src_base=src_base,
+                                dst_base=dst_base,
+                                dst_stride=2,
+                                kt_cnt=W8A8_KGROUP_TILES,
+                                kt_lo=kt_lo,
+                                kt_hi=kt_hi,
+                            )
+                            store_partials(*got)
+                        with hxl.else_():
+                            dst_base = hi.let(ct * kt + kt_base, name="w_dst_so")
+                            got = hi.w8a8_rescale_weight_range(
+                                w_dst,
+                                ins[0],
+                                weights,
+                                src_base=src_base,
+                                dst_base=dst_base,
+                                dst_stride=1,
+                                kt_cnt=W8A8_KGROUP_TILES,
+                                kt_lo=kt_lo,
+                                kt_hi=kt_hi,
+                            )
+                            store_partials(*got)
+
             def rescale(t, ins, _outs):
+                if split_rescale:
+                    wid = hxl.worker_id()
+                    if split_full_waves > 0:
+                        with hxl.serial(split_full_waves) as wv:
+                            task = hi.let(wid * split_full_waves + wv, name="u_full")
+                            ct = hi.let(task // n_groups, name="ct") if n_groups > 1 else task
+                            g = hi.let(task % n_groups, name="g") if n_groups > 1 else 0
+                            rescale_superblock(t, ins, ct, g, W8A8_KGROUP_TILES, nc)
+                    r_idx = hi.let(wid // split_parts, name="r_idx") if split_rem > 1 else 0
+                    p_idx = hi.let(wid % split_parts, name="p_idx")
+                    u_rem = split_full_waves * workers + r_idx
+                    ct_rem = hi.let(u_rem // n_groups, name="ct_rem") if n_groups > 1 else u_rem
+                    g_rem = hi.let(u_rem % n_groups, name="g_rem") if n_groups > 1 else 0
+                    kt_lo = hi.let((p_idx * W8A8_KGROUP_TILES) // split_parts, name="kt_lo")
+                    kt_hi = hi.let(((p_idx + 1) * W8A8_KGROUP_TILES) // split_parts, name="kt_hi")
+                    rescale_subblock(t, ins, ct_rem, g_rem, kt_lo, kt_hi, wid, r_idx, p_idx)
+                    return
                 cur_nc = hi.let(cur_nc_of(t), name="cur_nc") if has_nc_tail else nc
                 with hxl.parallel(cur_nc * n_groups) as task:
                     ct = hi.let(task // n_groups, name="ct") if n_groups > 1 else task
@@ -1030,6 +1327,28 @@ def make_w8a8_kernel(
                                 rescale_superblock(t, ins, ct, g, tail_kt, cur_nc)
 
             def start(t, _ins, _outs):
+                if split_rescale:
+                    for r_idx in range(split_rem):
+                        u_rem = split_full_waves * workers + r_idx
+                        w0 = r_idx * split_parts
+                        v_max = hxl.reinterpret(
+                            w_part.vload(workers * 2 + r_idx, 0), ty="float32x32"
+                        )
+                        v_sum = w_part.vload(w0 * 2, 0)
+                        v_l1 = w_part.vload(w0 * 2 + 1, 0)
+                        for p in range(1, split_parts):
+                            v_sum = hi.let(H.Vw_vadd_VwVw(v_sum, w_part.vload((w0 + p) * 2, 0)))
+                            v_l1 = hi.let(H.Vw_vadd_VwVw(v_l1, w_part.vload((w0 + p) * 2 + 1, 0)))
+                        hi.w8a8_emit_scales_and_bias(
+                            w_scales[t % 2],
+                            w_bias[t % 2],
+                            v_max,
+                            v_sum,
+                            v_l1,
+                            weights,
+                            scale_idx=u_rem,
+                            bias_idx=u_rem * 4,
+                        )
                 hxl.hexagon.hmx_push_w8a8(
                     out[t % 2].ptr(0, 0),
                     act.ptr(0, 0),

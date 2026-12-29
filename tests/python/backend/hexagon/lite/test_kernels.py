@@ -523,6 +523,38 @@ def test_matmul_w8a8_non_divisor_nc_tail(weights):
         assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(64)))
 
 
+@pytest.mark.parametrize("weights", ["q4_0", "q8_0"])
+def test_matmul_w8a8_split_rescale_and_reused_act_staging(weights):
+    # n=192 (nc=3, 2 chunks, 1 group) -> w_i8_tiles=192 enables reused w_i8 staging AND
+    # rem_units=3 splits each 64-tile superblock across 2 workers (32 + 32 tiles) across
+    # multiple stream chunks; m=66 also exercises 2 activation blocks reusing w_i8.
+    # Also cover paired even nc=2 (n=128, 2 chunks, rem_units=2 -> 3-way split 21+21+22).
+    k3 = matmul.make_w8a8_kernel(None, 192, 2048, weights=weights, nc=3, m_block=64, workers=6)
+    p3 = matmul.w8a8_layout(None, 192, 2048, weights=weights, nc=3, m_block=64, workers=6)
+    assert k3.session.vtcm_bytes() == p3.vtcm
+    ref = functools.partial(matmul.hmx_reference, weights=weights)
+    for m in (3, 66) if weights == "q4_0" else (3,):
+        data = matmul.hmx_inputs(m, 192, 2048, seed=500 + m, weights=weights)
+        assert_clean(k3.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(2048)))
+
+    k2 = matmul.make_w8a8_kernel(4, 128, 2048, weights=weights, nc=2, m_block=64, workers=6)
+    p2 = matmul.w8a8_layout(4, 128, 2048, weights=weights, nc=2, m_block=64, workers=6)
+    assert k2.session.vtcm_bytes() == p2.vtcm
+    data2 = matmul.hmx_inputs(4, 128, 2048, seed=520, weights=weights)
+    assert_clean(k2.check(data2, ref, rtol=5e-2, atol=0.08 * np.sqrt(2048)))
+
+
+def test_matmul_w8a8_reused_staging_multi_k_chunks():
+    # k=6144 (n_groups=3), nc=2 -> w_i8_tiles=384 fits x_k_groups=2 -> 2 K-chunks (2 + 1 groups)
+    # and rem_units=6%6=0 (whole superblocks); exercises unequal K-chunk staging with partial quad.
+    kernel = matmul.make_w8a8_kernel(None, 64, 6144, weights="q4_0", nc=2, m_block=64, workers=6)
+    plan = matmul.w8a8_layout(None, 64, 6144, weights="q4_0", nc=2, m_block=64, workers=6)
+    assert kernel.session.vtcm_bytes() == plan.vtcm
+    ref = functools.partial(matmul.hmx_reference, weights="q4_0")
+    data = matmul.hmx_inputs(5, 64, 6144, seed=530, weights="q4_0")
+    assert_clean(kernel.check(data, ref, rtol=5e-2, atol=0.08 * np.sqrt(6144)))
+
+
 def test_matmul_w8a8_with_one_rescale_buffer_is_a_race():
     kernel = matmul.make_w8a8_kernel(8, 128, 64, weights="q4_0", nc=2, w_i8_stages=1, workers=6)
     data = matmul.hmx_inputs(8, 128, 64, weights="q4_0")
@@ -540,11 +572,11 @@ def test_matmul_w8a8_layout_fits_sm8750_budget():
             plan = matmul.w8a8_layout(None, n, k, weights=weights, max_m=512)
             assert plan.vtcm <= budget, (weights, n, k, plan)
             assert plan.nc >= 2 and plan.nc % 2 == 0, (weights, n, k, plan)
-    # 512x4096x14336: 2 passes (256 rows/block) for both q4_0 (x_stages=2) and q8_0 (x_stages=1).
+    # 512x4096x14336: 2 passes (256 rows/block) with double-buffered w_i8 activation staging.
     p_q4 = matmul.w8a8_layout(None, 4096, 14336, weights="q4_0", max_m=512)
     p_q8 = matmul.w8a8_layout(None, 4096, 14336, weights="q8_0", max_m=512)
     assert (p_q4.m_tiles_64, p_q4.blocks, p_q4.nc, p_q4.x_stages) == (4, 2, 2, 2), p_q4
-    assert (p_q8.m_tiles_64, p_q8.blocks, p_q8.nc, p_q8.x_stages) == (4, 2, 2, 1), p_q8
+    assert (p_q8.m_tiles_64, p_q8.blocks, p_q8.nc, p_q8.x_stages) == (4, 2, 2, 2), p_q8
     # k=4096 fits all 512 tokens in a single pass with nc=6 (12 superblocks = 2/worker).
     p_4k = matmul.w8a8_layout(None, 4096, 4096, weights="q4_0", max_m=512)
     assert (p_4k.m_tiles_64, p_4k.blocks, p_4k.nc) == (8, 1, 6), p_4k

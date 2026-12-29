@@ -158,12 +158,18 @@ def test_emit_c_w8a8_matmul(weights):
     assert "Q6_Vqf32_vmpy_VsfRsf(" in c_src
     assert "Q6_R_vextract_VR(" in c_src
     assert "Q6_Wsf_vmpy_VhfVhf(" in c_src
+    assert "#pragma clang loop pipeline(disable)" in c_src
     # Multi-group W8A8 (n_groups=3) disables unrolling on the group loop and accumulates in f32.
     multi = matmul.make_w8a8_kernel(None, 128, 4160, weights=weights, nc=2, m_block=64, workers=6)
     multi_c = codegen_c.emit_c({f"mm_w8a8_mg_{weights}": multi})
     assert "#pragma clang loop unroll(disable)" in multi_c
     assert "Q6_Vqf32_vadd_Vqf32Vsf(" in multi_c
     assert "Q6_Vqf32_vadd_Vqf32Vqf32(" not in multi_c
+    # Split-superblock rescale + reused w_i8 activation staging (no separate x VTCM buffer).
+    split_k = matmul.make_w8a8_kernel(None, 96, 2048, weights=weights, nc=3, m_block=64, workers=6)
+    split_c = codegen_c.emit_c({f"mm_w8a8_split_{weights}": split_k})
+    assert "w_part" in split_c
+    assert "#pragma clang loop pipeline(disable)" in split_c
 
 
 def test_clang_flags_for_sm8750():
@@ -199,6 +205,9 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         "mm_q4_w8a8_tail": matmul.make_w8a8_kernel(
             None, 256, 64, weights="q4_0", nc=6, m_block=64, workers=6
         ),
+        "mm_q4_w8a8_split": matmul.make_w8a8_kernel(
+            None, 96, 2048, weights="q4_0", nc=3, m_block=64, workers=6
+        ),
     }
     objs = linker.export_objects(
         kernels,
@@ -220,3 +229,4 @@ def test_sdk_hexagon_clang_compiles_flash_attn_and_matmul(tmp_path):
         assert "__tvm_ffi_mm_q4_w8a8" in nm.stdout
         assert "__tvm_ffi_mm_q8_w8a8" in nm.stdout
         assert "__tvm_ffi_mm_q4_w8a8_tail" in nm.stdout
+        assert "__tvm_ffi_mm_q4_w8a8_split" in nm.stdout
