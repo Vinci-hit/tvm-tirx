@@ -341,7 +341,7 @@ def test_sdk_hexagon_clang_compiles_inline_hmx_v79(tmp_path):
             break
     if dump is not None:
         dis = subprocess.run(
-            [dump, "-d", "--no-show-raw-insn", "--mcpu=hexagonv79", str(objs[0])],
+            [dump, "-d", "--no-show-raw-insn", "--mcpu=hexagonv79", "--mattr=+hmx", str(objs[0])],
             capture_output=True,
             text=True,
             check=True,

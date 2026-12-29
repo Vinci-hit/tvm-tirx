@@ -352,16 +352,24 @@ def inspect_object(
     symbols: list[str] | tuple[str, ...] | None = None,
     symbol_regex: str | None = None,
     mcpu: str = "hexagonv79",
+    mattr: str | None = "+hmx",
     objdump: str | os.PathLike | None = None,
 ) -> list[FunctionReport]:
     """Disassemble ``obj_path`` and return structured per-function / per-loop reports."""
     tool = find_objdump(objdump)
-    proc = subprocess.run(
-        [tool, "-d", "--no-show-raw-insn", f"--mcpu={mcpu}", str(obj_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    cmd = [tool, "-d", "--no-show-raw-insn", f"--mcpu={mcpu}"]
+    if mattr:
+        cmd.append(f"--mattr={mattr}")
+    cmd.append(str(obj_path))
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 and mattr == "+hmx":
+        # Upstream llvm-objdump without Qualcomm's HMX subtarget feature: retry without --mattr.
+        proc = subprocess.run(
+            [tool, "-d", "--no-show-raw-insn", f"--mcpu={mcpu}", str(obj_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     if proc.returncode != 0:
         raise RuntimeError(f"{tool} failed (rc={proc.returncode}):\n{proc.stderr}")
     return analyze_disassembly(proc.stdout, symbols=symbols, symbol_regex=symbol_regex)
@@ -399,6 +407,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--symbol", action="append", help="Exact symbol name to include")
     parser.add_argument("--regex", help="Regex filter on symbol names")
     parser.add_argument("--mcpu", default="hexagonv79", help="Target Hexagon CPU (default v79)")
+    parser.add_argument(
+        "--mattr",
+        default="+hmx",
+        help="Subtarget attributes for objdump (default '+hmx'; pass '' to disable)",
+    )
     parser.add_argument("--objdump", help="Path to hexagon-llvm-objdump / llvm-objdump")
     parser.add_argument("--text", action="store_true", help="Read raw objdump text instead of ELF")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -413,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
             symbols=args.symbol,
             symbol_regex=args.regex,
             mcpu=args.mcpu,
+            mattr=args.mattr or None,
             objdump=args.objdump,
         )
     if args.json:

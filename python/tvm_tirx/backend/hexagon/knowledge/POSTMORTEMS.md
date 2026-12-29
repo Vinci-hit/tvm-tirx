@@ -139,3 +139,9 @@
   2. Benchmark with a dedicated single-node `fixed-matmul` / single-op graph, identical deterministic inputs, warmups, and iteration counts across TIRx and baseline.
   3. Check HTP0 exclusivity before and between rounds; pause on contention, never kill external processes, and never count contended samples.
 - **Guardrail**: Mandatory benchmarking protocol in `AGENT_PLAYBOOK.md` Section 2 Stage D.
+
+### PM-015 — `hexagon-llvm-objdump --mcpu=hexagonv79` decodes HMX ops as `<unknown>` without `--mattr=+hmx` (`a274708bd`)
+- **Symptom**: Disassembling a compiled `-mhmx` v79 object with `hexagon-llvm-objdump -d --no-show-raw-insn --mcpu=hexagonv79` emitted 72 `<unknown>` instructions, causing HMX mnemonic assertions and `inspect_asm` HMX counts to read 0 even though SDK `hexagon-clang` 21.0.04 compiled all inline HMX ops cleanly.
+- **Root cause**: Unlike `hexagon-clang` (which enables HMX via `-mhmx`), `hexagon-llvm-objdump` does not enable the HMX subtarget feature by default on `--mcpu=hexagonv79`.
+- **Do instead**: Always pass `--mattr=+hmx` alongside `--mcpu=hexagonv79` when disassembling HMX objects (drops `<unknown>` to 0 and decodes `mxclracc.hf`, `activation.hf`, `mxclracc`, `activation.ub`, `cvt.ub`, etc.). `inspect_asm.inspect_object` and the `inspect_asm` CLI now default to `mattr="+hmx"` (with automatic fallback for upstream `llvm-objdump`).
+- **Guardrail**: `test_inline_hmx.py::test_sdk_hexagon_clang_compiles_inline_hmx_v79` and `inspect_asm.py` default `--mattr=+hmx`.
