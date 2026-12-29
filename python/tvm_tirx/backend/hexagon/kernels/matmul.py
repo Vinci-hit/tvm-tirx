@@ -1418,9 +1418,7 @@ def make_decode_kernel(
 
                             kbs1 = x_kbs(kb_even + 1)
                             sums1 = emit_q4_planes(next_q4, kbs1, mask_0f, v_eight)
-                            emit_quant_scale_acc(
-                                H.V_vror_VR(v_prev[0], 64), sums1, kbs1, v_one_f16
-                            )
+                            emit_quant_scale_acc(H.V_vror_VR(v_prev[0], 64), sums1, kbs1, v_one_f16)
                     else:
                         with hxl.serial(k_pairs, unroll=False) as p:
                             kb_even = 2 * p if k_blocks == 1 else kb0 + 2 * p
@@ -1438,9 +1436,7 @@ def make_decode_kernel(
 
                             kbs1 = x_kbs(kb_even + 1)
                             sums1 = emit_q8_planes(next_q8, kbs1)
-                            emit_quant_scale_acc(
-                                H.V_vror_VR(v_prev[0], 64), sums1, kbs1, v_one_f16
-                            )
+                            emit_quant_scale_acc(H.V_vror_VR(v_prev[0], 64), sums1, kbs1, v_one_f16)
                 else:
                     if weights == "q4_0":
                         mask_0f, v_eight = H.Vb_vsplat_R(0x0F), H.Vb_vsplat_R(8)

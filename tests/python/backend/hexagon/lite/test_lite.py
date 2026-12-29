@@ -3053,6 +3053,7 @@ def test_shared_stream_per_load_early_release_checks_arguments():
                 depth=2,
                 shared=True,
             )
+
     with pytest.raises(ValueError, match="non-decreasing stage order"):
 
         @hxl.kernel()
@@ -3137,7 +3138,7 @@ def test_rows_custom_pitch_offsets_nonzero_r0(via_rows_helper):
     @hxl.kernel()
     def copy_pitched(
         X: hxl.Tensor((128, 515), F16),
-        O: hxl.Tensor((128, 128), F16),
+        Y: hxl.Tensor((128, 128), F16),
         c0: I32,
         n_t: I32,
     ):
@@ -3153,7 +3154,7 @@ def test_rows_custom_pitch_offsets_nonzero_r0(via_rows_helper):
             return hxl.Rows(X, (), c0, 64, b * 64, 64, x_nt, 1)
 
         def store_dst(b):
-            return hxl.rows(O, b * 64, 64, cols=(c0, 64))
+            return hxl.rows(Y, b * 64, 64, cols=(c0, 64))
 
         def compute(_b, ins, outs):
             with hxl.serial(64) as i:
@@ -3170,11 +3171,11 @@ def test_rows_custom_pitch_offsets_nonzero_r0(via_rows_helper):
     x_buf = flat.reshape(128, 515)
     for c0 in (0, 64):
         res = copy_pitched.run(
-            {"X": x_buf, "O": np.zeros((128, 128), dtype=np.float16), "c0": c0, "n_t": n_t},
+            {"X": x_buf, "Y": np.zeros((128, 128), dtype=np.float16), "c0": c0, "n_t": n_t},
             check_fill=False,
         )
         assert res.report.verdict == "clean", res.report.format()
-        out = res.outputs["O"]
+        out = res.outputs["Y"]
         for b in range(2):
             np.testing.assert_array_equal(
                 out[b * 64 : (b + 1) * 64, c0 : c0 + 64],
