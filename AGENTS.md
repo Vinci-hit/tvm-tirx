@@ -230,12 +230,15 @@ Before making changes under `python/tvm_tirx/backend/hexagon/`, `src/backend/hex
 `rust/tirx-hexagon-harness/`, read:
 
 1. `python/tvm_tirx/backend/hexagon/AGENT_PLAYBOOK.md` — SM8750 / v79 hardware card, 4-stage
-   authoring SOP, canonical operator archetypes, and SDK Clang 21 / HVX / HMX pitfall knowledge
-   base (also packaged as `.agents/skills/hexagon-kernel/SKILL.md`).
-2. `python/tvm_tirx/backend/hexagon/STRATEGY.md` — backend roadmap, verified SM8750 baselines
-   (Priority 1 `FLASH_ATTN_EXT` and Priority 2 `MUL_MAT` Decode + W8A8 Prefill are closed), and
-   guardrails.
-3. `python/tvm_tirx/backend/hexagon/lite/README.md` — `hxl` instruction-level DSL reference.
+   authoring SOP, and canonical operator archetypes (also packaged as
+   `.agents/skills/hexagon-kernel/SKILL.md`).
+2. `python/tvm_tirx/backend/hexagon/knowledge/PROVEN_KERNELS.md` — verified SM8750
+   high-performance operator blueprints (`FLASH_ATTN_EXT`, `MUL_MAT` W8A8 Prefill & HVX Decode,
+   HVX streaming library, Inline HMX IR) to clone/adapt directly.
+3. `python/tvm_tirx/backend/hexagon/knowledge/POSTMORTEMS.md` — living registry of distilled
+   Hexagon failure experiences & anti-patterns (`PM-001`..`PM-014`).
+4. `python/tvm_tirx/backend/hexagon/STRATEGY.md` and `lite/README.md` — backend roadmap and
+   `hxl` instruction-level DSL reference.
 
 Key guardrails:
 
@@ -249,10 +252,15 @@ Key guardrails:
   `check_hvx_formats`), (2) `kernel.check(...)` host numerics + race + `0xFF` poison check,
   (3) `backend="c"` SDK compilation + `python -m tvm_tirx.backend.hexagon.inspect_asm` loop/spill
   check, and (4) SM8750 double-precision CPU-reference gate before claiming speedups.
+- **Continuous knowledge-base updates**: always append newly discovered failures/regressions to
+  `knowledge/POSTMORTEMS.md` and newly verified SM8750 high-performance operators to
+  `knowledge/PROVEN_KERNELS.md`.
 
 ## Further reading
 
-- `python/tvm_tirx/backend/hexagon/AGENT_PLAYBOOK.md` — Hexagon agent authoring SOP and SM8750 tuning knowledge base.
+- `python/tvm_tirx/backend/hexagon/AGENT_PLAYBOOK.md` — Hexagon agent authoring SOP and SM8750 tuning manual.
+- `python/tvm_tirx/backend/hexagon/knowledge/PROVEN_KERNELS.md` — Proven SM8750 operator blueprints.
+- `python/tvm_tirx/backend/hexagon/knowledge/POSTMORTEMS.md` — Distilled Hexagon failure & anti-pattern registry.
 - `python/tvm_tirx/backend/hexagon/STRATEGY.md` — Hexagon backend roadmap and guardrails.
 - `docs/README.md` — local documentation build.
 - `docs/reference/python/index.rst` — public Python API organization.

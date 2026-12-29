@@ -19,7 +19,16 @@
 
 This is the operational manual for AI agents authoring, verifying, and optimizing
 Qualcomm Hexagon kernels in `tvm-tirx` (`hexagon-lite` / `hxl` + `backend="c"`).
-Read this together with [STRATEGY.md](STRATEGY.md) and [lite/README.md](lite/README.md).
+Read this together with:
+
+1. [knowledge/PROVEN_KERNELS.md](knowledge/PROVEN_KERNELS.md) — **Proven High-Performance Operator Library** (verified SM8750 blueprints to clone/adapt before designing from scratch).
+2. [knowledge/POSTMORTEMS.md](knowledge/POSTMORTEMS.md) — **Failure & Anti-Pattern Registry** (every real SM8750/SDK/compiler failure distilled into concrete rules; **mandatory to append new failures**).
+3. [STRATEGY.md](STRATEGY.md) and [lite/README.md](lite/README.md).
+
+> **Living Knowledge Base Rule**: Every task that discovers a new failure/regression
+> MUST append a `PM-NNN` entry to [knowledge/POSTMORTEMS.md](knowledge/POSTMORTEMS.md).
+> Every task that verifies a new high-performance operator on SM8750 MUST add its
+> blueprint and verified numbers to [knowledge/PROVEN_KERNELS.md](knowledge/PROVEN_KERNELS.md).
 
 ---
 
@@ -196,6 +205,8 @@ Every rule below comes directly from SM8750 silicon measurements and disassembly
 | IR contract & HVX format static checker | [lite/contract.py](lite/contract.py), [hvx_check.py](hvx_check.py) |
 | Hexagon C11 code generator (`backend="c"`) | [codegen_c.py](codegen_c.py) |
 | ASM loop / stack / spill / HMX inspector | [inspect_asm.py](inspect_asm.py) |
+| Failure & anti-pattern knowledge base | [knowledge/POSTMORTEMS.md](knowledge/POSTMORTEMS.md) |
+| Proven SM8750 operator blueprint library | [knowledge/PROVEN_KERNELS.md](knowledge/PROVEN_KERNELS.md) |
 | Runtime shims (parallel, VTCM, DMA, HMX) | [src/backend/hexagon/runtime/](../../../../src/backend/hexagon/runtime/) |
 | Reference production kernels | [kernels/flash_attn.py](kernels/flash_attn.py), [kernels/matmul.py](kernels/matmul.py) |
 

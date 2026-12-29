@@ -25,9 +25,10 @@ description: Author, verify, and optimize high-performance Qualcomm Hexagon (SM8
 Use this skill whenever writing, debugging, or tuning a Qualcomm Hexagon kernel in `tvm-tirx`.
 
 ## Mandatory Reading Order
-1. Read `python/tvm_tirx/backend/hexagon/AGENT_PLAYBOOK.md` (SM8750 v79 hardware card, 4-stage SOP, 4 operator archetypes, SDK Clang 21 & v79 pitfall knowledge base).
-2. Read `python/tvm_tirx/backend/hexagon/STRATEGY.md` (engineering guardrails and verified baselines).
-3. Consult `python/tvm_tirx/backend/hexagon/lite/README.md` and `python/tvm_tirx/backend/hexagon/lite/idioms.py` for available primitives and idioms before inventing new ones.
+1. Read `python/tvm_tirx/backend/hexagon/AGENT_PLAYBOOK.md` (SM8750 v79 hardware card, 4-stage SOP, 4 operator archetypes, SDK Clang 21 & v79 pitfall summary).
+2. Read `python/tvm_tirx/backend/hexagon/knowledge/PROVEN_KERNELS.md` (verified SM8750 high-performance operator blueprints — clone the closest proven architecture before writing from scratch).
+3. Read `python/tvm_tirx/backend/hexagon/knowledge/POSTMORTEMS.md` (failure & anti-pattern registry — check all `PM-NNN` entries so no historical pitfall is repeated).
+4. Consult `python/tvm_tirx/backend/hexagon/STRATEGY.md`, `lite/README.md`, and `lite/idioms.py` for guardrails and existing idioms.
 
 ## Non-Negotiable Rules
 1. **Dynamic shapes first**: expose variable token/sequence dimensions (`m`, `nq`, `nkv`) as runtime `PrimVar`s; never proliferate static-shape `.o` kernels for LLM ops.
@@ -41,3 +42,6 @@ Use this skill whenever writing, debugging, or tuning a Qualcomm Hexagon kernel 
    - **Compile & inspect ASM**: `linker.export_objects(..., backend="c")` then `python -m tvm_tirx.backend.hexagon.inspect_asm <obj> --mcpu hexagonv79 --json` — verify zero `vmem(r29)` spills, zero non-stack scalar `memw` stalls in hot `loop0`s, bounded stack frame, and target packets/iter.
    - **Device gate**: cast FP32 to `double` before subtraction/squaring/summation, report separate CPU vs HTP NaN/Inf counts, and verify HTP0 exclusivity before/between timing rounds.
 7. **Do not expand `harness/` or `rust/tirx-hexagon-harness/`** beyond minimal bugfixes unblocking active kernel work.
+8. **Keep the knowledge base alive (mandatory)**:
+   - Whenever you encounter a new failure, compiler quirk, correctness trap, or measured perf regression, append a `PM-NNN` entry to `python/tvm_tirx/backend/hexagon/knowledge/POSTMORTEMS.md`.
+   - Whenever you verify a new high-performance operator on SM8750, record its blueprint, disassembly metrics, and verified numbers in `python/tvm_tirx/backend/hexagon/knowledge/PROVEN_KERNELS.md`.
