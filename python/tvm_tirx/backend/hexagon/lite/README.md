@@ -59,33 +59,39 @@ for the chip (default `qcom/sm8750`).
 
 | Layer | hexagon-lite | tirx-lite (CUDA) |
 | --- | --- | --- |
-| Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX rows), `hxl.hexagon.*` (DMA, HMX, cache) | `txl.ptx.*`, `txl.cuda.*` |
-| Primitive: entry | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()`, `leader()`, `parallel(n)` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
-| Primitive: memory | `vtcm(shape, dtype, stages=, align=, pitch=)`, `hmx_tiles(count, stages=)`, `vtcm_budget()`, `vtcm_bytes(...)`, `buf[stage]`, `vload/vstore/vloadu/vstoreu/load/store/ptr`, `rows(...)`, `view.take(...)`, `dma(dst, src)`, `buf.vgather(idx, region, offsets)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
-| Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=, shared=)`, `stage(work, before=, after=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
-| Library | `hxl.idioms` | `txl.idioms` |
+| Instructions, 1 call = 1 instruction | `hxl.hvx.*` (541 HVX/cache rows), `hxl.hexagon.*` (DMA, HMX, cache), `hxl.hmx.*` (inline HMX IR ops) | `txl.ptx.*`, `txl.cuda.*` |
+| Primitive: entry & control | `@hxl.kernel`, `device_entry(workers=)`, `worker_id()`, `num_workers()`, `barrier()`, `leader()`, `parallel(n, outline=)`, `serial(..., unroll=, pipeline=, outline=)`, `outlined()`, `hmx_task()`, `hmx_pop()`, opt-in `extern()` / `inline_asm()` / `inline_asm_expr()` | `@txl.kernel`, `device_entry(launch=)`, `cta_id()`, `specialize` |
+| Primitive: memory | `vtcm(shape, dtype, stages=, align=, pitch=)`, `vtcm_arena(nbytes)`, `buf.view_as(shape, dtype, byte_offset=)`, `hmx_tiles(count, stages=)`, `vtcm_budget()`, `vtcm_bytes(...)`, `buf[stage]`, `vload/vstore/vloadu/vstoreu/load/store/ptr`, `rows(...)`, `view.take(...)`, `dma(dst, src)`, `dma_1d(...)`, `dma_2d(...)`, `buf.vgather(...)`, `vscatter(...)`, `scatter_release(...)`, `l2fetch(...)` | `smem_pool().alloc`, `tile[stage]`, `ptr_to`, `mma_desc` |
+| Primitive: pipeline | `stream(n, loads=, stores=, compute= \| stages=[...], depth=, shared=, early_release=)`, `stage(work, before=, after=)`, `copies(n, dst=, src=)` | `RingState`, `Pipeline`/`PipelineState` |
+| Library & verification | `hxl.idioms`, `hxl.check_contract`, `hxl.check_hvx_formats`, `codegen_c` (`backend="c"`), `inspect_asm` | `txl.idioms` |
 
 Primitives exist only for what the ISA has no word for. Everything else is either
 an instruction or an idiom: a plain Python function over instructions whose
-docstring lists the exact sequence it expands to.
+docstring lists the exact sequence it expands to. For SM8750 v79 performance tuning
+rules, operator archetypes, and the 4-stage agent workflow, see
+[../AGENT_PLAYBOOK.md](../AGENT_PLAYBOOK.md).
 
 ## Authoring contract
 
-Checked when the kernel is traced (`hxl.contract`); a violation raises
-`hxl.ContractError` with the source line.
+Checked when the kernel is traced (`hxl.contract` and `hxl.check_hvx_formats`); a
+violation raises `hxl.ContractError` or `hxl.HVXFormatError` with the source line.
 
 - DDR (`global` scope: the kernel's tensor parameters) is reached only by DMA.
   Compute reads and writes VTCM (`hxl.vtcm`) or registers (`hxl.local`).
-- No tile ops, no `call_extern` / `call_packed`: everything a kernel does is visible
-  to the harness.
-- VTCM sizes are static and must fit the chip (shared + workers x private).
+- No tile ops; `call_extern` / `inline_asm*` escape hatches are rejected by default
+  so the harness sees all work, and may be enabled explicitly via
+  `@hxl.kernel(allow_extern=True)` (DDR and VTCM rules remain enforced).
+- VTCM sizes are static and must fit the chip (shared + workers x private). Reuse
+  dead VTCM space via `hxl.vtcm_arena` / `buf.view_as(...)` at zero extra VTCM cost.
 - Vector accesses are aligned `vmem`: the element index is a multiple of the lanes
   (32 for f32, 64 for f16). `hxl.vtcm` pads every row to whole vectors, so any row
   width works; a masked `vmem` store (`vmem_QRIV`) may only target VTCM. The
   unaligned form is asked for by name (`vloadu` / `vstoreu`, one `vmemu`) and must
   stay inside its row.
-- `vgather` and `vscatter` work within VTCM: the destination vector of a gather and
-  the region of either.
+- `vgather`, `vscatter`, and inline HMX (`hxl.hmx.*`) operands must reside in VTCM.
+- HVX QFloat (`qf32` / `qf16`) and IEEE float (`sf` / `hf`) vectors must not be
+  mixed without explicit conversion (`Vsf_equals_Vqf32` / `Vhf_equals_Vqf16`), and
+  raw QFloat VTCM buffers cannot be DMA'd directly to IEEE DDR outputs.
 
 ## Primitives
 
@@ -269,6 +275,24 @@ between race on it. The harness reports each of these mistakes:
 | one operand or output buffer for the two jobs in flight | `read_write` or `write_read` on it |
 | a job never popped, or popped twice | `hmx_outstanding_at_exit`, `hmx_pop_empty` |
 | more than 16 jobs outstanding | `hmx_queue_overflow` |
+
+### Inline HMX IR, C Backend & Agent Closed-Loop Inspection
+
+Instead of calling one of the legacy hardcoded matmul shims (`hmx_push*`), new HMX
+kernels and fusions should open `with hxl.hmx_task():` and emit atomic HMX IR ops
+(`hxl.hmx.bias_hf`, `clear_hf`, `dot_hf`, `store_hf`, `bias_i8`, `clear_i8`,
+`dot_w8a8_64c`, `dot_w8a8_32c`, `cvt_ctrl`, `cvt_store_u8`), retired with
+`hxl.hmx_pop()`. In `backend="c"`, `codegen_c.py` outlines the task body into a
+`-mhmx` function with `__restrict__` VTCM pointers and submits it through
+`tirx_hexagon_hmx_push_fn`; the host harness simulates the exact HMX accumulator,
+bias banks, and FIFO race model.
+
+For SM8750 peak performance, export kernels with
+`linker.export_objects(..., target="qcom/sm8750", backend="c")` (Qualcomm SDK
+`hexagon-clang`), then inspect stack depth, hardware-loop packet counts, vector
+spills, and HMX instruction counts with
+`python -m tvm_tirx.backend.hexagon.inspect_asm <obj> --mcpu hexagonv79`. See
+[../AGENT_PLAYBOOK.md](../AGENT_PLAYBOOK.md) for full patterns and tuning rules.
 
 ## Idioms (`hxl.idioms`)
 
@@ -907,8 +931,8 @@ a scalar).
 
 The other quantized formats (K-quants, IQ, MXFP4), the other gather users (`im2col`,
 `upscale`, top-k, llama.cpp's `gather_rows` packing of narrow strided rows and the
-`packed` transposition of short rows) and every `vscatter` kernel (the harness
-models scatters; the library has no primitive for them yet), what the operators that
+`packed` transposition of short rows; note `hxl.vscatter` / `hxl.scatter_release`
+are now first-class primitives), what the operators that
 move data leave out (`set_rows` into Q8_0 rows, `repeat` of rows too long for VTCM,
 `fill` of a tensor whose rows are not contiguous, the VTCM path that llama.cpp's
 `roll` takes on several devices, `concat` and transposing `cpy` with a type change),

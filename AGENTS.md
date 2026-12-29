@@ -224,24 +224,35 @@ the Rust unit tests; CUDA queries are skipped when its runtime is unavailable.
 EXTRA builds alternate GPU backends without tests. Executable entry points are
 in `tests/scripts/`.
 
-## Hexagon backend strategy
+## Hexagon backend strategy & agent workflow
 
 Before making changes under `python/tvm_tirx/backend/hexagon/`, `src/backend/hexagon/`, or
-`rust/tirx-hexagon-harness/`, read `python/tvm_tirx/backend/hexagon/STRATEGY.md` and follow its
-guardrails:
+`rust/tirx-hexagon-harness/`, read:
 
-- **Freeze CPU harness expansion**: do not add new features to `backend/hexagon/harness/` or
-  `rust/tirx-hexagon-harness/` (bugfixes unblocking active kernel work only).
-- **Stop horizontal static-shape kernel sprawl**: do not add new static-shape op modules under
-  `backend/hexagon/kernels/` until `FLASH_ATTN_EXT` and HMX `MUL_MAT` (`f16`/`q4_0`/`q8_0`) beat
-  native HTP on SM8750 and support runtime dynamic shapes (`nq`, `nkv`, `m`).
-- **Hardware-first performance discipline**: every Hexagon `[PERF]` PR must target a specific
-  hardware bottleneck (VTCM layout, per-row vectorization, HMX fusion, mask skipping, sync
-  overhead), pass `test_machine_verifier.py` and `test_qf_spills.py`, and specify an ablatable
-  device verification check.
+1. `python/tvm_tirx/backend/hexagon/AGENT_PLAYBOOK.md` — SM8750 / v79 hardware card, 4-stage
+   authoring SOP, canonical operator archetypes, and SDK Clang 21 / HVX / HMX pitfall knowledge
+   base (also packaged as `.agents/skills/hexagon-kernel/SKILL.md`).
+2. `python/tvm_tirx/backend/hexagon/STRATEGY.md` — backend roadmap, verified SM8750 baselines
+   (Priority 1 `FLASH_ATTN_EXT` and Priority 2 `MUL_MAT` Decode + W8A8 Prefill are closed), and
+   guardrails.
+3. `python/tvm_tirx/backend/hexagon/lite/README.md` — `hxl` instruction-level DSL reference.
+
+Key guardrails:
+
+- **Freeze CPU harness expansion**: do not add unrelated features to `backend/hexagon/harness/` or
+  `rust/tirx-hexagon-harness/` (minimal bugfixes/unblocks for active kernel IR primitives only).
+- **Dynamic shapes & inline HMX IR**: author new production LLM ops with runtime `PrimVar`
+  dimensions, `backend="c"` (keeping `backend="llvm"` default intact), and inline HMX IR
+  (`hxl.hmx_task` + `hxl.hmx.*`) rather than adding new hardcoded HMX C shims.
+- **4-stage hardware-first discipline**: every Hexagon kernel/optimization must pass
+  (1) `@hxl.kernel` static gates (VTCM budget, `check_well_formed`, `check_contract`,
+  `check_hvx_formats`), (2) `kernel.check(...)` host numerics + race + `0xFF` poison check,
+  (3) `backend="c"` SDK compilation + `python -m tvm_tirx.backend.hexagon.inspect_asm` loop/spill
+  check, and (4) SM8750 double-precision CPU-reference gate before claiming speedups.
 
 ## Further reading
 
+- `python/tvm_tirx/backend/hexagon/AGENT_PLAYBOOK.md` — Hexagon agent authoring SOP and SM8750 tuning knowledge base.
 - `python/tvm_tirx/backend/hexagon/STRATEGY.md` — Hexagon backend roadmap and guardrails.
 - `docs/README.md` — local documentation build.
 - `docs/reference/python/index.rst` — public Python API organization.
