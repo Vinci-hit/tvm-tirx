@@ -167,8 +167,9 @@ def test_first_class_loop_controls_and_escape_hatches():
 
         @hxl.kernel(allow_extern=True)
         def bad_ddr(X: hxl.Tensor((1, 32), I32)):
+            buf = hxl.vtcm((32,), I32)
             hxl.device_entry(workers=1)
-            _ = X[0, 0]
+            buf.store(0, X[0, 0])
 
     @hxl.kernel(allow_extern=True)
     def controlled_kernel(X: hxl.Tensor((4, 32), I32), Y: hxl.Tensor((4, 32), I32)):
