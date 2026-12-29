@@ -85,7 +85,7 @@ from collections.abc import Callable, Sequence
 import tvm_ffi
 
 from tvm_tirx.ir import FloatImm, IntImm
-from tvm_tirx.ir.prim import And, Shuffle
+from tvm_tirx.ir.prim import Shuffle
 from tvm_tirx.script import tirx as T
 from tvm_tirx.script.ir_builder.base import IRBuilder
 from tvm_tirx.tirx.script import ir_builder as I
@@ -904,10 +904,11 @@ def w8a8_quantize_act_quad(
             return T.reinterpret(v_raw, ty="float32x32")
         return x_buf.vload(x_row0 + q, k * F32_LANES)
 
+    k_unroll = False if kt_cnt >= 16 else None
     vmax = [local((32,), "int32", name=f"amax{q}") for q in range(4)]
     for q in range(4):
         vmax[q].vstore(0, H.V_vzero())
-    with T.serial(kt_cnt) as k:
+    with T.serial(kt_cnt, unroll=k_unroll) as k:
         for q in range(4):
             if static_valid:
                 if q < valid_rows:
@@ -939,7 +940,7 @@ def w8a8_quantize_act_quad(
             inv_raw = H.Vsf_vmpy_VsfVsf(inverse_f32(am), v_127)
             v_inv.append(let(H.V_vmux_QVV(H.Q_vcmp_gt_VsfVsf(am, v_eps), inv_raw, H.V_vzero())))
     y_locs = None if static_valid else [local((32,), "int32", name=f"yq{q}") for q in range(4)]
-    with T.serial(kt_cnt) as k:
+    with T.serial(kt_cnt, unroll=k_unroll) as k:
         y = []
         for q in range(4):
             if static_valid and q >= valid_rows:
@@ -1188,190 +1189,109 @@ def w8a8_rows_from_tiles(
     Reconstructs signed 16-bit group dots via ``W_vshuff_VVR(out_hi ^ 0x80, out_lo, -1)``
     + ``Ww_vunpack_Vh``, multiplies by ``d_a[g, row] * d_w[c, g]`` via v79 vector-scalar
     ``Vqf32_vmpy_VsfRsf`` (loading ``act_scales`` via aligned 128-byte ``vmem`` +
-    ``R_vextract_VR`` to avoid uncached scalar VTCM loads), and sums over
-    ``g = 0 .. n_groups - 1`` (llama.cpp's ``w8a8_sm_eval_tile_quad_*``).
+    ``R_vextract_VR`` for 1-2 groups or L1D stack staging for multi-group), and sums
+    over ``g = 0 .. n_groups - 1`` in ``qf32`` (llama.cpp's ``w8a8_sm_eval_tile_quad_*``).
     Writes ``ceil(nrows / 4) * 4`` rows into ``dst`` (which holds ``mt64 * 64`` rows).
     """
     n_quads = -(-nrows // 4) if isinstance(nrows, int) else let((nrows + 3) // 4, name="n_quads")
-    sign_80 = H.Vb_vsplat_R(0x80)
-    nw = entry.num_workers() if parallel else 1
-
-    def load_da(g, r_blk, byte_off):
-        v_sc = let(act_scales.vload(g, r_blk))
-        return [let(H.R_vextract_VR(v_sc, byte_off + 4 * q)) for q in range(4)]
-
-    def emit_g1_tile(rt, rg, row0, c, v_dw_qf, da0_of):
-        tidx = let((rt * nc + c) * 2, name="tidx")
-        v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
-        v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
-        vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
-        for pair_idx, half_i16 in enumerate((H.V_lo_W(vp_i16), H.V_hi_W(vp_i16))):
-            vp_i32 = let(H.Ww_vunpack_Vh(half_i16))
-            for sub, v_i32 in enumerate((H.V_lo_W(vp_i32), H.V_hi_W(vp_i32))):
-                q = 2 * pair_idx + sub
-                prod = H.Vqf32_vmpy_Vqf32Vqf32(
-                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v_i32), da0_of(q)), v_dw_qf
-                )
-                dst.vstore(row0 + q, c * F32_LANES, from_qf32(prod))
-
-    def emit_g2_tile(rt, rg, row0, c, v_dw0, v_dw1, da0_of, da1_of):
-        tidx0 = let((rt * nc + c) * 2, name="tidx0")
-        tidx1 = let(((mt64 + rt) * nc + c) * 2, name="tidx1")
-        v_hi0 = let(H.V_vxor_VV(out_tiles.vload(tidx0, rg * 128), sign_80))
-        v_lo0 = out_tiles.vload(tidx0 + 1, rg * 128)
-        vp0 = let(H.W_vshuff_VVR(v_hi0, v_lo0, -1))
-        v_hi1 = let(H.V_vxor_VV(out_tiles.vload(tidx1, rg * 128), sign_80))
-        v_lo1 = out_tiles.vload(tidx1 + 1, rg * 128)
-        vp1 = let(H.W_vshuff_VVR(v_hi1, v_lo1, -1))
-        halves = ((H.V_lo_W(vp0), H.V_lo_W(vp1)), (H.V_hi_W(vp0), H.V_hi_W(vp1)))
-        for pair_idx, (h0, h1) in enumerate(halves):
-            p0_i32 = let(H.Ww_vunpack_Vh(h0))
-            p1_i32 = let(H.Ww_vunpack_Vh(h1))
-            subs = ((H.V_lo_W(p0_i32), H.V_lo_W(p1_i32)), (H.V_hi_W(p0_i32), H.V_hi_W(p1_i32)))
-            for sub, (v0_i32, v1_i32) in enumerate(subs):
-                q = 2 * pair_idx + sub
-                prod0 = H.Vqf32_vmpy_Vqf32Vqf32(
-                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v0_i32), da0_of(q)), v_dw0
-                )
-                prod1 = H.Vqf32_vmpy_Vqf32Vqf32(
-                    H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v1_i32), da1_of(q)), v_dw1
-                )
-                dst.vstore(
-                    row0 + q,
-                    c * F32_LANES,
-                    from_qf32(H.Vqf32_vadd_Vqf32Vqf32(prod0, prod1)),
-                )
-
-    def emit_mg_tile(rq, c, acc):
+    loop_ctx = entry.parallel(n_quads) if parallel else T.serial(n_quads)
+    with loop_ctx as rq:
+        IRBuilder.name("rq", rq)
         rt = let(rq // 16, name="rt")
         rg = let(rq % 16, name="rg")
         row0 = let(rq * 4, name="row0")
         r_blk = let((rq // 8) * F32_LANES, name="r_blk")
         byte_off = let((rq % 8) * 16, name="byte_off")
-        z = zero()
-        for q in range(4):
-            acc[q].vstore(0, z)
-        with T.serial(n_groups, unroll=False) as g:
-            IRBuilder.name("g", g)
-            da = load_da(g, r_blk, byte_off)
-            tidx = let(((g * mt64 + rt) * nc + c) * 2, name="tidx")
-            v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
-            v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
-            v_dw_qf = to_qf32(w_scales.vload(c * n_groups + g, 0))
-            vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
-            for pair_idx, half_i16 in enumerate((H.V_lo_W(vp_i16), H.V_hi_W(vp_i16))):
-                vp_i32 = let(H.Ww_vunpack_Vh(half_i16))
-                for sub, v_i32 in enumerate((H.V_lo_W(vp_i32), H.V_hi_W(vp_i32))):
-                    q = 2 * pair_idx + sub
-                    prod = H.Vqf32_vmpy_Vqf32Vqf32(
-                        H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v_i32), da[q]), v_dw_qf
-                    )
-                    nxt = from_qf32(H.Vqf32_vadd_Vqf32Vsf(prod, acc[q].vload(0)))
-                    acc[q].vstore(0, nxt)
-        for q in range(4):
-            dst.vstore(row0 + q, c * F32_LANES, acc[q].vload(0))
+        sign_80 = H.Vb_vsplat_R(0x80)
 
-    if n_groups <= 2:
+        def load_da(g):
+            v_sc = let(act_scales.vload(g, r_blk))
+            return [let(H.R_vextract_VR(v_sc, byte_off + 4 * q)) for q in range(4)]
 
-        def run_col_parallel():
-            with entry.parallel(nc) as c:
+        if n_groups == 1:
+            da0 = load_da(0)
+            with T.serial(nc) as c:
                 IRBuilder.name("c", c)
-                if n_groups == 1:
-                    v_dw_qf = to_qf32(w_scales.vload(c, 0))
-                    with T.serial(n_quads, unroll=False) as rq:
-                        IRBuilder.name("rq", rq)
-                        rt = let(rq // 16, name="rt")
-                        rg = let(rq % 16, name="rg")
-                        row0 = let(rq * 4, name="row0")
-                        r_blk = let((rq // 8) * F32_LANES, name="r_blk")
-                        byte_off = let((rq % 8) * 16, name="byte_off")
-                        v_sc0 = let(act_scales.vload(0, r_blk))
-                        emit_g1_tile(
-                            rt,
-                            rg,
-                            row0,
-                            c,
-                            v_dw_qf,
-                            lambda q: let(H.R_vextract_VR(v_sc0, byte_off + 4 * q)),
+                tidx = let((rt * nc + c) * 2, name="tidx")
+                v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
+                v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
+                v_dw_qf = to_qf32(w_scales.vload(c, 0))
+                vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
+                for pair_idx, half_i16 in enumerate((H.V_lo_W(vp_i16), H.V_hi_W(vp_i16))):
+                    vp_i32 = let(H.Ww_vunpack_Vh(half_i16))
+                    for sub, v_i32 in enumerate((H.V_lo_W(vp_i32), H.V_hi_W(vp_i32))):
+                        q = 2 * pair_idx + sub
+                        prod = H.Vqf32_vmpy_Vqf32Vqf32(
+                            H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v_i32), da0[q]), v_dw_qf
                         )
-                else:
-                    v_dw0 = to_qf32(w_scales.vload(c * 2, 0))
-                    v_dw1 = to_qf32(w_scales.vload(c * 2 + 1, 0))
-                    with T.serial(n_quads, unroll=False) as rq:
-                        IRBuilder.name("rq", rq)
-                        rt = let(rq // 16, name="rt")
-                        rg = let(rq % 16, name="rg")
-                        row0 = let(rq * 4, name="row0")
-                        r_blk = let((rq // 8) * F32_LANES, name="r_blk")
-                        byte_off = let((rq % 8) * 16, name="byte_off")
-                        v_sc0 = let(act_scales.vload(0, r_blk))
-                        v_sc1 = let(act_scales.vload(1, r_blk))
-                        emit_g2_tile(
-                            rt,
-                            rg,
-                            row0,
-                            c,
-                            v_dw0,
-                            v_dw1,
-                            lambda q: let(H.R_vextract_VR(v_sc0, byte_off + 4 * q)),
-                            lambda q: let(H.R_vextract_VR(v_sc1, byte_off + 4 * q)),
+                        dst.vstore(row0 + q, c * F32_LANES, from_qf32(prod))
+        elif n_groups == 2:
+            da0 = load_da(0)
+            da1 = load_da(1)
+            with T.serial(nc) as c:
+                IRBuilder.name("c", c)
+                tidx0 = let((rt * nc + c) * 2, name="tidx0")
+                tidx1 = let(((mt64 + rt) * nc + c) * 2, name="tidx1")
+                v_hi0 = let(H.V_vxor_VV(out_tiles.vload(tidx0, rg * 128), sign_80))
+                v_lo0 = out_tiles.vload(tidx0 + 1, rg * 128)
+                v_dw0 = to_qf32(w_scales.vload(c * 2, 0))
+                vp0 = let(H.W_vshuff_VVR(v_hi0, v_lo0, -1))
+                v_hi1 = let(H.V_vxor_VV(out_tiles.vload(tidx1, rg * 128), sign_80))
+                v_lo1 = out_tiles.vload(tidx1 + 1, rg * 128)
+                v_dw1 = to_qf32(w_scales.vload(c * 2 + 1, 0))
+                vp1 = let(H.W_vshuff_VVR(v_hi1, v_lo1, -1))
+                halves = ((H.V_lo_W(vp0), H.V_lo_W(vp1)), (H.V_hi_W(vp0), H.V_hi_W(vp1)))
+                for pair_idx, (h0, h1) in enumerate(halves):
+                    p0_i32 = let(H.Ww_vunpack_Vh(h0))
+                    p1_i32 = let(H.Ww_vunpack_Vh(h1))
+                    subs = (
+                        (H.V_lo_W(p0_i32), H.V_lo_W(p1_i32)),
+                        (H.V_hi_W(p0_i32), H.V_hi_W(p1_i32)),
+                    )
+                    for sub, (v0_i32, v1_i32) in enumerate(subs):
+                        q = 2 * pair_idx + sub
+                        prod0 = H.Vqf32_vmpy_Vqf32Vqf32(
+                            H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v0_i32), da0[q]), v_dw0
                         )
-
-        def run_row_parallel():
-            loop_ctx = entry.parallel(n_quads) if parallel else T.serial(n_quads)
-            with loop_ctx as rq:
-                IRBuilder.name("rq", rq)
-                rt = let(rq // 16, name="rt")
-                rg = let(rq % 16, name="rg")
-                row0 = let(rq * 4, name="row0")
-                r_blk = let((rq // 8) * F32_LANES, name="r_blk")
-                byte_off = let((rq % 8) * 16, name="byte_off")
-                if n_groups == 1:
-                    da0 = load_da(0, r_blk, byte_off)
-                    with T.serial(nc) as c:
-                        IRBuilder.name("c", c)
-                        v_dw_qf = to_qf32(w_scales.vload(c, 0))
-                        emit_g1_tile(rt, rg, row0, c, v_dw_qf, lambda q: da0[q])
-                else:
-                    da0 = load_da(0, r_blk, byte_off)
-                    da1 = load_da(1, r_blk, byte_off)
-                    with T.serial(nc) as c:
-                        IRBuilder.name("c", c)
-                        v_dw0 = to_qf32(w_scales.vload(c * 2, 0))
-                        v_dw1 = to_qf32(w_scales.vload(c * 2 + 1, 0))
-                        emit_g2_tile(
-                            rt, rg, row0, c, v_dw0, v_dw1, lambda q: da0[q], lambda q: da1[q]
+                        prod1 = H.Vqf32_vmpy_Vqf32Vqf32(
+                            H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v1_i32), da1[q]), v_dw1
                         )
-
-        if parallel and nw > 1:
-            if isinstance(nc, int):
-                if nc >= nw and nc % nw == 0:
-                    run_col_parallel()
-                else:
-                    run_row_parallel()
-            else:
-                with T.if_(And(nc >= nw, (nc % nw) == 0)):
-                    with T.then_():
-                        run_col_parallel()
-                    with T.else_():
-                        run_row_parallel()
+                        dst.vstore(
+                            row0 + q,
+                            c * F32_LANES,
+                            from_qf32(H.Vqf32_vadd_Vqf32Vqf32(prod0, prod1)),
+                        )
         else:
-            run_row_parallel()
-    else:
-        acc = [local((32,), "float32", name=f"yacc{q}") for q in range(4)]
-        if parallel and nw > 1 and not (isinstance(nc, int) and nc == 1):
-            with entry.parallel(n_quads * nc) as u:
-                IRBuilder.name("u", u)
-                rq = let(u // nc, name="rq")
-                c = let(u % nc, name="c")
-                emit_mg_tile(rq, c, acc)
-        else:
-            loop_ctx = entry.parallel(n_quads) if parallel else T.serial(n_quads)
-            with loop_ctx as rq:
-                IRBuilder.name("rq", rq)
-                with T.serial(nc) as c:
-                    IRBuilder.name("c", c)
-                    emit_mg_tile(rq, c, acc)
+            acc = [local((32,), "int32", name=f"yacc{q}") for q in range(4)]
+            stage_da = n_groups <= 16
+            if stage_da:
+                da_l1 = local((n_groups, F32_LANES), "int32", name="da_l1")
+                lane0 = let((rq % 8) * 4, name="lane0")
+                with T.serial(n_groups) as g:
+                    da_l1.vstore(g, 0, act_scales.vload(g, r_blk))
+            with T.serial(nc) as c:
+                IRBuilder.name("c", c)
+                z = zero()
+                for q in range(4):
+                    acc[q].vstore(0, z)
+                with T.serial(n_groups, unroll=False) as g:
+                    IRBuilder.name("g", g)
+                    da = [da_l1.load(g, lane0 + q) for q in range(4)] if stage_da else load_da(g)
+                    tidx = let(((g * mt64 + rt) * nc + c) * 2, name="tidx")
+                    v_hi_s8 = let(H.V_vxor_VV(out_tiles.vload(tidx, rg * 128), sign_80))
+                    v_lo_u8 = out_tiles.vload(tidx + 1, rg * 128)
+                    v_dw_qf = to_qf32(w_scales.vload(c * n_groups + g, 0))
+                    vp_i16 = let(H.W_vshuff_VVR(v_hi_s8, v_lo_u8, -1))
+                    for pair_idx, half_i16 in enumerate((H.V_lo_W(vp_i16), H.V_hi_W(vp_i16))):
+                        vp_i32 = let(H.Ww_vunpack_Vh(half_i16))
+                        for sub, v_i32 in enumerate((H.V_lo_W(vp_i32), H.V_hi_W(vp_i32))):
+                            q = 2 * pair_idx + sub
+                            prod = H.Vqf32_vmpy_Vqf32Vqf32(
+                                H.Vqf32_vmpy_VsfRsf(H.Vsf_equals_Vw(v_i32), da[q]), v_dw_qf
+                            )
+                            acc[q].vstore(0, H.Vqf32_vadd_Vqf32Vqf32(acc[q].vload(0), prod))
+                for q in range(4):
+                    dst.vstore(row0 + q, c * F32_LANES, from_qf32(acc[q].vload(0)))
 
 
 # ---------------------------------------------------------------------------

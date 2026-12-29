@@ -162,12 +162,12 @@ def test_emit_c_w8a8_matmul(weights):
     assert "#pragma clang loop pipeline(disable) unroll(disable)\n" in c_src
     # pipeline(disable) must immediately precede `for (` without interleave/vectorize pragmas.
     assert re.search(r"#pragma clang loop pipeline\(disable\) unroll\(disable\)\n\s*for \(", c_src)
-    # Multi-group W8A8 (n_groups=3) disables unrolling on the group loop and accumulates in f32.
+    # Multi-group W8A8 (n_groups=3) disables unrolling, stages scales in L1D, and sums in qf32.
     multi = matmul.make_w8a8_kernel(None, 128, 4160, weights=weights, nc=2, m_block=64, workers=6)
     multi_c = codegen_c.emit_c({f"mm_w8a8_mg_{weights}": multi})
     assert "#pragma clang loop unroll(disable)" in multi_c
-    assert "Q6_Vqf32_vadd_Vqf32Vsf(" in multi_c
-    assert "Q6_Vqf32_vadd_Vqf32Vqf32(" not in multi_c
+    assert "da_l1" in multi_c
+    assert "Q6_Vqf32_vadd_Vqf32Vqf32(" in multi_c
     # Split-superblock rescale + reused w_i8 activation staging (no separate x VTCM buffer).
     split_k = matmul.make_w8a8_kernel(None, 96, 2048, weights=weights, nc=3, m_block=64, workers=6)
     split_c = codegen_c.emit_c({f"mm_w8a8_split_{weights}": split_k})

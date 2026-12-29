@@ -3001,7 +3001,7 @@ def test_shared_stream_per_load_early_release(n_tasks):
 @pytest.mark.parametrize("depth", [2, 3])
 def test_shared_stream_per_load_early_release_with_stores(n_tasks, depth):
     # Two-stage shared stream: load X is released after stage 0 (needs only `depth` slots)
-    # and store Y also uses `depth` slots (no dummy prologue stores; popped before stage 0).
+    # and store Y also uses `depth` slots (no dummy prologue stores; popped before stage 1).
     @hxl.kernel()
     def k(
         X: hxl.Tensor((2 * n_tasks, 32), F32),

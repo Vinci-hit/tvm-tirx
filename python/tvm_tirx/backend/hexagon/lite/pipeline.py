@@ -226,8 +226,8 @@ def stream(
         ``release``, requiring only ``depth + release`` slots (default
         ``depth=2``) instead of ``len(stages) + 1``.  When combined with
         ``stores``, every load must have ``release == 0``, and each store buffer
-        needs ``depth`` slots (stores are popped at stage 0 before the barrier
-        to free slots for the last stage of the same iteration).
+        needs ``depth`` slots (stores are popped before the last stage's barrier
+        so stage 0 never stalls waiting for a prior store behind the load).
     stores : [(slots, dst)]
         ``dst(t)`` returns the DDR rows that ``slots[t % depth]`` goes to.
     compute : (t, ins, outs) -> None, or hxl.stage(...)
@@ -396,7 +396,7 @@ def stream(
                 if k == 0 or stages[k].before is not None:
                     _guarded(active, before)
                 has_store_pops = not (isinstance(n, int) and n <= fill_depth)
-                if k == 0 and early_release and stores and has_store_pops:
+                if k == last and early_release and stores and has_store_pops:
                     store_pop_cond = _between(i, n_stages + fill_depth - 1, n + n_stages - 1)
 
                     def before_stores():
