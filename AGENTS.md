@@ -237,7 +237,7 @@ Before making changes under `python/tvm_tirx/backend/hexagon/`, `src/backend/hex
    HVX streaming library, Inline HMX IR, Gated RMS LUT, HMX drop-in `W_DEQ`/`O_PROC`, VTCM
    online `H64`/`H128` rotation, fused SSM Conv+SiLU+Norm, flat `Q5_0 GET_ROWS`) to clone/adapt directly.
 3. `python/tvm_tirx/backend/hexagon/knowledge/POSTMORTEMS.md` — living registry of distilled
-   Hexagon failure experiences & anti-patterns (`PM-001`..`PM-021`).
+   Hexagon failure experiences & anti-patterns (`PM-001`..`PM-022`).
 4. `python/tvm_tirx/backend/hexagon/STRATEGY.md` and `lite/README.md` — backend roadmap and
    `hxl` instruction-level DSL reference.
 

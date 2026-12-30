@@ -138,6 +138,7 @@ All verified cleanly in the host harness (exact numerics + race check + `0xFF` p
   - **Dense**: F32 **`837.500 -> 203.333 us` (`4.119x`)**; F16 **`244.042 -> 170.528 us` (`1.431x`)**.
   - **Strided**: F32 **`831.639 -> 210.278 us` (`3.955x`)**; F16 **`251.361 -> 186.306 us` (`1.349x`)**.
   - **Accuracy**: F32 `maxAbs = 5.795e-6`, `maxRel = 3.319e-7`; F16 worst `1 ULP` vs direct FP64-to-binary16 RNE and **`3,009,364 / 3,009,364` subnormals preserved** (vs stock F16 `4,911 ULP` and `1,273 / 2,992` subnormals on round 1 — stock F16 is not a same-accuracy baseline). Release-host single-op F32 drop-in check: `821.625 -> 189.000 us` (`4.347x`, single-op).
+  - **Full-model 12-prompt Prefill** (`op1_only` merged into stock v79, 3 quantization tiers, zero CPU splits, `106,530` identical Decode signatures): confirmed **`4.415–4.434x`** (`M1` F32) and **`1.482–1.499x`** (`M2` F16) gated RMS speedups with zero collateral slowdown, allowing pure-F32 `M1` to beat stock F16 `M2` across all 3 rounds (`-670..-688 ms` vs. stock `M1`; see `PM-022`).
 - **Disassembly & VTCM Profile**:
   - F32 / F16 main loops: `360 / 344` packets per 8 rows (`L/S = 9/3`, `12/0`), tail `80 / 78` packets/row (`L/S = 3/0`, `5/0`), frames `7,168 / 6,656 B`, zero calls in hot loops (replaces per-row SiLU math with LUT gather).
   - Incremental VTCM: **`286,720 B`** (`262,144 B` shared 65,536-entry full binary16 SiLU LUT + `6 x 8-slot` private gather scratch `24,576 B`, plus `<= 127 B` alignment), zero new cross-worker barriers.
@@ -202,7 +203,7 @@ All verified cleanly in the host harness (exact numerics + race check + `0xFF` p
   1. **Balanced `qf32` 4-tap tree + 8-slot dual-sign SiLU LUT**: Accumulate 4 taps via `Wqf32_vmpy_VhfVhf` + balanced `qf32` tree + `Vhf_equals_Wqf32` (no FMA) with 3 fixed-index history vectors; build a dual-sign SiLU LUT matching stock exp/reciprocal math and issue 8 independent gather slots per main iteration.
   2. **Bit-exact QFloat pair tie rounding**: Clone the raw QFloat via `hi.let(V_equals_V(q))` before `W_vcombine_VV -> Vhf_equals_Wqf32 -> Vh_vdeal_Vh` (see `PM-020`), and outline the main epilogue with `hxl.serial(..., pipeline=False, unroll=False, outline=True)`.
   3. **Balanced head rotation & explicit tail re-DMA**: Rotate `3/3/3/3/2/2` head shards per section so every worker processes 8 heads total; always re-DMA the final 3 active rows of `X` and `scatter_release` before writing `StateOut` so `m < 4` tails never depend on pipelined tail registers.
-- **Scope & Non-Claims**: Weighted `718.600 -> 485.032 ms` (`-32.50%`) across 1,224 archived calls is an isolated-op extrapolation (`m=301` weight 0), not a full-model measurement; active-row `L2FETCH` was enabled in release without an isolated on/off A/B.
+- **Scope & Non-Claims**: Weighted `718.600 -> 485.032 ms` (`-32.50%`) across 1,224 archived calls is an isolated-op extrapolation (`m=301` weight 0), not a full-model measurement; active-row `L2FETCH` was enabled in release without an isolated on/off A/B. Full-model integration (`PM-022`) confirmed `1,224/1,224` in-place hits with zero fallback, yet `m=512` ran `639.2–640.8 us` vs. stock `632.6–633.2 us` under cold-DDR/SLC thrashing (same ELF ran `456–481 us` isolated); do not assume isolated `-32.5%` transfers without full-model verification.
 
 ---
 

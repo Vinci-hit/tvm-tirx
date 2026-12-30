@@ -198,6 +198,9 @@ Every rule below comes directly from SM8750 silicon measurements and disassembly
 10. **Bandwidth roofline, `L2FETCH`, and fusion discipline (`PM-017`, `PM-018`, `PM-019`, `PM-021`)**
     - *Pitfall*: Lower bpw (2.5-bpw VQ) can invert Decode GEMV into HVX unpack-compute bound (`-7.7%` vs `stock IQ4_NL` at `63.95 GiB/s`); large `L2FETCH` hints can ~2x regress double-buffered UDMA Decode; blindly fusing large ops into an HMX/HVX scheduler (`GDN + Gated RMS`) can regress `+46.4%`; synthetic benchmarks miss existing production downstream fusions.
     - *Rule*: Pair same-source host/skel builds first, verify actual production graph topology & fused signatures before optimizing, default to `L2FETCH` off unless proven by on/off SM8750 A/B, and compare decoupled fast kernels against fused prototypes on full-op silicon timings.
+11. **Validate production graph dtypes, cold-DDR full-model transfer, and minimal-set merging (`PM-022`)**
+    - *Pitfall*: Host lowering can route ops to unbenchmarked output-dtype branches (e.g., F16 SwiGLU regressing `+40%` / `+568..+572 ms` despite `87/87` bit-exactness); warm-cache isolated wins (`B3b` `456–481 us`) can hit a cold-DDR/SLC floor in full-model Prefill (`639.2–640.8 us` vs. stock `632.6–633.2 us`); multi-op DSO bundles can induce `+100 ms` collateral slowdown on untouched ops.
+    - *Rule*: Audit actual lowered full-model dtypes and in-place aliasing (`state_in == state_out`) before authoring or merging, benchmark every newly added dtype branch against same-dtype stock, merge kernels incrementally (minimal verified set), and require full-model interleaved non-profile wall-clock timing plus full per-op profile accounting (including untouched ops) before replacing stock.
 
 ---
 
