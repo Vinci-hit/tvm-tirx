@@ -94,6 +94,10 @@ working on `backend/hexagon` MUST follow these rules.
      - **Inline HMX IR** (`hxl.hmx_task` + `hxl.hmx.*` + generic `tirx_hexagon_hmx_push_fn`):
        breaks the black-box HMX C shim so arbitrary HMX kernels and fusions are authored in TIRx,
        checked by the host harness, and lowered to `-mhmx` inline assembly by `codegen_c.py`.
+       Verified bit-exact on SM8750 silicon at `eb5aa9c36` (`10/10` pass): measured pure-VTCM HMX
+       peaks of **`63.514 TOPS` (INT8)** and **`16.048 TFLOPS` (FP16)**, and static pre-quantized
+       W8A8 matmul reaching **`55.77 TOPS` (`87.80%` peak) + `63.32 GB/s` DDR** on
+       `512×14336×4096`.
      - **Arbitrary-op & low-level control primitives**: multi-view VTCM arena aliasing
        (`hxl.vtcm_arena` / `VBuf.view_as` with alias-safe `__restrict__` and harness race checks),
        irregular 1D/2D DMA (`hxl.dma_1d`, `hxl.dma_2d`), `hxl.vscatter`/`scatter_release`/`l2fetch`,

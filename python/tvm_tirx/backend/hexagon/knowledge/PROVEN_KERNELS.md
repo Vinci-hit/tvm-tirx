@@ -40,6 +40,7 @@
 | Online block Hadamard rotation (`H64`/`H128`) fused into activation quantization | **Blueprint 8 (In-Place VTCM `H64`/`H128` Rotation in `A_QUANT`)** | Interleaved `[0,32,1,33,...]` FP16 pair layout + `W_vshuff_VVR` fused butterfly, fold `1/sqrt(b)` into scale, clamp + non-interleaving `Vb_vpacke_VhVh`, zero extra DMA/VTCM |
 | Causal depthwise temporal conv + SiLU + per-head Q/K RMSNorm (SSM/GDN prefill) | **Blueprint 9 (Fused 4-Tap SSM Conv + SiLU + Per-Head Q/K Norm)** | Balanced `qf32` 4-tap tree (no FMA), dual-sign SiLU LUT with 8 independent gather slots, 64-token `view_as` double-buffered arena, tail re-DMA for exact `StateOut` |
 | Flat packed quantized embedding gather (`Q5_0 GET_ROWS`, residency reduction) | **Blueprint 10 (Flat `Q5_0 GET_ROWS` on HTP0)** | `vdelta` `qh` broadcast + dual-page `vlut16`/`vlut16or` exact half `q-16`, direct `Wsf_vmpy_VhfVhf` to F32, +128 B raw tail guard |
+| Offline static pre-quantized W8A8 matmul (`u8 x s8 -> u8`) / pure-VTCM HMX peak microbenchmarks (vision/drone/ViT) | **Blueprint 11 (Static W8A8 HMX & Pure-VTCM Peaks)** | Pure inline HMX IR (`hxl.hmx_task` + `dot_w8a8_64c` + single-byte `cvt_store_u8` via banks 0/2, `retain_acc=0`), 1-worker double-buffered `hxl.stream`, zero HVX overhead |
 
 ---
 
@@ -126,7 +127,7 @@ All verified cleanly in the host harness (exact numerics + race check + `0xFF` p
 - **Reference implementations**:
   - [../../../../tests/python/backend/hexagon/codegen/test_inline_hmx.py](../../../../tests/python/backend/hexagon/codegen/test_inline_hmx.py): FP16 matmul, fused in-place `O = D @ O + A @ W`, and paired 64-col + odd 32-col W8A8 int8 matmul authored purely with `with hxl.hmx_task():` + `hxl.hmx.*` (zero C shim changes, full harness race+numeric verification, `-mhmx` C codegen).
   - [../../../../tests/python/backend/hexagon/codegen/test_agent_primitives.py](../../../../tests/python/backend/hexagon/codegen/test_agent_primitives.py): Multi-view `hxl.vtcm_arena` + `view_as` (alias-safe `__restrict__` + cross-view race checks), `hxl.dma_1d` / `hxl.dma_2d`, `hxl.vscatter` + `hxl.scatter_release`, `hxl.l2fetch`, `hxl.serial(..., unroll=, pipeline=, outline=)`, `hxl.outlined()`, and opt-in `allow_extern=True` (`hxl.extern`, `hxl.inline_asm`, `hxl.inline_asm_expr`).
-- **Status**: Verified on host harness + Qualcomm SDK Clang 21.0.04 v79 (`b09ad098b`: Runtime shim 20/20, Inline HMX 5/5, Agent primitives 5/5, HVX checker & `inspect_asm` 5/5, C codegen 13/13; `inspect_asm` CLI confirmed `0 B` stack frames and `17 / 13 / 42` decoded HMX ops across `inline_fp16` / `inline_fused` / `inline_w8a8`). Once a new fused operator (e.g. `MUL_MAT + SiLU/SwiGLU`) is benchmarked on SM8750, promote it to its own numbered Blueprint above.
+- **Status**: **SM8750 silicon-verified** (`eb5aa9c36`: `10/10` correctness pass across pure-VTCM INT8/FP16 HMX peak benchmarks and 6 static W8A8 matmul shapes; see **Blueprint 11** below), plus host harness + Qualcomm SDK Clang 21.0.04 v79 gates (`b09ad098b`: Runtime shim 20/20, Inline HMX 5/5, Agent primitives 5/5, HVX checker & `inspect_asm` 5/5, C codegen 13/13; `inspect_asm` CLI confirmed `0 B` stack frames and `17 / 13 / 42` decoded HMX ops across `inline_fp16` / `inline_fused` / `inline_w8a8`).
 
 ---
 
@@ -220,3 +221,26 @@ All verified cleanly in the host harness (exact numerics + race check + `0xFF` p
   1. **Dual-page `vlut16`/`vlut16or` + direct F32 product**: Unpack nibbles with `vror` + mask/shift + `vmux`/`vlalign`, broadcast `qh` via `vdelta`, attach bit 5 via mask/`vandor`, decode exact half `q-16` with `vlut16` + `vlut16or`, and compute `Wsf_vmpy_VhfVhf` directly to F32 (never round an intermediate FP16 product).
   2. **Clean streaming & guards**: Split output rows across 6 workers (`hi.split`), stream full rows via `hxl.stream` (`pipeline=False, unroll=False`, no explicit `L2FETCH`), and validate ID bounds (`m <= 512`, `cols <= 8192`) in the caller.
 - **Scope & Non-Claims**: Payload reduction (`-181.88 MiB`) is weight table size, not measured process RSS; tied `MATMUL` requiring repacked weights cannot share the flat table directly.
+
+---
+
+## Blueprint 11 — Static Pre-Quantized W8A8 HMX MatMul & Pure-VTCM HMX Peak Benchmarks (`eb5aa9c36`)
+
+- **Source**: [../kernels/static_w8a8.py](../kernels/static_w8a8.py) + [../../../../tests/python/backend/hexagon/codegen/test_static_w8a8.py](../../../../tests/python/backend/hexagon/codegen/test_static_w8a8.py)
+- **Verified commit**: `eb5aa9c36` (SM8750, HTP0, `workers=1`, `backend="c"`, pure Inline HMX IR `hxl.hmx_task` + `tirx_hexagon_hmx_push_fn`)
+- **Verified SM8750 Silicon HMX Ceilings (pure-VTCM delta `r64 - r1` / `r32 - r1`, 3-round medians, DSP qtimer)**:
+  - **INT8 W8A8 HMX Peak**: **`63.514 TOPS`** (`512x512x2048`, 63 delta reps = `67.6457 GOPS`, DSP delta `1.065050 ms`, Host delta `1.065688 ms`; `0 / 262,144` byte mismatches vs CPU `int64` reference, `r1 == r64` bit-exact).
+  - **FP16 HMX Peak**: **`16.048 TFLOPS`** (`512x512x1024`, 31 delta reps = `16.6430 GFLOP`, DSP delta `1.037100 ms`, Host delta `1.037284 ms`; CPU/HTP NaN/Inf `0/0`, `max_abs = 0.01453`, `rel_L2 = 2.09e-4`, `r1 == r32` bit-exact across `524,288 B`).
+  - Ratio `63.514 / 16.048 = 3.958x` matches the architectural `4.0x` INT8 vs FP16 MAC ratio.
+- **Verified SM8750 Static Pre-Quantized W8A8 MatMul (`u8 x s8 -> u8`, 3-round medians, `0` byte mismatches across all `13,369,344` elements incl. `0`/`255` saturation)**:
+  - `512x14336x4096` (`m_block=512, nc=16`, `6.51 MiB`): DSP **`1.078 ms`** / Host `1.086 ms` -> **`55.77 TOPS` (`87.80%` INT8 peak)** + **`63.32 GB/s`** DDR (simultaneously saturating both HMX compute and LPDDR5X bandwidth ceilings).
+  - `512x4096x4096` (`m_block=512, nc=16`, `6.51 MiB`): DSP **`0.350 ms`** / Host `0.358 ms` -> **`49.08 TOPS` (`77.27%` INT8 peak)** + **`60.00 GB/s`** DDR.
+  - `512x4096x14336` (`m_block=256, blocks=2, nc=4`, `7.06 MiB`): DSP **`2.141 ms`** / Host `2.149 ms` -> **`28.09 TOPS` (`44.22%` peak)** + **`59.29 GB/s`** DDR (DDR-bandwidth bound on 2 weight passes; 14 chained 32-tile `dot_w8a8_64c` packets accumulate `K=14336` cleanly in int32 without overflow).
+  - `128x4096x4096` (`m_block=128, nc=16`, `4.63 MiB`): DSP **`0.284 ms`** / Host `0.292 ms` -> **`15.14 TOPS` (`23.84%` peak)** + **`62.95 GB/s`** DDR (DDR-bandwidth bound).
+  - `512x2048x2048` (`m_block=512, nc=8`, `2.25 MiB`): DSP **`0.123 ms`** / Host `0.133 ms` -> **`35.00 TOPS` (`55.11%` peak)** + **`51.41 GB/s`** DDR.
+  - `256x1024x1024` (`m_block=256, nc=4`, `0.56 MiB`): DSP **`0.044 ms`** / Host `0.054 ms` -> **`12.15 TOPS` (`19.12%` peak)** + **`35.77 GB/s`** DDR.
+- **Disassembly & Key Architectural Recipes**:
+  - All 10 FFI entries (`48 B` frame) and HMX helpers (`0–48 B` frame) have **`0/0` vector stack spills** and `28–74` decoded HMX ops.
+  - **Single-byte static `cvt_store_u8`**: Preload bias banks `0` (primary cols `0..31`) and `2` (secondary cols `32..63`), then issue `cvt_ctrl(0, sat_mode=0, retain_acc=0)` followed by `cvt_ctrl(2, sat_mode=0, retain_acc=0)` — hardware shifts, adds per-channel `int32` bias, saturates to `[0, 255]`, and writes directly to VTCM with zero HVX epilogue.
+  - **Bubble-free 1-worker `depth=2` HMX stream**: `hxl.stream(..., stages=[push_hmx, pop_hmx], depth=2)` queues HMX job `t+1` before popping job `t`, completely overlapping DDR weight loads and output stores with continuous HMX execution and zero cross-worker barriers.
+- **Scope & Non-Claims**: Static `u8 x s8 -> u8` assumes offline-quantized/packed HMX tiles and per-channel `(shift, bias)` banks (as in vision/drone static quantization); comparisons against dynamic `llama.cpp` `Q8_0`/`Q4_0` Prefill (`1.91x` on `512x4096x4096`, `1.66x` on `512x14336x4096`) quantify the dynamic-quantization format tax rather than equal-work kernel speedups.
