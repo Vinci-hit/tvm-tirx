@@ -189,6 +189,15 @@ Every rule below comes directly from SM8750 silicon measurements and disassembly
    - *Rule*: Always carve reused scratchpads via `buf.view_as(...)` rather than ad-hoc casts. `codegen_c.py` tracks `alias_root` and automatically drops `__restrict__` whenever two views of the same pool enter the same function (preventing C11 strict-aliasing UB while keeping `__restrict__` on all disjoint buffers), and `harness` catches cross-view races on the shared `Allocation`.
 7. **Harness & host testing discipline**
    - *Rule*: Every non-escape-hatch kernel must pass `kernel.check(...)` with verdict `clean` (including the automatic `0x00`/`0xFF` uninitialized-byte check). For kernels using `hxl.extern` / `hxl.inline_asm*`, isolate the pure-TIRx scheduling/DMA logic so it can be race-checked, and verify the full compiled `.o` with `hexagon-clang -Wall -Wextra` + `inspect_asm` + device reference check.
+8. **Measure latency vs. spill removal, and always `scatter_release` after `vgather` (`PM-016`)**
+   - *Pitfall*: Chasing `0/0` vector stack spills by shrinking batch size or replacing stack reloads with `R_vextract -> V_vsplat` or duplicated `DW` decoding can regress SM8750 latency by 10–40%; omitting `scatter_release` after a same-thread `vgather` load causes `scatter_unreleased`.
+   - *Rule*: Keep batched reductions/LUT gathers (e.g., 8-row Gated RMS, 2-pass worker-private `Y` SwiGLU), always issue `scatter_release` before reusing/returning gather slots, and always pair disassembly audits with same-workload SM8750 timing.
+9. **Subnormal-preserving FP32→FP16 narrowing & QFloat pair tie-rounding (`PM-019`, `PM-020`)**
+   - *Pitfall*: Scaled `qf16` epilogues silently wipe IEEE binary16 subnormals (`28.8%` loss at fractional scales, triggering large end-to-end LLM KL cliffs); reusing the same LLVM QFloat operand across both halves of a pair narrow drops half-specific tie rounding.
+   - *Rule*: Widen half via `* 1.0h` → `qf32` → `sf` before scaling; use either late `Vqf32_vmpy_VsfVsf → W_vcombine_VV → Vhf_equals_Wqf32 → Vh_vdeal_Vh` (cloning identical QFloat inputs via `hi.let(V_equals_V(q))`) or the verified integer RNE formula in `PM-019`, and test fractional scales + `m < 4` short tails (re-DMA trailing rows for exact SSM `StateOut`).
+10. **Bandwidth roofline, `L2FETCH`, and fusion discipline (`PM-017`, `PM-018`, `PM-019`, `PM-021`)**
+    - *Pitfall*: Lower bpw (2.5-bpw VQ) can invert Decode GEMV into HVX unpack-compute bound (`-7.7%` vs `stock IQ4_NL` at `63.95 GiB/s`); large `L2FETCH` hints can ~2x regress double-buffered UDMA Decode; blindly fusing large ops into an HMX/HVX scheduler (`GDN + Gated RMS`) can regress `+46.4%`; synthetic benchmarks miss existing production downstream fusions.
+    - *Rule*: Pair same-source host/skel builds first, verify actual production graph topology & fused signatures before optimizing, default to `L2FETCH` off unless proven by on/off SM8750 A/B, and compare decoupled fast kernels against fused prototypes on full-op silicon timings.
 
 ---
 

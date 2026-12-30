@@ -35,6 +35,11 @@
 | Memory-bound Decode / GEMV / narrow batch (`m <= 4`) / quantized projection | **Blueprint 3 (`MUL_MAT` HVX Decode)** | 1 shared pre-splat (`V_vdelta_VV`) + 1 barrier, then 6-worker 0-barrier private DMA rings, scalarized IEEE f32 locals, `vrmpyacc` / `Wsf_vmpyacc_WsfVhfVhf` |
 | Elementwise / RMSNorm / LayerNorm / Softmax / RoPE / FWHT / Transpose / Gather-Scatter | **Blueprint 4 (HVX Streaming & Data-Movement Library)** | Private-ring `hxl.stream` + `hi.row_blocks` + `hi.row_map` / `hi.row_reduce` / `vgather` / `vscatter` |
 | Custom HMX fusion or irregular/ragged/MoE/Paged-KV ops | **Blueprint 5 (Inline HMX IR & Agent Primitives)** | `hxl.hmx_task` + `hxl.hmx.*`, `hxl.vtcm_arena` + `view_as`, `hxl.dma_1d` / `dma_2d`, opt-in `hxl.extern` / `inline_asm*` |
+| Narrow-row Gated RMSNorm (`RMS_NORM_MUL_GLU`, F32 input + F16 gate, F32/F16 out) | **Blueprint 6 (Batched F32 Gated RMS + Full-Half LUT)** | 8-row batching, 4-row shared vectorized `rsqrt`, 256 KiB full binary16 bit-pattern SiLU LUT (`Wuw_vunpack_Vuh` + `vgather` + `scatter_release`), late FP16 narrowing |
+| Drop-in HMX W8A8 `W_DEQ` / `O_PROC` (`IQ4_NL`, `Q5_0`, `Q8_0`; SwiGLU / down+ADD / QKVZ) | **Blueprint 7 (HMX W8A8 Drop-In `W_DEQ` & 2-Pass VTCM `O_PROC`)** | `Vb_vlut32_VbVbR_nomatch` doubled 16-entry LUT, `Q5_0` 0-spill high-bit merge, 2-pass worker-private `Y` reuse for SwiGLU (eliminates helper calls & indirect store) |
+| Online block Hadamard rotation (`H64`/`H128`) fused into activation quantization | **Blueprint 8 (In-Place VTCM `H64`/`H128` Rotation in `A_QUANT`)** | Interleaved `[0,32,1,33,...]` FP16 pair layout + `W_vshuff_VVR` fused butterfly, fold `1/sqrt(b)` into scale, clamp + non-interleaving `Vb_vpacke_VhVh`, zero extra DMA/VTCM |
+| Causal depthwise temporal conv + SiLU + per-head Q/K RMSNorm (SSM/GDN prefill) | **Blueprint 9 (Fused 4-Tap SSM Conv + SiLU + Per-Head Q/K Norm)** | Balanced `qf32` 4-tap tree (no FMA), dual-sign SiLU LUT with 8 independent gather slots, 64-token `view_as` double-buffered arena, tail re-DMA for exact `StateOut` |
+| Flat packed quantized embedding gather (`Q5_0 GET_ROWS`, residency reduction) | **Blueprint 10 (Flat `Q5_0 GET_ROWS` on HTP0)** | `vdelta` `qh` broadcast + dual-page `vlut16`/`vlut16or` exact half `q-16`, direct `Wsf_vmpy_VhfVhf` to F32, +128 B raw tail guard |
 
 ---
 
@@ -122,3 +127,95 @@ All verified cleanly in the host harness (exact numerics + race check + `0xFF` p
   - [../../../../tests/python/backend/hexagon/codegen/test_inline_hmx.py](../../../../tests/python/backend/hexagon/codegen/test_inline_hmx.py): FP16 matmul, fused in-place `O = D @ O + A @ W`, and paired 64-col + odd 32-col W8A8 int8 matmul authored purely with `with hxl.hmx_task():` + `hxl.hmx.*` (zero C shim changes, full harness race+numeric verification, `-mhmx` C codegen).
   - [../../../../tests/python/backend/hexagon/codegen/test_agent_primitives.py](../../../../tests/python/backend/hexagon/codegen/test_agent_primitives.py): Multi-view `hxl.vtcm_arena` + `view_as` (alias-safe `__restrict__` + cross-view race checks), `hxl.dma_1d` / `hxl.dma_2d`, `hxl.vscatter` + `hxl.scatter_release`, `hxl.l2fetch`, `hxl.serial(..., unroll=, pipeline=, outline=)`, `hxl.outlined()`, and opt-in `allow_extern=True` (`hxl.extern`, `hxl.inline_asm`, `hxl.inline_asm_expr`).
 - **Status**: Verified on host harness + Qualcomm SDK Clang 21.0.04 v79 (`b09ad098b`: Runtime shim 20/20, Inline HMX 5/5, Agent primitives 5/5, HVX checker & `inspect_asm` 5/5, C codegen 13/13; `inspect_asm` CLI confirmed `0 B` stack frames and `17 / 13 / 42` decoded HMX ops across `inline_fp16` / `inline_fused` / `inline_w8a8`). Once a new fused operator (e.g. `MUL_MAT + SiLU/SwiGLU`) is benchmarked on SM8750, promote it to its own numbered Blueprint above.
+
+---
+
+## Blueprint 6 — Narrow-Row Gated RMSNorm (`RMS_NORM_MUL_GLU`, F32 Reduction + Full-Half Bit-Pattern SiLU LUT)
+
+- **Target / ABI**: `ggml-hexagon` `RMS_NORM_MUL_GLU` on SM8750 (`workers=6`, `backend="c"`), narrow-row `ne=[128, 16, 512, 1]`, repeated `W=[128]`, supporting dense and strided GDN-view byte strides (`X: 4:512:8192:4194304`, `Z: 2:256:16384:8388608`), outputting F32 or F16.
+- **Verified SM8750 results (3-round interleaved DSP means, `stock -> TIRx`, `118/118` FP64 gate pass)**:
+  - **GDN-view**: F32 **`821.875 -> 188.361 us` (`4.363x`)**; F16 **`237.680 -> 158.889 us` (`1.496x`)**.
+  - **Dense**: F32 **`837.500 -> 203.333 us` (`4.119x`)**; F16 **`244.042 -> 170.528 us` (`1.431x`)**.
+  - **Strided**: F32 **`831.639 -> 210.278 us` (`3.955x`)**; F16 **`251.361 -> 186.306 us` (`1.349x`)**.
+  - **Accuracy**: F32 `maxAbs = 5.795e-6`, `maxRel = 3.319e-7`; F16 worst `1 ULP` vs direct FP64-to-binary16 RNE and **`3,009,364 / 3,009,364` subnormals preserved** (vs stock F16 `4,911 ULP` and `1,273 / 2,992` subnormals on round 1 — stock F16 is not a same-accuracy baseline). Release-host single-op F32 drop-in check: `821.625 -> 189.000 us` (`4.347x`, single-op).
+- **Disassembly & VTCM Profile**:
+  - F32 / F16 main loops: `360 / 344` packets per 8 rows (`L/S = 9/3`, `12/0`), tail `80 / 78` packets/row (`L/S = 3/0`, `5/0`), frames `7,168 / 6,656 B`, zero calls in hot loops (replaces per-row SiLU math with LUT gather).
+  - Incremental VTCM: **`286,720 B`** (`262,144 B` shared 65,536-entry full binary16 SiLU LUT + `6 x 8-slot` private gather scratch `24,576 B`, plus `<= 127 B` alignment), zero new cross-worker barriers.
+- **Key Architectural Recipes**:
+  1. **8-row batching + 4-row shared `rsqrt`**: Reduce each F32 row with `W_vshuff_VVR` + rotate, pack four row sums into one vectorized `rsqrt` (`0x5F3759DF` + 3 Newton steps), and reuse `W` across all 8 rows (tail rows reuse slot 0). Do **not** shrink batch size to chase `0/0` spills (see `PM-016`).
+  2. **Full binary16 bit-pattern SiLU LUT without narrowing `X`**: DMA the `256 KiB` LUT once per op, index directly by raw 16-bit half bits of `Z` (`Wuw_vunpack_Vuh -> <<2 -> vgather`), and always call `scatter_release` after dependent gather loads.
+  3. **Late F16 narrowing**: Keep multiplication in F32 and narrow only at the final write (`Vqf32_vmpy_VsfVsf -> W_vcombine_VV -> Vhf_equals_Wqf32 -> Vh_vdeal_Vh`); wrap outer loop in `hxl.serial(..., unroll=False, pipeline=False)` with static 8-row unrolling inside.
+- **Scope & Non-Claims**: Best for narrow-row, repeated-weight gated norms where `256 KiB` LUT DMA amortizes across many rows; unsupported widths (e.g. `ne0=192`) fall back bit-identically to stock.
+
+---
+
+## Blueprint 7 — HMX W8A8 Drop-In `W_DEQ` & 2-Pass VTCM `O_PROC` (`IQ4_NL`, `Q5_0`, `Q8_0`)
+
+- **Target / ABI**: Drop-in replacement of HVX weight rescale (`W_DEQ`) and output epilogue (`O_PROC`: plain, residual `+ADD`, and fused `SwiGLU`) under the existing `hmx-w8a8` tile ABI on SM8750 (`workers=6`, `backend="c"`).
+- **Verified SM8750 results (3-round interleaved DSP medians, `stock -> TIRx`, `87/87` bit-exact vs stock across `74,668,032` F32 elements including `M=301` tails and `256x` SwiGLU stress; `maxAbs = RMSE = 0`)**:
+  - **SwiGLU `(512, 2048, 6144)`**: `IQ4_NL` **`1473 -> 1281 us` (`1.150x`)**; `Q5_0` **`1463 -> 1270 us` (`1.152x`)**; `Q8_0` **`1431 -> 1248 us` (`1.147x`)**.
+  - **`down+ADD` `(512, 6144, 2048)`**: `IQ4_NL` **`571 -> 542 us` (`1.054x`)**; `Q5_0` **`567 -> 533 us` (`1.064x`)**; `Q8_0` `554 -> 543 us` (`1.020x`).
+  - **`QKVZ` `(512, 2048, 8192)`**: `IQ4_NL` **`611 -> 556 us` (`1.099x`)**; `Q5_0` **`596 -> 557 us` (`1.070x`)**; `Q8_0` `630 -> 625 us` (`1.008x`).
+  - **`out` `(512, 2048, 2048)`**: `IQ4_NL` `250 -> 244 us` (`1.025x`); `Q5_0` `252 -> 249 us` (`1.012x`); `Q8_0` `249 -> 250 us` (`0.996x`, no stable gain).
+- **Disassembly & VTCM Profile**:
+  - `W_DEQ`: `IQ4_NL` 2K/tail `36 -> 34` pkts (`0/0` L/S), split `33 -> 33` (`1/0 -> 0/0`); `Q5_0` 2K/tail `33 -> 37` / `31 -> 37`, 2K L/S **`2/0 -> 0/0`**, frame **`640 -> 0 B`**; `Q8_0` `24` pkts unchanged.
+  - `O_PROC`: plain `21/24 -> 17` pkts; residual `39` pkts (3 groups + ADD fused); GLU `103` (gate/SiLU) + `23` (up/mul) pkts per `4 x 32` quad, **`0/0` hot-loop vector L/S**, eliminating 2 stock GLU helper calls and 1 indirect store.
+  - **Zero extra VTCM, DDR traffic, or barriers** (preserves stock ping-pong buffers and `W_DEQ(i) || HMX(i-1)` / `O_PROC(i-1)` schedule).
+- **Key Architectural Recipes**:
+  1. **Doubled `vlut32` for `IQ4_NL` & bit-exact `Q5_0` high-bit merge**: Duplicate the 16-entry `IQ4_NL` table into both halves of `Vb_vlut32_VbVbR_nomatch` (`Vub_vlsr` for high nibble); for `Q5_0`, reuse `qh` with `0x80` sign predicate and preserve exact `(a*m + 64 - hi_bit) >> 7` saturation order.
+  2. **2-pass worker-private `Y` reuse for SwiGLU**: Write 4 rows of `gate/SiLU` into the existing worker-private VTCM `Y` slice on pass 1, then decode `up`, read `Y`, multiply, and overwrite in place on pass 2 before UDMA drains (shares `DW` across 4 rows; do not split into paired half-groups, see `PM-016`).
+  3. **Bit-exact SiLU & loop control**: Accumulate 3 groups in `qf32`, add residual before converting to IEEE; implement SiLU with `Vw_equals_Vsf` trunc-to-zero, `hi.inverse_f32`, and strict `+/-87` clamps; use `unroll=False, pipeline=False` and NT stores only on aligned plain/residual paths.
+- **Scope & Non-Claims**: Isolated-op results (not full-model Prefill measurements); applies only under the matching `hmx-w8a8` tile ABI, group count, and `FWHT=0` fast path.
+
+---
+
+## Blueprint 8 — In-Place VTCM Online Hadamard Rotation (`H64`/`H128`) Fused into `A_QUANT`
+
+- **Target / ABI**: Raw-pointer leaf kernels embedded directly inside `hmx-w8a8` Prefill (`M=512 Q8_0`) and HVX Decode (`M=1 IQ4_NL` / `Q5_0`) activation quantization on SM8750 (`N=2048, K=2048/6144`, `workers=6`, `backend="c"`).
+- **Verified SM8750 results (`48/48` routing + numeric gates clean, `0` NaN/Inf; host F32 butterfly `maxAbs = 1.001e-5`)**:
+  - **Prefill `M=512 Q8_0` (`stock H32 -> TIRx H64`, DSP means)**: `78x` single-channel spike `K=2048`: `351.67 -> 332.53 us` (`1.058x`), `K=6144`: `809.33 -> 778.85 us` (`1.039x`); Gaussian `K=2048`: `354.25 -> 328.86 us` (`1.077x`), `K=6144`: `812.61 -> 778.88 us` (`1.043x`). Unrotated `FWHT=0` remains faster (`242.75 / 543.57` spike, `245.94 / 540.10` Gaussian).
+  - **Prefill `78x` spike `K=6144` SQNR**: `22.68 dB` (`FWHT=0`) -> `33.75 dB` (native `H32`) -> **`35.89 dB` (`H64`, `+13.21 dB`, `maxAbs 0.53117 -> 0.12206`)** / **`36.69 dB` (`H128`, `+14.01 dB`)**; Gaussian unchanged (`37.38 -> 37.36 dB`).
+  - **Decode `M=1` (`unrotated stock -> TIRx H64`, DSP means)**: `IQ4_NL` spike `55.98 -> 56.26 us`, `134.01 -> 134.63 us`; `Q5_0` spike `70.06 -> 68.71 us`, `173.27 -> 172.94 us` (**every `H64` Decode per-round delta `< 3 us`**, completely hidden under DDR weight bandwidth; note native `FWHT=1` skips Decode rotation).
+- **Disassembly & VTCM Profile**:
+  - Prefill `H64` / `H128`: 4 rotation loops `[28,27,27,28]` / `[30,30,29,29]` pkts per 128 lanes, pack `27` pkts/iter, **`0 B` frame, `0/0` vector stack L/S**.
+  - Decode `H64` / `H128`: `159 / 161` pkts per 128 lanes, `64 B` scalar frame, `4` scalar stack loads, **`0/0` vector L/S**, zero leaf calls.
+  - **Zero extra VTCM, DMA, barriers, or `L2FETCH`**: identical total VTCM to stock (`Q8 3.43/7.82 MB`, `IQ4 3.64/5.55 MB`, `Q5 4.82/7.32 MB`).
+- **Key Architectural Recipes**:
+  1. **Interleaved FP16 pair butterfly**: Hold two FP16 vectors in `[0, 32, 1, 33, ...]` order and use `W_vshuff_VVR` to fuse pair swap with the next butterfly stage (`H64` = 6 half add/sub stages + 7 pair shuffles).
+  2. **Safe in-place VTCM prefix overwrite**: Read all 128 F32 lanes into registers first, write compact rotated FP16 into the safe prefix of the same VTCM buffer, then quantize/pack in pass 2.
+  3. **Scale folding & ABI-safe packing**: Fold `1/sqrt(b)` into `amax / (127 * sqrt(b))`, compute `trunc(x * inv + 128.5)`, clamp `[1, 255]`, and pack with **non-interleaving `Vb_vpacke_VhVh`** (never `Vub_vsat_VhVh`, see `PM-017`). In Decode, merge 4 max groups via `vdeal`/`vshuff`, share **one** vectorized reciprocal, and pack Q8 scale/codes via `vror`/`vdelta`.
+- **Scope & Non-Claims**: Requires offline matching normalized block rotation on weights `W`, half finite-range guard `|x| <= 511`, and proven read-before-overwrite non-aliasing; synthetic spike/Gaussian results do not replace full-model calibration/KL verification.
+
+---
+
+## Blueprint 9 — Fused 4-Tap Causal SSM Conv + SiLU + Per-Head Q/K RMSNorm (`B3b` Prefill)
+
+- **Target / ABI**: `tok-prefill+l2norm` (`SSM_CONV` prefill fusion) for hybrid SSM/GDN layers on SM8750 (`workers=6`, `backend="c"`): dynamic `m >= 3`, strided FP16 `X[m, 8192]` reading only `[0, 6144)`, `Q/K[m, 16x128]`, `Y[m, 6144]` writing `[4096, 6144)`, F32 `W[6144, 4]`, `State[6144, 3]`.
+- **Verified SM8750 results (3-round interleaved DSP means, 72 samples/arm, `17/17` gates clean)**:
+  - **13/13 shapes faster than hand-written stock `B3b`**: `m=64` `108.68 -> 98.74 us` (`1.101x`), `m=183` `251.14 -> 185.64 us` (`1.353x`), `m=301` `390.08 -> 277.61 us` (`1.405x`), `m=482` `603.51 -> 406.86 us` (`1.483x`), **`m=512` `640.22 -> 428.93 us` (`1.493x`)**.
+  - **Accuracy**: `V/Q/K` **bit-exact vs stock** (`maxAbs` vs FP64 `0.02046 / 0.000880 / 0.000805`); `StateOut` **bit-exact vs independent FP64 F32 reference** including `m=3` (eliminating a `6,143`-element stock bug) and stateful `301 -> 211` continuation.
+- **Disassembly & VTCM Profile**:
+  - VTCM cut by **57.4%**: **`1,529,856 B`** vs stock `3,590,400 B` (`32 KiB` LUT + private gather slots per worker; 64-token double-buffered `view_as` arena shared across Q/K/V and 2/3-head shards).
+  - Hot loops: 4-tap conv `7` pkts/iter; SiLU main **`49` pkts / 8 vectors** (vs stock `54` / 2 vectors), tail `20`; 4-head / 1-head RMS `83 / 61` pkts.
+  - **Zero vector stack spills across all 48 functions in the object (`0/0` L/S)**; worker/body scalar frames `72 / 176 B` (vs stock norm `1,024 B` frame with `3/0, 9/0, 2/0` L/S).
+- **Key Architectural Recipes**:
+  1. **Balanced `qf32` 4-tap tree + 8-slot dual-sign SiLU LUT**: Accumulate 4 taps via `Wqf32_vmpy_VhfVhf` + balanced `qf32` tree + `Vhf_equals_Wqf32` (no FMA) with 3 fixed-index history vectors; build a dual-sign SiLU LUT matching stock exp/reciprocal math and issue 8 independent gather slots per main iteration.
+  2. **Bit-exact QFloat pair tie rounding**: Clone the raw QFloat via `hi.let(V_equals_V(q))` before `W_vcombine_VV -> Vhf_equals_Wqf32 -> Vh_vdeal_Vh` (see `PM-020`), and outline the main epilogue with `hxl.serial(..., pipeline=False, unroll=False, outline=True)`.
+  3. **Balanced head rotation & explicit tail re-DMA**: Rotate `3/3/3/3/2/2` head shards per section so every worker processes 8 heads total; always re-DMA the final 3 active rows of `X` and `scatter_release` before writing `StateOut` so `m < 4` tails never depend on pipelined tail registers.
+- **Scope & Non-Claims**: Weighted `718.600 -> 485.032 ms` (`-32.50%`) across 1,224 archived calls is an isolated-op extrapolation (`m=301` weight 0), not a full-model measurement; active-row `L2FETCH` was enabled in release without an isolated on/off A/B.
+
+---
+
+## Blueprint 10 — Flat Packed `Q5_0 GET_ROWS` on HTP0 (Residency Blueprint)
+
+- **Target / ABI**: Flat packed vocabulary gather on SM8750 (`W[2048, 248320]`, `64 x 22 = 1,408 B/row`, I32 IDs, F32 output `[m, 2048]`, `workers=6`, `backend="c"`).
+- **Verified SM8750 results (`21/21` direct + `7/7` natural scheduler placement with zero CPU fallback, `maxAbs = relL2 = 0`)**:
+  - DSP medians (`stock warm single-thread CPU -> TIRx DSP`): `m=1` `0.365 -> 17–18 us`, `m=4` `1.406 -> 17 us`, `m=16` `5.625 -> 24 us`, `m=64` `22.422 -> 43 us`, `m=512` `184.531 -> 219.50 us` (`1.190x` slower DSP; HTP wall `346.20 us`).
+  - **Value proposition**: Eliminates `token_embd=Q5_0` CPU fallback splits while reducing embedding payload from `515.31 MiB` (`Q8_0`) to **`333.44 MiB` (`-181.88 MiB`)**; **not** a micro-latency win over warm CPU lookup.
+- **Disassembly & VTCM Profile**:
+  - `14` packets per 32-element `Q5_0` block, `0/0` vector L/S in the hot loop (outer worker still spills).
+  - Total VTCM: `464,384 B` (`2,048 B` shared IDs via `hi.copy_shared` + `6 x 2` private slots of `5,760 B` raw + `32,768 B` output, including `+128 B` tail guard on raw slots for safe `vmemu`).
+- **Key Architectural Recipes**:
+  1. **Dual-page `vlut16`/`vlut16or` + direct F32 product**: Unpack nibbles with `vror` + mask/shift + `vmux`/`vlalign`, broadcast `qh` via `vdelta`, attach bit 5 via mask/`vandor`, decode exact half `q-16` with `vlut16` + `vlut16or`, and compute `Wsf_vmpy_VhfVhf` directly to F32 (never round an intermediate FP16 product).
+  2. **Clean streaming & guards**: Split output rows across 6 workers (`hi.split`), stream full rows via `hxl.stream` (`pipeline=False, unroll=False`, no explicit `L2FETCH`), and validate ID bounds (`m <= 512`, `cols <= 8192`) in the caller.
+- **Scope & Non-Claims**: Payload reduction (`-181.88 MiB`) is weight table size, not measured process RSS; tied `MATMUL` requiring repacked weights cannot share the flat table directly.
