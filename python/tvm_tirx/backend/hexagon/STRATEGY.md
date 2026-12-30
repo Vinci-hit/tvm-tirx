@@ -97,7 +97,11 @@ working on `backend/hexagon` MUST follow these rules.
        Verified bit-exact on SM8750 silicon at `eb5aa9c36` (`10/10` pass): measured pure-VTCM HMX
        peaks of **`63.514 TOPS` (INT8)** and **`16.048 TFLOPS` (FP16)**, and static pre-quantized
        W8A8 matmul reaching **`55.77 TOPS` (`87.80%` peak) + `63.32 GB/s` DDR** on
-       `512×14336×4096`.
+       `512×14336×4096`. Extended at `e6e9c5b00` (`12/12` pass on SM8750, `0/0` vector spills
+       across all `49` functions) to a 4-family drone perception suite: static W8A8 `Conv2d 3×3`
+       hitting **`57.90 TOPS` (`91.16%` INT8 peak)** on `128×128×256→256`, `DepthwiseConv2d 3×3`
+       (`193–219 GOPS`), `GridSample 2-D` (`1.55–1.58 GSamples/s`), and `Stereo CostVolume`
+       (`0.83 ms` on `128×256×64, D=64`).
      - **Arbitrary-op & low-level control primitives**: multi-view VTCM arena aliasing
        (`hxl.vtcm_arena` / `VBuf.view_as` with alias-safe `__restrict__` and harness race checks),
        irregular 1D/2D DMA (`hxl.dma_1d`, `hxl.dma_2d`), `hxl.vscatter`/`scatter_release`/`l2fetch`,

@@ -235,10 +235,11 @@ Before making changes under `python/tvm_tirx/backend/hexagon/`, `src/backend/hex
 2. `python/tvm_tirx/backend/hexagon/knowledge/PROVEN_KERNELS.md` — verified SM8750
    high-performance operator blueprints (`FLASH_ATTN_EXT`, `MUL_MAT` W8A8 Prefill & HVX Decode,
    HVX streaming library, Inline HMX IR, Gated RMS LUT, HMX drop-in `W_DEQ`/`O_PROC`, VTCM
-   online `H64`/`H128` rotation, fused SSM Conv+SiLU+Norm, flat `Q5_0 GET_ROWS`, and static
-   pre-quantized W8A8 HMX & pure-VTCM HMX peaks) to clone/adapt directly.
+   online `H64`/`H128` rotation, fused SSM Conv+SiLU+Norm, flat `Q5_0 GET_ROWS`, static
+   pre-quantized W8A8 HMX & pure-VTCM HMX peaks, static W8A8 `Conv2d 3×3`, and drone perception
+   HVX suite: `DepthwiseConv2d`, `GridSample`, `Stereo CostVolume`) to clone/adapt directly.
 3. `python/tvm_tirx/backend/hexagon/knowledge/POSTMORTEMS.md` — living registry of distilled
-   Hexagon failure experiences & anti-patterns (`PM-001`..`PM-022`).
+   Hexagon failure experiences & anti-patterns (`PM-001`..`PM-024`).
 4. `python/tvm_tirx/backend/hexagon/STRATEGY.md` and `lite/README.md` — backend roadmap and
    `hxl` instruction-level DSL reference.
 

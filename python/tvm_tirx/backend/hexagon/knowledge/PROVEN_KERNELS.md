@@ -41,6 +41,8 @@
 | Causal depthwise temporal conv + SiLU + per-head Q/K RMSNorm (SSM/GDN prefill) | **Blueprint 9 (Fused 4-Tap SSM Conv + SiLU + Per-Head Q/K Norm)** | Balanced `qf32` 4-tap tree (no FMA), dual-sign SiLU LUT with 8 independent gather slots, 64-token `view_as` double-buffered arena, tail re-DMA for exact `StateOut` |
 | Flat packed quantized embedding gather (`Q5_0 GET_ROWS`, residency reduction) | **Blueprint 10 (Flat `Q5_0 GET_ROWS` on HTP0)** | `vdelta` `qh` broadcast + dual-page `vlut16`/`vlut16or` exact half `q-16`, direct `Wsf_vmpy_VhfVhf` to F32, +128 B raw tail guard |
 | Offline static pre-quantized W8A8 matmul (`u8 x s8 -> u8`) / pure-VTCM HMX peak microbenchmarks (vision/drone/ViT) | **Blueprint 11 (Static W8A8 HMX & Pure-VTCM Peaks)** | Pure inline HMX IR (`hxl.hmx_task` + `dot_w8a8_64c` + single-byte `cvt_store_u8` via banks 0/2, `retain_acc=0`), 1-worker double-buffered `hxl.stream`, zero HVX overhead |
+| Static W8A8 `Conv2d 3x3` (drone perception / vision backbones, high arithmetic intensity) | **Blueprint 12 (Static W8A8 `Conv2d 3x3`: HVX Shift + Inline HMX)** | 6-worker HVX `3x V_valign_VVR` horizontal zero-padded shift + vertical-direct 3-row Inline HMX `dot_w8a8_64c` + `cvt_store_u8`, shared depth-3 stream, zero DDR im2col |
+| Drone / embedded vision HVX ops (`DepthwiseConv2d 3x3`, `GridSample 2-D`, `Stereo CostVolume`) | **Blueprint 13 (Drone Perception HVX Suite)** | `Ww_vaddacc_WwVhVh` + `Vh_vsat_VwVw` + non-unrolled `kh` (DWConv); VTCM-pinned feature map + `vgather`/`scatter_release` (GridSample); outlined staging + `Vw_vrmpyacc_VwVbVb` (Stereo) |
 
 ---
 
@@ -244,3 +246,44 @@ All verified cleanly in the host harness (exact numerics + race check + `0xFF` p
   - **Single-byte static `cvt_store_u8`**: Preload bias banks `0` (primary cols `0..31`) and `2` (secondary cols `32..63`), then issue `cvt_ctrl(0, sat_mode=0, retain_acc=0)` followed by `cvt_ctrl(2, sat_mode=0, retain_acc=0)` — hardware shifts, adds per-channel `int32` bias, saturates to `[0, 255]`, and writes directly to VTCM with zero HVX epilogue.
   - **Bubble-free 1-worker `depth=2` HMX stream**: `hxl.stream(..., stages=[push_hmx, pop_hmx], depth=2)` queues HMX job `t+1` before popping job `t`, completely overlapping DDR weight loads and output stores with continuous HMX execution and zero cross-worker barriers.
 - **Scope & Non-Claims**: Static `u8 x s8 -> u8` assumes offline-quantized/packed HMX tiles and per-channel `(shift, bias)` banks (as in vision/drone static quantization); comparisons against dynamic `llama.cpp` `Q8_0`/`Q4_0` Prefill (`1.91x` on `512x4096x4096`, `1.66x` on `512x14336x4096`) quantify the dynamic-quantization format tax rather than equal-work kernel speedups.
+
+---
+
+## Blueprint 12 — Static Pre-Quantized W8A8 `Conv2d 3x3` (HVX Shift + Inline HMX, `e6e9c5b00`)
+
+- **Source**: [../kernels/conv2d_w8a8.py](../kernels/conv2d_w8a8.py) + [../../../../tests/python/backend/hexagon/codegen/test_conv2d_w8a8.py](../../../../tests/python/backend/hexagon/codegen/test_conv2d_w8a8.py)
+- **Verified commit**: `e6e9c5b00` (SM8750, HTP0, `workers=6`, `backend="c"`, Inline HMX IR + 6-worker HVX horizontal shift)
+- **Verified SM8750 Silicon Results (`5/5` bit-exact `0` byte mismatches across `8,912,896` output pixels vs. packed CPU `int64` reference, 3-round interleaved DSP qtimer / Host medians)**:
+  - `128x128x256->256` (`5,318,272 B` VTCM): DSP **`0.3338 ms`** / Host `0.3353 ms` -> **`57.90 TOPS` (`91.16%` of same-chip `63.514 TOPS` INT8 HMX peak)**, `26.90 GB/s` DDR (`0 / 4,194,304` mismatches; saturated `0/255`: `3,112,218 / 287,516`).
+  - `64x64x256->256` (`2,958,976 B` VTCM): DSP **`0.0960 ms`** / Host `0.0964 ms` -> **`50.34 TOPS` (`79.26%` peak)**, `28.01 GB/s` DDR (`0 / 1,048,576`).
+  - `128x128x128->128` (`4,481,664 B` VTCM): DSP **`0.1012 ms`** / Host `0.1017 ms` -> **`47.76 TOPS` (`75.20%` peak)**, `42.93 GB/s` DDR (`0 / 2,097,152`).
+  - `64x64x128->128` (`1,335,936 B` VTCM): DSP **`0.0380 ms`** / Host `0.0382 ms` -> **`31.80 TOPS` (`50.07%` peak)**, `31.51 GB/s` DDR (`0 / 524,288`).
+  - `128x128x64->64` (`2,207,872 B` VTCM): DSP **`0.0462 ms`** / Host `0.0464 ms` -> **`26.14 TOPS` (`41.16%` peak)**, `46.19 GB/s` DDR (`0 / 1,048,576`).
+- **Disassembly & Key Architectural Recipes**:
+  - **Zero vector stack spills (`0/0` L/S)** across every FFI entry (`80 B` frame), worker (`96 B` frame), outlined HVX shift helper (`_o0`: `0 B` frame, `107–117` pkts), and `_hmx0_entry` (`0–16 B` frame, `46–92` HMX ops).
+  - **Zero-DDR-im2col HVX shift + vertical-direct HMX**: Stream raw spatial rows once from DDR into VTCM; 6 HVX workers generate the 3 horizontal shifted views (`kw in {0,1,2}` with zero padding) via `3x V_valign_VVR` directly into `64x32` u8 HMX tiles (`2,048 B`), while the vertical `kh in {0,1,2}` offsets are addressed directly across adjacent VTCM rows inside `hxl.hmx_task` (`9x` spatial reuse in VTCM, keeping DDR traffic at only `26.90 GB/s` at `57.90 TOPS`).
+  - **Hardware requantization epilogue**: Pair `dot_w8a8_64c` with preloaded `bias_i8` banks `0/2` and single-byte `cvt_store_u8` (`sat_mode=0, retain_acc=0`) inside a shared `depth=3` `hxl.stream` overlapping DMA, HVX shift, and HMX compute with zero HVX output post-processing.
+- **Scope & Non-Claims**: Static `u8 x s8 -> u8` `3x3` stride-1 same-pad layout with `Cin/Cout` multiples of 64 and offline-packed `(shift, bias)` banks; DDR GB/s is logical tensor bytes divided by DSP median time, not hardware bus PMU counters.
+
+---
+
+## Blueprint 13 — Drone Perception HVX Suite: `DepthwiseConv2d 3x3`, `GridSample 2-D`, `Stereo CostVolume` (`e6e9c5b00`)
+
+- **Source**: [../kernels/drone_ops.py](../kernels/drone_ops.py) + [../../../../tests/python/backend/hexagon/codegen/test_drone_ops.py](../../../../tests/python/backend/hexagon/codegen/test_drone_ops.py)
+- **Verified commit**: `e6e9c5b00` (SM8750, HTP0, `workers=6`, `backend="c"`, pure HVX 6-worker streaming)
+- **Verified SM8750 Silicon Results (`7/7` clean correctness, `0/0` vector stack spills across all workers & `0 B`-frame outlined helpers, 3-round interleaved DSP qtimer / Host medians)**:
+  - **`DepthwiseConv2d 3x3` (`u8 x s8 -> u8`, `0` byte mismatches across `3,670,016` elements)**:
+    - `64x64x128` (`985,216 B` VTCM): DSP **`0.0481 ms`** / Host `0.0482 ms` -> `196.26 GOPS`, `21.85 GB/s` DDR.
+    - `64x64x256` (`1,970,432 B` VTCM): DSP **`0.0976 ms`** / Host `0.0980 ms` -> `193.47 GOPS`, `21.54 GB/s` DDR.
+    - `128x128x128` (`1,968,256 B` VTCM): DSP **`0.1720 ms`** / Host `0.1728 ms` -> `219.44 GOPS`, `24.40 GB/s` DDR.
+  - **`GridSample 2-D` (BEV / spatial warping, bilinear `f32`, `max_abs <= 4.77e-7`, `rel_L2 <= 6.63e-8`, `0/0` NaN/Inf across interior/boundary/OOB coords)**:
+    - `64x64x64, N_out=4,096` (`429,056 B` VTCM): DSP **`0.1657 ms`** / Host `0.1664 ms` -> **`1,582.19 MSamples/s`**, `12.86 GB/s` DDR.
+    - `64x128x128, N_out=16,384` (`1,707,008 B` VTCM): DSP **`0.6779 ms`** / Host `0.6813 ms` -> **`1,546.83 MSamples/s`**, `12.57 GB/s` DDR.
+  - **`Stereo CostVolume` (disparity correlation `int8 x int8 -> int32`, `0` int32 mismatches across `2,621,440` elements, all `387,072` `x < d` elements exact `0`)**:
+    - `64x128x64, D=64` (`675,840 B` VTCM): DSP **`0.1980 ms`** / Host `0.1988 ms` -> `338.85 / 255.46 GOPS` (nominal / valid `x >= d`), `15.88 GB/s` DDR.
+    - `128x256x64, D=64` (`1,314,816 B` VTCM): DSP **`0.8302 ms`** / Host `0.8348 ms` -> `323.32 / 283.54 GOPS`, `15.16 GB/s` DDR.
+- **Disassembly & Key Architectural Recipes**:
+  1. **`DepthwiseConv2d 3x3`**: Use `Wh_vmpy_VubVb` (`u8 x s8` exact in `i16`) + **`Ww_vaddacc_WwVhVh`** (accumulates directly into `i32` in `[0::4, 2::4, 1::4, 3::4]` lane order) + zero-shuffle **`Vh_vsat_VwVw` + `Vub_vsat_VhVh`** (matching packed `pack_dw_bias_shift`), with non-unrolled `hxl.serial(3, unroll=False, pipeline=False) as kh`. Cuts ~3x ALU ops and eliminates `8/8` LICM spills (`PM-023`); all 3 outlined helpers (`_o0/_o1/_o2`) compile to `0 B` stack frames and `7–16` loop packets.
+  2. **`GridSample 2-D`**: Pin the spatial feature map once in shared VTCM, stream `(x, y)` coordinates across 6 private worker rings, execute 4-corner `vgather` + `scatter_release` + bilinear IEEE `f32` interpolation inside a single `0 B`-frame `28`-packet outlined loop (`_o0`).
+  3. **`Stereo CostVolume`**: Outline **both** the `r_pad` zero-fill staging loop (`_o0`: `0 B` frame, `7–11` pkts) and the disparity correlation loop (`_o1`: `0 B` frame, `1:63–65` + `0:9` pkts) using `Vw_vrmpyacc_VwVbVb` so `_p0_worker` contains zero bare HVX instructions (eliminating caller-saved HVX spills across outlined calls, see `PM-024`).
+- **Scope & Non-Claims**: Verified standalone SM8750 kernels (`6` HVX workers); DDR GB/s is logical tensor bytes divided by DSP median time. GridSample pins the full feature map in shared VTCM (bounded by 8 MiB budget).
