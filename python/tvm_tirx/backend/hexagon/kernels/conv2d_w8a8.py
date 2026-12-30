@@ -468,8 +468,8 @@ def make_sm8750_conv2d_benchmark_kernels() -> dict[str, hxl.Kernel]:
 
 
 __all__ = [
-    "Conv2dW8A8Layout",
     "SM8750_CONV2D_3X3_SHAPES",
+    "Conv2dW8A8Layout",
     "conv2d_3x3_layout",
     "make_conv2d_3x3_kernel",
     "make_sm8750_conv2d_benchmark_kernels",

@@ -365,7 +365,7 @@ def reference_grid_sample_2d(
 ) -> np.ndarray:
     """Independent FP64 reference for border-clamped 2-D bilinear GridSample."""
     x = np.asarray(x_chw, dtype=np.float64)
-    c, h_in, w_in = x.shape
+    _, h_in, w_in = x.shape
     gx_c = np.clip(np.asarray(gx, dtype=np.float64).reshape(-1), 0.0, float(w_in - 1))
     gy_c = np.clip(np.asarray(gy, dtype=np.float64).reshape(-1), 0.0, float(h_in - 1))
     ix0 = np.minimum(np.trunc(gx_c).astype(np.int64), w_in - 2)
