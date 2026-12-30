@@ -385,14 +385,12 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
     bias_b = W8A8_BIAS_BANK_BYTES
     H = hxl.hvx
 
-    c_p_b3 = hxl.hmx.cvt_ctrl(0, frac_only=0, sat_mode=0, retain_acc=1)
-    c_p_b2 = hxl.hmx.cvt_ctrl(1, frac_only=0, sat_mode=1, retain_acc=1)
-    c_p_b1 = hxl.hmx.cvt_ctrl(0, frac_only=0, sat_mode=1, retain_acc=1)
-    c_p_b0 = hxl.hmx.cvt_ctrl(1, frac_only=0, sat_mode=1, retain_acc=0)
-    c_s_b3 = hxl.hmx.cvt_ctrl(2, frac_only=0, sat_mode=0, retain_acc=1)
-    c_s_b2 = hxl.hmx.cvt_ctrl(3, frac_only=0, sat_mode=1, retain_acc=1)
-    c_s_b1 = hxl.hmx.cvt_ctrl(2, frac_only=0, sat_mode=1, retain_acc=1)
-    c_s_b0 = hxl.hmx.cvt_ctrl(3, frac_only=0, sat_mode=1, retain_acc=0)
+    # Hexagon v79 HMX cvt.ub selects bias bank (0..3) independently of the accumulator half:
+    # retain_acc=1 keeps the current half at front; retain_acc=0 pops primary -> secondary.
+    c_b3 = hxl.hmx.cvt_ctrl(0, frac_only=0, sat_mode=0, retain_acc=1)
+    c_b2 = hxl.hmx.cvt_ctrl(1, frac_only=0, sat_mode=1, retain_acc=1)
+    c_b1 = hxl.hmx.cvt_ctrl(2, frac_only=0, sat_mode=1, retain_acc=1)
+    c_b0 = hxl.hmx.cvt_ctrl(3, frac_only=0, sat_mode=1, retain_acc=0)
 
     @hxl.kernel()
     def static_w8a8_mm(
@@ -433,25 +431,23 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
             wt = wt_slots[task_idx % 2]
             raw = raw_slots[task_idx % 2]
             with hxl.hmx_task():
+                hxl.hmx.bias_i8(ext_bias.ptr(0, 0), 0)
+                hxl.hmx.bias_i8(ext_bias.ptr(1, 0), 1)
+                hxl.hmx.bias_i8(ext_bias.ptr(2, 0), 2)
+                hxl.hmx.bias_i8(ext_bias.ptr(3, 0), 3)
                 with hxl.serial(nr64) as r:
                     hxl.hmx.clear_i8()
                     _emit_dot_w8a8_64c_offset(act, r * nk + ks_idx * nk_chunk, wt, 0, nk_chunk)
-                    hxl.hmx.bias_i8(ext_bias.ptr(0, 0), 0)
-                    hxl.hmx.bias_i8(ext_bias.ptr(1, 0), 1)
-                    hxl.hmx.bias_i8(ext_bias.ptr(0, 0), 2)
-                    hxl.hmx.bias_i8(ext_bias.ptr(1, 0), 3)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 3, 0), c_p_b3)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 2, 0), c_p_b2)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 3, 0), c_s_b3)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 2, 0), c_s_b2)
-                    hxl.hmx.bias_i8(ext_bias.ptr(2, 0), 0)
-                    hxl.hmx.bias_i8(ext_bias.ptr(3, 0), 1)
-                    hxl.hmx.bias_i8(ext_bias.ptr(2, 0), 2)
-                    hxl.hmx.bias_i8(ext_bias.ptr(3, 0), 3)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 1, 0), c_p_b1)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 1, 0), c_s_b1)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 0, 0), c_p_b0)
-                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 0, 0), c_s_b0)
+                    # Primary half (cols 0..31): retain on b3/b2/b1, then pop to secondary on b0.
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 3, 0), c_b3)
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 2, 0), c_b2)
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 1, 0), c_b1)
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 0) * 4 + 0, 0), c_b0)
+                    # Secondary half (cols 32..63): retain on b3/b2/b1, then drain on b0.
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 3, 0), c_b3)
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 2, 0), c_b2)
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 1, 0), c_b1)
+                    hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 0, 0), c_b0)
 
         def emit_fold_first(raw):
             with hxl.serial(nr64 * 2, unroll=False, pipeline=False, outline=True) as tile:

@@ -93,6 +93,8 @@ class _InlineHmxState:
     i8_acc: np.ndarray = field(
         default_factory=lambda: np.zeros((hmx.W8A8_ROW_TILE, 2 * hmx.W8A8_COL_TILE), dtype=np.int64)
     )
+    #: Active W8A8 output half cursor: 0=primary (cols 0..31), 1=secondary (32..63), 2=drained.
+    i8_half: int = 0
     shadow: dict = field(default_factory=dict)
     writes: list = field(default_factory=list)
 
@@ -1235,6 +1237,7 @@ class Interpreter:
             return
         if op_name == _hmx_ir.HMX_OP_CLEAR_I8:
             state.i8_acc.fill(0)
+            state.i8_half = 0
             return
         if op_name == _hmx_ir.HMX_OP_DOT_W8A8_64C:
             act_ptr, wt_ptr = self.pointer(args[0]), self.pointer(args[1])
@@ -1326,11 +1329,21 @@ class Interpreter:
             ctrl = self.eval_int(args[1])
             bank = (ctrl >> 12) & 3
             sat_mode = (ctrl >> 1) & 1
+            retain_acc = ctrl & 1
+            if state.i8_half >= 2:
+                self._once(
+                    "hmx_operand",
+                    f"{op_name} at `{_where(stmt)}`: W8A8 accumulator already drained "
+                    "(both primary and secondary halves were popped with retain_acc=0)",
+                )
+                return
             acc_half = (
                 state.i8_acc[:, : hmx.W8A8_COL_TILE]
-                if bank < 2
+                if state.i8_half == 0
                 else state.i8_acc[:, hmx.W8A8_COL_TILE :]
             )
+            if retain_acc == 0:
+                state.i8_half += 1
             shifted = (acc_half + state.i8_ib[bank]) >> state.i8_shift[bank]
             if sat_mode == 0:
                 plane = np.clip(shifted, 0, 255).astype(np.uint8)
