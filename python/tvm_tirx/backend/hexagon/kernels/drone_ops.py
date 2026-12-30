@@ -571,7 +571,7 @@ def make_stereo_cost_volume_kernel(
             l_buf, r_buf = ins[0], ins[1]
             c_out = outs[0]
             # Stage R with leading d_max zero pixels and one trailing zero vector.
-            with hxl.serial(n_cg) as cg:
+            with hxl.serial(n_cg, unroll=False, pipeline=False, outline=True) as cg:
                 z = H.V_vzero()
                 for pv in range(pad_vecs):
                     r_pad.vstore(cg, pv * HVX_BYTES, z)

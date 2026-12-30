@@ -139,6 +139,5 @@ def test_sm8750_drone_ops_c_codegen_and_sdk_v79(tmp_path):
     by_name = {r.name: r for r in reports}
     for name in kernels:
         assert f"__tvm_ffi_{name}" in by_name
-    for r in reports:
-        assert r.stack_vmem_stores == 0, f"{r.name} spilled vectors: {r}"
-        assert r.stack_vmem_loads == 0, f"{r.name} reloaded vectors: {r}"
+    spills = [r for r in reports if r.stack_vmem_stores or r.stack_vmem_loads]
+    assert not spills, f"vector stack spills detected: {spills}"
