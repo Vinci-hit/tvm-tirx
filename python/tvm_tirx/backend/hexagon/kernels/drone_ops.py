@@ -21,8 +21,8 @@ dense matrix multiplication:
 
 1. **Static W8A8 DepthwiseConv2d 3x3** (:func:`make_depthwise_3x3_kernel`):
    6-worker zero-barrier private-ring HVX kernel using ``Wh_vmpy_VubVb`` +
-   ``Ww_vunpack_Vh`` exact ``int32`` accumulation and zero-shuffle
-   ``Vh_vpack_VwVw_sat`` + ``Vub_vsat_VhVh`` narrowing.
+   ``Ww_vaddacc_WwVhVh`` exact ``int32`` pair accumulation and zero-shuffle
+   ``Vh_vsat_VwVw`` + ``Vub_vsat_VhVh`` narrowing.
 2. **2-D Bilinear GridSample** (:func:`make_grid_sample_2d_kernel`):
    irregular spatial sampling (BEV projection, stereo rectification, optical
    flow warp) using 6-worker VTCM ``vgather`` + ``scatter_release`` and pure
@@ -63,10 +63,11 @@ def _i32(val: int) -> IntImm:
 
 
 def pack_dw_bias_shift(shifts: np.ndarray, biases: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Pack per-channel ``(C,)`` ``int32`` shifts/biases to ``Wh_vmpy`` + ``Ww_vunpack`` order.
+    """Pack per-channel ``(C,)`` ``int32`` shifts/biases to ``Wh_vmpy`` + ``Ww_vaddacc`` order.
 
     For each 128-channel block, returns 4 vectors of 32 ``int32`` matching
-    ``(even_lo, even_hi, odd_lo, odd_hi)`` = ``([0,2..62], [64..126], [1,3..63], [65..127])``.
+    ``(c%4==0, c%4==2, c%4==1, c%4==3)`` produced by ``Wh_vmpy_VubVb`` followed
+    by widening ``Ww_vaddacc_WwVhVh``.
     """
     sh = np.asarray(shifts, dtype=np.int32).reshape(-1)
     bi = np.asarray(biases, dtype=np.int32).reshape(-1)
@@ -78,16 +79,14 @@ def pack_dw_bias_shift(shifts: np.ndarray, biases: np.ndarray) -> tuple[np.ndarr
     for cv in range(n_cvec):
         s = sh[cv * HVX_BYTES : (cv + 1) * HVX_BYTES]
         b = bi[cv * HVX_BYTES : (cv + 1) * HVX_BYTES]
-        even_s, odd_s = s[0::2], s[1::2]
-        even_b, odd_b = b[0::2], b[1::2]
-        sh_p[cv * 4 + 0] = even_s[:32]
-        sh_p[cv * 4 + 1] = even_s[32:]
-        sh_p[cv * 4 + 2] = odd_s[:32]
-        sh_p[cv * 4 + 3] = odd_s[32:]
-        bi_p[cv * 4 + 0] = even_b[:32]
-        bi_p[cv * 4 + 1] = even_b[32:]
-        bi_p[cv * 4 + 2] = odd_b[:32]
-        bi_p[cv * 4 + 3] = odd_b[32:]
+        sh_p[cv * 4 + 0] = s[0::4]
+        sh_p[cv * 4 + 1] = s[2::4]
+        sh_p[cv * 4 + 2] = s[1::4]
+        sh_p[cv * 4 + 3] = s[3::4]
+        bi_p[cv * 4 + 0] = b[0::4]
+        bi_p[cv * 4 + 1] = b[2::4]
+        bi_p[cv * 4 + 2] = b[1::4]
+        bi_p[cv * 4 + 3] = b[3::4]
     return np.ascontiguousarray(sh_p), np.ascontiguousarray(bi_p)
 
 
@@ -188,33 +187,39 @@ def make_depthwise_3x3_kernel(
         def store_y(t):
             return hxl.rows(Y, (s_begin + t) * h_block, h_block)
 
-        def emit_tap(ae0, ae1, ao0, ao1, x_vec, tap_idx: int, c_off) -> None:
-            prod = hi.let(H.Wh_vmpy_VubVb(x_vec, wt_v.vload(tap_idx, c_off)))
-            we = hi.let(H.Ww_vunpack_Vh(H.V_lo_W(prod)))
-            wo = hi.let(H.Ww_vunpack_Vh(H.V_hi_W(prod)))
-            ae0.vstore(0, H.Vw_vadd_VwVw(ae0.vload(0), H.V_lo_W(we)))
-            ae1.vstore(0, H.Vw_vadd_VwVw(ae1.vload(0), H.V_hi_W(we)))
-            ao0.vstore(0, H.Vw_vadd_VwVw(ao0.vload(0), H.V_lo_W(wo)))
-            ao1.vstore(0, H.Vw_vadd_VwVw(ao1.vload(0), H.V_hi_W(wo)))
+        def emit_row_3taps(ae0, ae1, ao0, ao1, x0, x1, x2, kh, c_off) -> None:
+            p0 = hi.let(H.Wh_vmpy_VubVb(x0, wt_v.vload(kh * 3 + 0, c_off)))
+            p1 = hi.let(H.Wh_vmpy_VubVb(x1, wt_v.vload(kh * 3 + 1, c_off)))
+            ae_in = H.W_vcombine_VV(ae1.vload(0), ae0.vload(0))
+            ao_in = H.W_vcombine_VV(ao1.vload(0), ao0.vload(0))
+            ae = hi.let(H.Ww_vaddacc_WwVhVh(ae_in, H.V_lo_W(p0), H.V_lo_W(p1)))
+            ao = hi.let(H.Ww_vaddacc_WwVhVh(ao_in, H.V_hi_W(p0), H.V_hi_W(p1)))
+            p2 = hi.let(H.Wh_vmpy_VubVb(x2, wt_v.vload(kh * 3 + 2, c_off)))
+            z = H.V_vzero()
+            ae = hi.let(H.Ww_vaddacc_WwVhVh(ae, H.V_lo_W(p2), z))
+            ao = hi.let(H.Ww_vaddacc_WwVhVh(ao, H.V_hi_W(p2), z))
+            ae0.vstore(0, H.V_lo_W(ae))
+            ae1.vstore(0, H.V_hi_W(ae))
+            ao0.vstore(0, H.V_lo_W(ao))
+            ao1.vstore(0, H.V_hi_W(ao))
 
         def finish_pixel(y_buf, hr, px, cv, c_off, ae0, ae1, ao0, ao1) -> None:
             s0 = H.Vw_vasr_VwVw(ae0.vload(0), sh_v.vload(cv * 4 + 0, 0))
             s1 = H.Vw_vasr_VwVw(ae1.vload(0), sh_v.vload(cv * 4 + 1, 0))
             s2 = H.Vw_vasr_VwVw(ao0.vload(0), sh_v.vload(cv * 4 + 2, 0))
             s3 = H.Vw_vasr_VwVw(ao1.vload(0), sh_v.vload(cv * 4 + 3, 0))
-            he = hi.let(H.Vh_vpack_VwVw_sat(s1, s0))
-            ho = hi.let(H.Vh_vpack_VwVw_sat(s3, s2))
+            he = hi.let(H.Vh_vsat_VwVw(s1, s0))
+            ho = hi.let(H.Vh_vsat_VwVw(s3, s2))
             y_buf.vstore(hr, px * c + c_off, H.Vub_vsat_VhVh(ho, he))
 
         def compute(t, ins, outs):
             x_raw = ins[0]
             y_out = outs[0]
             s = s_begin + t
-            has_top = (
-                (1 if s > 0 else 0)
-                if isinstance(s, int)
-                else prim.if_then_else(s > 0, _i32(1), _i32(0))
-            )
+            if isinstance(s, int):
+                has_top = 1 if s > 0 else 0
+            else:
+                has_top = prim.if_then_else(s > 0, _i32(1), _i32(0))
             with hxl.serial(h_block) as hr:
                 g = s * h_block + hr
                 r_mid = hr + has_top
@@ -224,7 +229,6 @@ def make_depthwise_3x3_kernel(
                         with hxl.then_():
                             # Interior image row: all 3 vertical taps live in x_raw.
                             r_top = r_mid - 1
-                            r_bot = r_mid + 1
                             # Fast interior pixels px = 1 .. w - 2 (zero branches).
                             if w > 2:
                                 with hxl.serial(
@@ -239,32 +243,17 @@ def make_depthwise_3x3_kernel(
                                     ae1.vstore(0, bi_v.vload(cv * 4 + 1, 0))
                                     ao0.vstore(0, bi_v.vload(cv * 4 + 2, 0))
                                     ao1.vstore(0, bi_v.vload(cv * 4 + 3, 0))
-                                    for kh, rr in ((0, r_top), (1, r_mid), (2, r_bot)):
-                                        emit_tap(
+                                    with hxl.serial(3, unroll=False, pipeline=False) as kh:
+                                        rr = r_top + kh
+                                        emit_row_3taps(
                                             ae0,
                                             ae1,
                                             ao0,
                                             ao1,
                                             x_raw.vload(rr, (px - 1) * c + c_off),
-                                            kh * 3 + 0,
-                                            c_off,
-                                        )
-                                        emit_tap(
-                                            ae0,
-                                            ae1,
-                                            ao0,
-                                            ao1,
                                             x_raw.vload(rr, px * c + c_off),
-                                            kh * 3 + 1,
-                                            c_off,
-                                        )
-                                        emit_tap(
-                                            ae0,
-                                            ae1,
-                                            ao0,
-                                            ao1,
                                             x_raw.vload(rr, (px + 1) * c + c_off),
-                                            kh * 3 + 2,
+                                            kh,
                                             c_off,
                                         )
                                     finish_pixel(y_out, hr, px, cv, c_off, ae0, ae1, ao0, ao1)
@@ -279,15 +268,17 @@ def make_depthwise_3x3_kernel(
                                     ae1.vstore(0, bi_v.vload(cv * 4 + 1, 0))
                                     ao0.vstore(0, bi_v.vload(cv * 4 + 2, 0))
                                     ao1.vstore(0, bi_v.vload(cv * 4 + 3, 0))
-                                    for kh, rr in ((0, r_top), (1, r_mid), (2, r_bot)):
-                                        for kw in range(3):
-                                            gx = px_edge + kw - 1
-                                            xv = (
-                                                x_raw.vload(rr, gx * c + c_off)
-                                                if 0 <= gx < w
-                                                else make_pad_vec()
-                                            )
-                                            emit_tap(ae0, ae1, ao0, ao1, xv, kh * 3 + kw, c_off)
+                                    with hxl.serial(3, unroll=False, pipeline=False) as kh:
+                                        rr = r_top + kh
+                                        if px_edge == 0:
+                                            x0 = make_pad_vec()
+                                            x1 = x_raw.vload(rr, c_off)
+                                            x2 = x_raw.vload(rr, c + c_off)
+                                        else:
+                                            x0 = x_raw.vload(rr, (w - 2) * c + c_off)
+                                            x1 = x_raw.vload(rr, (w - 1) * c + c_off)
+                                            x2 = make_pad_vec()
+                                        emit_row_3taps(ae0, ae1, ao0, ao1, x0, x1, x2, kh, c_off)
                                     finish_pixel(y_out, hr, px_edge, cv, c_off, ae0, ae1, ao0, ao1)
                         with hxl.else_():
                             # Top (g == 0) or bottom (g == h - 1) boundary row.
@@ -300,46 +291,30 @@ def make_depthwise_3x3_kernel(
                                 ae1.vstore(0, bi_v.vload(cv * 4 + 1, 0))
                                 ao0.vstore(0, bi_v.vload(cv * 4 + 2, 0))
                                 ao1.vstore(0, bi_v.vload(cv * 4 + 3, 0))
-                                for kh in range(3):
+                                with hxl.serial(3, unroll=False, pipeline=False) as kh:
                                     gy = g + kh - 1
                                     rr = r_mid + kh - 1
-                                    with hxl.if_(tirx.And(gy >= 0, gy < h)):
-                                        with hxl.then_():
-                                            for kw in range(3):
-                                                gx = px + kw - 1
-                                                with hxl.if_(tirx.And(gx >= 0, gx < w)):
-                                                    with hxl.then_():
-                                                        emit_tap(
-                                                            ae0,
-                                                            ae1,
-                                                            ao0,
-                                                            ao1,
-                                                            x_raw.vload(rr, gx * c + c_off),
-                                                            kh * 3 + kw,
-                                                            c_off,
-                                                        )
-                                                    with hxl.else_():
-                                                        emit_tap(
-                                                            ae0,
-                                                            ae1,
-                                                            ao0,
-                                                            ao1,
-                                                            make_pad_vec(),
-                                                            kh * 3 + kw,
-                                                            c_off,
-                                                        )
-                                        with hxl.else_():
-                                            if pad_val != 0:
-                                                for kw in range(3):
-                                                    emit_tap(
-                                                        ae0,
-                                                        ae1,
-                                                        ao0,
-                                                        ao1,
-                                                        make_pad_vec(),
-                                                        kh * 3 + kw,
-                                                        c_off,
-                                                    )
+                                    with hxl.serial(3, unroll=False, pipeline=False) as kw:
+                                        gx = px + kw - 1
+                                        x_loc = hxl.local((HVX_BYTES,), U8, name="xb")
+                                        in_y = tirx.And(gy >= 0, gy < h)
+                                        in_x = tirx.And(gx >= 0, gx < w)
+                                        with hxl.if_(tirx.And(in_y, in_x)):
+                                            with hxl.then_():
+                                                x_loc.vstore(0, x_raw.vload(rr, gx * c + c_off))
+                                            with hxl.else_():
+                                                x_loc.vstore(0, make_pad_vec())
+                                        w_tap = wt_v.vload(kh * 3 + kw, c_off)
+                                        p = hi.let(H.Wh_vmpy_VubVb(x_loc.vload(0), w_tap))
+                                        z = H.V_vzero()
+                                        ae_in = H.W_vcombine_VV(ae1.vload(0), ae0.vload(0))
+                                        ao_in = H.W_vcombine_VV(ao1.vload(0), ao0.vload(0))
+                                        ae = hi.let(H.Ww_vaddacc_WwVhVh(ae_in, H.V_lo_W(p), z))
+                                        ao = hi.let(H.Ww_vaddacc_WwVhVh(ao_in, H.V_hi_W(p), z))
+                                        ae0.vstore(0, H.V_lo_W(ae))
+                                        ae1.vstore(0, H.V_hi_W(ae))
+                                        ao0.vstore(0, H.V_lo_W(ao))
+                                        ao1.vstore(0, H.V_hi_W(ao))
                                 finish_pixel(y_out, hr, px, cv, c_off, ae0, ae1, ao0, ao1)
 
         hxl.stream(

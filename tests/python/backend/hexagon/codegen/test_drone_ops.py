@@ -105,7 +105,8 @@ def test_sm8750_drone_ops_c_codegen_and_sdk_v79(tmp_path):
     assert len(kernels) == 7
     c_src = codegen_c.emit_c(kernels)
     assert "Q6_Wh_vmpy_VubVb(" in c_src
-    assert "Q6_Ww_vunpack_Vh(" in c_src
+    assert "Q6_Ww_vaddacc_WwVhVh(" in c_src
+    assert "Q6_Vh_vsat_VwVw(" in c_src
     assert "Q6_vgather_ARMVw(" in c_src
     assert "tirx_hexagon_scatter_release(" in c_src
     assert "Q6_V_valign_VVR(" in c_src
