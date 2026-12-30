@@ -226,43 +226,43 @@ All verified cleanly in the host harness (exact numerics + race check + `0xFF` p
 
 ---
 
-## Blueprint 11 — Static Pre-Quantized W8A8 HMX MatMul & Pure-VTCM HMX Peak Benchmarks (`eb5aa9c36`)
+## Blueprint 11 — Static Pre-Quantized W8A8 HMX MatMul & Pure-VTCM HMX Peak Benchmarks (`6ce914c45` / `e9b4ae035`)
 
 - **Source**: [../kernels/static_w8a8.py](../kernels/static_w8a8.py) + [../../../../tests/python/backend/hexagon/codegen/test_static_w8a8.py](../../../../tests/python/backend/hexagon/codegen/test_static_w8a8.py)
-- **Verified commit**: `eb5aa9c36` (SM8750, HTP0, `workers=1`, `backend="c"`, pure Inline HMX IR `hxl.hmx_task` + `tirx_hexagon_hmx_push_fn`)
+- **Verified commits**: `eb5aa9c36` (pure-VTCM peaks), `6ce914c45` (direct 1-worker Roofline `G1/G2/G4/G5/G6`), `e9b4ae035` (6-worker A-resident Split-K `G3`) on SM8750 HTP0, `backend="c"`, Inline HMX IR (`hxl.hmx_task` + `tirx_hexagon_hmx_push_fn`)
 - **Verified SM8750 Silicon HMX Ceilings (pure-VTCM delta `r64 - r1` / `r32 - r1`, 3-round medians, DSP qtimer)**:
   - **INT8 W8A8 HMX Peak**: **`63.514 TOPS`** (`512x512x2048`, 63 delta reps = `67.6457 GOPS`, DSP delta `1.065050 ms`, Host delta `1.065688 ms`; `0 / 262,144` byte mismatches vs CPU `int64` reference, `r1 == r64` bit-exact).
   - **FP16 HMX Peak**: **`16.048 TFLOPS`** (`512x512x1024`, 31 delta reps = `16.6430 GFLOP`, DSP delta `1.037100 ms`, Host delta `1.037284 ms`; CPU/HTP NaN/Inf `0/0`, `max_abs = 0.01453`, `rel_L2 = 2.09e-4`, `r1 == r32` bit-exact across `524,288 B`).
   - Ratio `63.514 / 16.048 = 3.958x` matches the architectural `4.0x` INT8 vs FP16 MAC ratio.
-- **Verified SM8750 Static Pre-Quantized W8A8 MatMul (`u8 x s8 -> u8`, 3-round medians, `0` byte mismatches across all `13,369,344` elements incl. `0`/`255` saturation)**:
-  - `512x14336x4096` (`m_block=512, nc=16`, `6.51 MiB`): DSP **`1.078 ms`** / Host `1.086 ms` -> **`55.77 TOPS` (`87.80%` INT8 peak)** + **`63.32 GB/s`** DDR (simultaneously saturating both HMX compute and LPDDR5X bandwidth ceilings).
-  - `512x4096x4096` (`m_block=512, nc=16`, `6.51 MiB`): DSP **`0.350 ms`** / Host `0.358 ms` -> **`49.08 TOPS` (`77.27%` INT8 peak)** + **`60.00 GB/s`** DDR.
-  - `512x4096x14336` (`m_block=256, blocks=2, nc=4`, `7.06 MiB`): DSP **`2.141 ms`** / Host `2.149 ms` -> **`28.09 TOPS` (`44.22%` peak)** + **`59.29 GB/s`** DDR (DDR-bandwidth bound on 2 weight passes; 14 chained 32-tile `dot_w8a8_64c` packets accumulate `K=14336` cleanly in int32 without overflow).
-  - `128x4096x4096` (`m_block=128, nc=16`, `4.63 MiB`): DSP **`0.284 ms`** / Host `0.292 ms` -> **`15.14 TOPS` (`23.84%` peak)** + **`62.95 GB/s`** DDR (DDR-bandwidth bound).
-  - `512x2048x2048` (`m_block=512, nc=8`, `2.25 MiB`): DSP **`0.123 ms`** / Host `0.133 ms` -> **`35.00 TOPS` (`55.11%` peak)** + **`51.41 GB/s`** DDR.
-  - `256x1024x1024` (`m_block=256, nc=4`, `0.56 MiB`): DSP **`0.044 ms`** / Host `0.054 ms` -> **`12.15 TOPS` (`19.12%` peak)** + **`35.77 GB/s`** DDR.
+- **Verified SM8750 Static Pre-Quantized W8A8 MatMul (`u8 x s8 -> u8`, 3-round medians, `0` byte mismatches across all `13,369,344` elements incl. `0`/`255` saturation; Roofline = `min(63.514 TOPS, 63.5 GB/s * AI)`)**:
+  - `512x14336x4096` (`direct, 1w, nc=16, depth=2`, `6.62 MiB`): DSP **`1.096 ms`** / Host `1.104 ms` -> **`54.85 TOPS` (`98.07%` Roofline)**, `62.28 GB/s` DDR.
+  - `512x4096x4096` (`direct, 1w, nc=8, depth=3`, `5.41 MiB`): DSP **`0.335 ms`** / Host `0.337 ms` -> **`51.33 TOPS` (`98.82%` Roofline)**, `62.75 GB/s` DDR (`1.046x` DSP / `1.063x` Host vs `eb5aa9c36`).
+  - `128x4096x4096` (`direct, 1w, nc=16, depth=3`, `6.72 MiB`): DSP **`0.268 ms`** / Host `0.269 ms` -> **`16.04 TOPS` (`105.04%` of `63.5 GB/s` model)**, `66.70 GB/s` logical (`1.060x` / `1.084x`).
+  - `512x2048x2048` (`direct, 1w, nc=8, depth=3`, `2.90 MiB`): DSP **`0.098 ms`** / Host `0.099 ms` -> **`43.69 TOPS` (`101.05%` of `63.5 GB/s` model)**, `64.16 GB/s` logical (**`1.248x` DSP / `1.338x` Host**).
+  - `256x1024x1024` (`direct, 1w, nc=8, depth=3, chunks=4`, `1.20 MiB`): DSP **`0.0259 ms`** / Host `0.0262 ms` -> **`20.70 TOPS` (`96.00%` Roofline)**, `60.96 GB/s` DDR (**`1.704x` DSP / `2.075x` Host** vs `eb5aa9c36`).
+  - `512x4096x14336` (`A-resident Split-K 4x3584, 6w, nc=2, depth=2`, `7.92 MiB`): DSP **`1.562 ms`** / Host `1.574 ms` -> **`38.51 TOPS` (`68.77%` Roofline)**, `43.67 GB/s` min DDR (**`1.371x` faster** than `eb5aa9c36` `blocks=2` `2.141 ms`).
 - **Disassembly & Key Architectural Recipes**:
-  - All 10 FFI entries (`48 B` frame) and HMX helpers (`0–48 B` frame) have **`0/0` vector stack spills** and `28–74` decoded HMX ops.
-  - **Single-byte static `cvt_store_u8`**: Preload bias banks `0` (primary cols `0..31`) and `2` (secondary cols `32..63`), then issue `cvt_ctrl(0, sat_mode=0, retain_acc=0)` followed by `cvt_ctrl(2, sat_mode=0, retain_acc=0)` — hardware shifts, adds per-channel `int32` bias, saturates to `[0, 255]`, and writes directly to VTCM with zero HVX epilogue.
-  - **Bubble-free 1-worker `depth=2` HMX stream**: `hxl.stream(..., stages=[push_hmx, pop_hmx], depth=2)` queues HMX job `t+1` before popping job `t`, completely overlapping DDR weight loads and output stores with continuous HMX execution and zero cross-worker barriers.
-- **Scope & Non-Claims**: Static `u8 x s8 -> u8` assumes offline-quantized/packed HMX tiles and per-channel `(shift, bias)` banks (as in vision/drone static quantization); comparisons against dynamic `llama.cpp` `Q8_0`/`Q4_0` Prefill (`1.91x` on `512x4096x4096`, `1.66x` on `512x14336x4096`) quantify the dynamic-quantization format tax rather than equal-work kernel speedups.
+  - All FFI entries, outlined HVX fold helpers (`0 B` frames), and HMX helpers (`8–48 B` frames) have **`0/0` vector stack spills**.
+  - **Zero-bubble direct ring (`workers=1`, `96–105%` Roofline across `26 us – 1.1 ms`)**: Load all bias banks `B` once into VTCM, issue `B + A + W[0..depth-1]` back-to-back with zero blocking `dma_flush` or dummy DMAs, and use `depth=3` on small/medium GEMMs.
+  - **A-resident 6-worker Split-K (`k_splits >= 2`, `PM-025`/`PM-026`)**: When `A` fits in VTCM but `A + 2*W` exceeds 8 MiB, keep `A` resident (1 pass of `W`), preload 4 constant extraction bias banks (`sh=24/16/8/0`, `ib=1<<27`) once outside the row loop, finish all 4 primary `cvt_store_u8` reads (ending with `retain_acc=0` to pop primary -> secondary) before secondary, and fold 4-byte partials via `Wuh_vunpack_Vub` / `Wh_vunpackoor_WhVb` / `Wuw_vunpack_Vuh` / `Ww_vunpackoor_WwVh` across 6 HVX workers in parallel with HMX and UDMA.
+- **Scope & Non-Claims**: Static `u8 x s8 -> u8` assumes offline-quantized/packed HMX tiles and per-channel `(shift, bias)` banks (as in vision/drone static quantization); comparisons against dynamic `llama.cpp` `Q8_0`/`Q4_0` Prefill (`2.03x` on `512x4096x4096`, `1.63x` on `512x14336x4096`, `2.82x` on `512x4096x14336` vs default `FWHT=1`) quantify the dynamic-quantization format tax rather than equal-work kernel speedups.
 
 ---
 
-## Blueprint 12 — Static Pre-Quantized W8A8 `Conv2d 3x3` (HVX Shift + Inline HMX, `e6e9c5b00`)
+## Blueprint 12 — Static Pre-Quantized W8A8 `Conv2d 3x3` (Zero-Halo HVX Shift + Inline HMX, `e9b4ae035`)
 
 - **Source**: [../kernels/conv2d_w8a8.py](../kernels/conv2d_w8a8.py) + [../../../../tests/python/backend/hexagon/codegen/test_conv2d_w8a8.py](../../../../tests/python/backend/hexagon/codegen/test_conv2d_w8a8.py)
-- **Verified commit**: `e6e9c5b00` (SM8750, HTP0, `workers=6`, `backend="c"`, Inline HMX IR + 6-worker HVX horizontal shift)
+- **Verified commit**: `e9b4ae035` (SM8750, HTP0, `workers=6`, `backend="c"`, Inline HMX IR + 6-worker zero-halo HVX horizontal shift)
 - **Verified SM8750 Silicon Results (`5/5` bit-exact `0` byte mismatches across `8,912,896` output pixels vs. packed CPU `int64` reference, 3-round interleaved DSP qtimer / Host medians)**:
-  - `128x128x256->256` (`5,318,272 B` VTCM): DSP **`0.3338 ms`** / Host `0.3353 ms` -> **`57.90 TOPS` (`91.16%` of same-chip `63.514 TOPS` INT8 HMX peak)**, `26.90 GB/s` DDR (`0 / 4,194,304` mismatches; saturated `0/255`: `3,112,218 / 287,516`).
-  - `64x64x256->256` (`2,958,976 B` VTCM): DSP **`0.0960 ms`** / Host `0.0964 ms` -> **`50.34 TOPS` (`79.26%` peak)**, `28.01 GB/s` DDR (`0 / 1,048,576`).
-  - `128x128x128->128` (`4,481,664 B` VTCM): DSP **`0.1012 ms`** / Host `0.1017 ms` -> **`47.76 TOPS` (`75.20%` peak)**, `42.93 GB/s` DDR (`0 / 2,097,152`).
-  - `64x64x128->128` (`1,335,936 B` VTCM): DSP **`0.0380 ms`** / Host `0.0382 ms` -> **`31.80 TOPS` (`50.07%` peak)**, `31.51 GB/s` DDR (`0 / 524,288`).
-  - `128x128x64->64` (`2,207,872 B` VTCM): DSP **`0.0462 ms`** / Host `0.0464 ms` -> **`26.14 TOPS` (`41.16%` peak)**, `46.19 GB/s` DDR (`0 / 1,048,576`).
+  - `128x128x256->256` (`RING32, hs=8, 16 strips`, `4,957,824 B` VTCM): DSP **`0.3266 ms`** / Host `0.3286 ms` -> **`59.18 TOPS` (`93.17%` of same-chip `63.514 TOPS` INT8 HMX peak)**, `27.50 GB/s` DDR (`1.022x` vs `e6e9c5b00`).
+  - `64x64x256->256` (`FULL66, hs=8, 8 strips`, `4,400,768 B` VTCM): DSP **`0.0907 ms`** / Host `0.0913 ms` -> **`53.29 TOPS` (`83.90%` peak)**, `29.65 GB/s` DDR (`1.059x` vs `e6e9c5b00`).
+  - `128x128x128->128` (`FULL130, hs=16, 8 strips`, `7,627,392 B` VTCM): DSP **`0.0982 ms`** / Host `0.0989 ms` -> **`49.19 TOPS` (`77.45%` peak)**, `44.21 GB/s` DDR (`1.030x` vs `e6e9c5b00`).
+  - `64x64x128->128` (`FULL66, hs=8, 8 strips`, `2,056,832 B` VTCM): DSP **`0.0372 ms`** / Host `0.0375 ms` -> **`32.44 TOPS` (`51.08%` peak)**, `32.15 GB/s` DDR (`1.020x` vs `e6e9c5b00`; ~18 us fixed 6-worker launch/sync floor on a 19 us Roofline op).
+  - `128x128x64->64` (`FULL130, hs=16, 8 strips`, `3,780,736 B` VTCM): DSP **`0.0509 ms`** / Host `0.0513 ms` -> **`23.73 TOPS` (`66.02%` DDR Roofline)**, `41.93 GB/s` DDR (`0.908x` vs `e6e9c5b00` `0.0462 ms` / `72.7%` because `depth=2` serializes `load_x` ahead of `shift` on this pure BW-bound shape).
 - **Disassembly & Key Architectural Recipes**:
-  - **Zero vector stack spills (`0/0` L/S)** across every FFI entry (`80 B` frame), worker (`96 B` frame), outlined HVX shift helper (`_o0`: `0 B` frame, `107–117` pkts), and `_hmx0_entry` (`0–16 B` frame, `46–92` HMX ops).
-  - **Zero-DDR-im2col HVX shift + vertical-direct HMX**: Stream raw spatial rows once from DDR into VTCM; 6 HVX workers generate the 3 horizontal shifted views (`kw in {0,1,2}` with zero padding) via `3x V_valign_VVR` directly into `64x32` u8 HMX tiles (`2,048 B`), while the vertical `kh in {0,1,2}` offsets are addressed directly across adjacent VTCM rows inside `hxl.hmx_task` (`9x` spatial reuse in VTCM, keeping DDR traffic at only `26.90 GB/s` at `57.90 TOPS`).
-  - **Hardware requantization epilogue**: Pair `dot_w8a8_64c` with preloaded `bias_i8` banks `0/2` and single-byte `cvt_store_u8` (`sat_mode=0, retain_acc=0`) inside a shared `depth=3` `hxl.stream` overlapping DMA, HVX shift, and HMX compute with zero HVX output post-processing.
+  - **Zero vector stack spills (`0/0` L/S)** across all 47 functions in the combined v79 object.
+  - **Zero-duplicate-halo disjoint X streaming + two shift modes**: Every input row is DMA'd from DDR and shifted by 6 HVX workers (`3x V_valign_VVR`, branchless valid-row loop + one-time constant pad fill) **exactly once**. When `H + 2` fits in VTCM (`FULL`), lay out `x_shift` as `(w64, row + 1, kw, cin)` so `(kh = 0, 1, 2)` is one contiguous `3 * nk_row` HMX deep load; for larger feature maps (`128x128x256->256`), use power-of-two `RING32` (`g % 32` bitwise AND) plus 1 pad row.
+  - **Split-weight prologue overlap + 6-worker barrel-SMT HVX (`PM-026`)**: Keep `workers=6` so barrel-SMT HVX shift stays hidden behind HMX; on strip 0 when `C_out >= 128`, load the first half of weights and launch HMX immediately while the second half loads.
 - **Scope & Non-Claims**: Static `u8 x s8 -> u8` `3x3` stride-1 same-pad layout with `Cin/Cout` multiples of 64 and offline-packed `(shift, bias)` banks; DDR GB/s is logical tensor bytes divided by DSP median time, not hardware bus PMU counters.
 
 ---

@@ -239,7 +239,7 @@ Before making changes under `python/tvm_tirx/backend/hexagon/`, `src/backend/hex
    pre-quantized W8A8 HMX & pure-VTCM HMX peaks, static W8A8 `Conv2d 3×3`, and drone perception
    HVX suite: `DepthwiseConv2d`, `GridSample`, `Stereo CostVolume`) to clone/adapt directly.
 3. `python/tvm_tirx/backend/hexagon/knowledge/POSTMORTEMS.md` — living registry of distilled
-   Hexagon failure experiences & anti-patterns (`PM-001`..`PM-024`).
+   Hexagon failure experiences & anti-patterns (`PM-001`..`PM-026`).
 4. `python/tvm_tirx/backend/hexagon/STRATEGY.md` and `lite/README.md` — backend roadmap and
    `hxl` instruction-level DSL reference.
 

@@ -201,6 +201,9 @@ Every rule below comes directly from SM8750 silicon measurements and disassembly
 11. **Validate production graph dtypes, cold-DDR full-model transfer, and minimal-set merging (`PM-022`)**
     - *Pitfall*: Host lowering can route ops to unbenchmarked output-dtype branches (e.g., F16 SwiGLU regressing `+40%` / `+568..+572 ms` despite `87/87` bit-exactness); warm-cache isolated wins (`B3b` `456–481 us`) can hit a cold-DDR/SLC floor in full-model Prefill (`639.2–640.8 us` vs. stock `632.6–633.2 us`); multi-op DSO bundles can induce `+100 ms` collateral slowdown on untouched ops.
     - *Rule*: Audit actual lowered full-model dtypes and in-place aliasing (`state_in == state_out`) before authoring or merging, benchmark every newly added dtype branch against same-dtype stock, merge kernels incrementally (minimal verified set), and require full-model interleaved non-profile wall-clock timing plus full per-op profile accounting (including untouched ops) before replacing stock.
+12. **HMX `retain_acc` output-queue discipline & barrel-SMT worker count (`PM-025`, `PM-026`)**
+    - *Pitfall*: On v79 HMX, `cvt.ub = acc(ctrl)` advances primary (`cols 0..31`) -> secondary (`cols 32..63`) only on `retain_acc=0` (not via `bank >= 2`), so interleaving secondary reads before popping primary corrupts secondary columns; running HVX loops on `workers=1` throttles barrel-SMT HVX to ~`440 MHz` (~1/6 aggregate throughput).
+    - *Rule*: Always drain all primary `cvt_store_u8` reads (ending with `retain_acc=0`) before secondary; use `workers=1` **only** for pure-HMX/DMA kernels (`96–105%` Roofline on direct static W8A8 GEMM) and `workers=6` for any kernel executing HVX loops (`Conv2d`, `Split-K`).
 
 ---
 
