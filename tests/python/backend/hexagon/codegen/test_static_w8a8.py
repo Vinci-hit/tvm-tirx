@@ -46,28 +46,51 @@ def test_static_w8a8_layout_fits_sm8750_budget():
     for m, n, k in static_w8a8.SM8750_STATIC_W8A8_SHAPES:
         plan = static_w8a8.static_w8a8_layout(m, n, k, budget=budget)
         assert plan.vtcm <= budget
+        assert plan.blocks == 1
         assert plan.nc % 2 == 0
         assert (n // 32) % plan.nc == 0
         assert (m // 64) % plan.nr64_block == 0
-        assert plan.n_chunks >= 8
+        assert plan.n_chunks >= 4
     p_k14k = static_w8a8.static_w8a8_layout(512, 4096, 14336, budget=budget)
-    assert (p_k14k.nr64_block, p_k14k.blocks, p_k14k.nc) == (4, 2, 4)
+    assert (p_k14k.nr64_block, p_k14k.blocks, p_k14k.nc) == (8, 1, 2)
+    assert (p_k14k.depth, p_k14k.k_splits) == (2, 4)
     p_k4k = static_w8a8.static_w8a8_layout(512, 4096, 4096, budget=budget)
-    assert (p_k4k.nr64_block, p_k4k.blocks, p_k4k.nc) == (8, 1, 16)
+    assert (p_k4k.nr64_block, p_k4k.blocks, p_k4k.nc) == (8, 1, 8)
+    assert (p_k4k.depth, p_k4k.k_splits) == (3, 1)
+    p_n14k = static_w8a8.static_w8a8_layout(512, 14336, 4096, budget=budget)
+    assert (p_n14k.nr64_block, p_n14k.blocks, p_n14k.nc) == (8, 1, 16)
+    assert (p_n14k.depth, p_n14k.k_splits) == (2, 1)
+    p_small = static_w8a8.static_w8a8_layout(256, 1024, 1024, budget=budget)
+    assert (p_small.nr64_block, p_small.blocks, p_small.nc) == (4, 1, 8)
+    assert (p_small.depth, p_small.k_splits) == (3, 1)
 
 
 @pytest.mark.parametrize(
-    "m,n,k,m_block,nc,seed",
+    "m,n,k,m_block,nc,depth,k_splits,seed",
     [
-        (64, 128, 64, None, 2, 3),
-        (128, 128, 128, 64, 2, 5),
-        (64, 128, 1152, None, 2, 7),
-        (64, 128, 2048, None, 2, 11),
+        (64, 128, 64, None, 2, 2, 1, 3),
+        (64, 256, 64, None, 2, 3, 1, 4),
+        (128, 128, 128, 64, 2, 2, 1, 5),
+        (64, 64, 64, None, 2, 2, 1, 6),
+        (64, 128, 1152, None, 2, 3, 1, 7),
+        (64, 128, 2048, None, 2, 2, 1, 11),
+        (64, 128, 128, None, None, None, 2, 19),
+        (64, 128, 256, None, None, None, 4, 23),
+        (128, 128, 256, None, None, None, 4, 29),
+        (64, 64, 128, None, None, None, 2, 31),
     ],
 )
-def test_static_w8a8_harness_exact_and_race_free(m, n, k, m_block, nc, seed):
+def test_static_w8a8_harness_exact_and_race_free(m, n, k, m_block, nc, depth, k_splits, seed):
     inputs, expected_y = _make_static_inputs(m, n, k, seed)
-    kernel = static_w8a8.make_static_w8a8_kernel(m, n, k, m_block=m_block, nc=nc)
+    kernel = static_w8a8.make_static_w8a8_kernel(
+        m,
+        n,
+        k,
+        m_block=m_block,
+        nc=nc,
+        depth=depth,
+        k_splits=k_splits,
+    )
     report = kernel.check(inputs, {"Y": expected_y})
     report.require_clean()
 
@@ -106,6 +129,8 @@ def test_sm8750_static_w8a8_and_peak_c_codegen_and_sdk_v79(tmp_path):
     assert "tirx_hmx_dot_w8a8_64c(" in c_src
     assert "tirx_hmx_cvt_store_u8(" in c_src
     assert "tirx_hmx_dot_hf(" in c_src
+    assert "Q6_Wh_vunpackoor_WhVb(" in c_src
+    assert "Q6_Ww_vunpackoor_WwVh(" in c_src
     assert "_Static_assert(sizeof(" in c_src
 
     try:

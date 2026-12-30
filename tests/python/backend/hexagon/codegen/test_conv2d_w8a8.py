@@ -52,21 +52,38 @@ def test_conv2d_3x3_layout_fits_sm8750_budget():
         assert plan.vtcm <= budget
         assert h % plan.h_strip == 0
         assert plan.n_strips >= 8
+        assert plan.depth == 2
+    p_small = conv2d_w8a8.conv2d_3x3_layout(64, 64, 128, 128, budget=budget)
+    assert (p_small.h_strip, p_small.full_shift) == (8, True)
+    p_large = conv2d_w8a8.conv2d_3x3_layout(128, 128, 256, 256, budget=budget)
+    assert (p_large.h_strip, p_large.full_shift, p_large.h_ring) == (4, False, 16)
 
 
 @pytest.mark.parametrize(
-    "h,w,c_in,c_out,h_strip,pad_val,workers,seed",
+    "h,w,c_in,c_out,h_strip,pad_val,workers,full_shift,seed",
     [
-        (4, 64, 32, 64, 2, 0, 2, 3),
-        (6, 64, 32, 64, 2, 128, 2, 5),
-        (6, 128, 64, 64, 2, 17, 2, 7),
-        (4, 64, 64, 128, 4, 0, 2, 11),
+        (4, 64, 32, 64, 2, 0, 1, True, 3),
+        (6, 64, 32, 64, 2, 128, 1, True, 5),
+        (6, 128, 64, 64, 2, 17, 2, True, 7),
+        (4, 64, 64, 128, 4, 0, 1, True, 11),
+        (6, 64, 64, 128, 2, 33, 1, True, 13),
+        (8, 128, 64, 128, 2, 19, 1, False, 17),
+        (8, 64, 32, 128, 2, 0, 2, False, 23),
     ],
 )
-def test_conv2d_3x3_harness_exact_and_race_free(h, w, c_in, c_out, h_strip, pad_val, workers, seed):
+def test_conv2d_3x3_harness_exact_and_race_free(
+    h, w, c_in, c_out, h_strip, pad_val, workers, full_shift, seed
+):
     inputs, expected_y = _make_conv_inputs(h, w, c_in, c_out, pad_val, seed)
     kernel = conv2d_w8a8.make_conv2d_3x3_kernel(
-        h, w, c_in, c_out, pad_val=pad_val, h_strip=h_strip, workers=workers
+        h,
+        w,
+        c_in,
+        c_out,
+        pad_val=pad_val,
+        h_strip=h_strip,
+        workers=workers,
+        full_shift=full_shift,
     )
     report = kernel.check(inputs, {"Y": expected_y})
     report.require_clean()

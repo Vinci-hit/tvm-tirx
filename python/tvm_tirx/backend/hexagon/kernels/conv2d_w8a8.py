@@ -16,17 +16,23 @@
 # under the License.
 """Static pre-quantized W8A8 2-D convolution (3x3, stride=1, pad=1) via Inline HMX IR.
 
-Instead of materializing a 9x im2col matrix in DDR or VTCM, this kernel pairs:
+Roofline-oriented zero-halo pipeline pairing:
 
-1. **3x HVX horizontal shift only**: 6 HVX workers pack each streamed input row
-   into 3 horizontal offsets (``kw = -1, 0, +1``) using single-instruction
-   ``V_valign_VVR(..., 96)`` and ``V_valign_VVR(..., 32)`` with zero register
-   spills.
-2. **Vertical-direct Inline HMX accumulation**: inside :func:`hxl.hmx_task`,
-   HMX accumulates ``kh = 0, 1, 2`` directly from three adjacent shifted rows
-   (``hr``, ``hr + 1``, ``hr + 2``) into the same 64x64 int32 accumulator and
-   emits single-byte saturated ``uint8`` output via ``cvt_store_u8`` (banks 0/2,
-   ``retain_acc=0``).
+1. **Zero-duplicate-halo disjoint X streaming**: every input row is read from
+   DDR and horizontally shifted by HVX (``3x V_valign_VVR``) **exactly once**
+   (zero boundary halo re-reads or re-shifts across strips).
+2. **Two VTCM shift-buffer modes**:
+   * ``full_shift=True``: lays out ``x_shift`` as ``(w64, row + 1, kw, cin)`` so
+     the 3 vertical rows ``(kh = 0, 1, 2)`` are contiguous in VTCM, enabling a
+     single contiguous ``3 * nk_row`` HMX deep-load chain with zero ``kh`` loop.
+   * ``full_shift=False``: uses a power-of-two rolling ring ``h_ring >= 2*hs + 2``
+     plus one pre-filled constant pad row for large feature maps (e.g.
+     ``128x128x256->256``) while keeping 0% halo duplication.
+3. **1-worker zero-barrier default + split-weight prologue overlap**: runs on
+   ``workers=1`` by default (eliminating cross-worker launch and barrier
+   overhead while HVX shift stays hidden behind HMX/DMA), and splits the
+   initial weight load in half on strip 0 when ``C_out >= 128`` so HMX starts
+   before the second half of weights finishes loading.
 
 Input ``X`` and output ``Y`` share the exact same depth-32 row-tiled DDR layout
 ``(H, (W // 64) * (C // 32) * 2048)`` ``uint8`` so consecutive Conv2d layers
@@ -56,34 +62,49 @@ W8A8_BIAS_BANK_BYTES = static_w8a8.W8A8_BIAS_BANK_BYTES  # 256
 HMX_DEEP_LOAD_CAP = static_w8a8.HMX_DEEP_LOAD_CAP  # 32
 MAX_UDMA_BYTES = static_w8a8.MAX_UDMA_BYTES  # 65535
 
-_CONV_H_STRIP_CHOICES = (32, 16, 8, 4, 2, 1)
+_CONV_FULL_STRIP_CHOICES = (8, 4, 16, 2, 1)
+_CONV_RING_STRIP_CHOICES = (4, 8, 2, 16, 1)
 
 
 def _i32(val: int) -> IntImm:
     return IntImm("int32", val)
 
 
+def _next_pow2(n: int) -> int:
+    p = 1
+    while p < n:
+        p *= 2
+    return p
+
+
 @dataclasses.dataclass(frozen=True)
 class Conv2dW8A8Layout:
     """VTCM strip-streaming layout for :func:`make_conv2d_3x3_kernel`."""
 
-    #: Output rows computed per shared pipeline strip.
+    #: Output rows computed per strip.
     h_strip: int
     #: Number of strips covering height ``H``.
     n_strips: int
-    #: Pipeline ring depth (3 for 2-stage shared HVX-shift -> HMX stream).
+    #: Double-buffer depth for ``x_raw`` and ``y_out`` (2).
     depth: int
     #: Total shared VTCM bytes.
     vtcm: int
+    #: Whether all ``H + 2`` shifted rows stay resident in VTCM (enables contiguous 3*nk_row dot).
+    full_shift: bool = True
+    #: Rolling ring height (power of 2 >= 2*h_strip + 2) when ``full_shift=False``, else ``H + 2``.
+    h_ring: int = 0
 
 
 def _conv2d_3x3_vtcm(
+    h: int,
     w: int,
     c_in: int,
     c_out: int,
     h_strip: int,
     depth: int,
-) -> int:
+    *,
+    full_shift: bool,
+) -> tuple[int, int]:
     n_w64 = w // W8A8_ROW_TILE
     n_cin = c_in // W8A8_COL_TILE
     n_cout = c_out // W8A8_COL_TILE
@@ -91,13 +112,21 @@ def _conv2d_3x3_vtcm(
     x_row_bytes = n_w64 * n_cin * W8A8_ACT_TILE_BYTES
     y_row_bytes = n_w64 * n_cout * W8A8_ACT_TILE_BYTES
     act_b = W8A8_ACT_TILE_BYTES
-    return (
+    x_raw_rows = h if h_strip == h else h_strip + 1
+    if full_shift:
+        h_ring = h + 2
+        shift_tiles = n_w64 * (h + 2) * nk_row
+    else:
+        h_ring = _next_pow2(2 * h_strip + 2)
+        shift_tiles = (h_ring + 1) * n_w64 * nk_row
+    vtcm = (
         hxl.vtcm_bytes((n_cout * 3 * nk_row, W8A8_WT_TILE_BYTES), I8, align=2048)
-        + hxl.vtcm_bytes((h_strip + 2, x_row_bytes), U8, stages=depth, align=2048)
-        + hxl.vtcm_bytes(((h_strip + 2) * n_w64 * nk_row, act_b), U8, stages=depth, align=2048)
+        + hxl.vtcm_bytes((x_raw_rows, x_row_bytes), U8, stages=depth, align=2048)
+        + hxl.vtcm_bytes((shift_tiles, act_b), U8, align=2048)
         + hxl.vtcm_bytes((h_strip, y_row_bytes), U8, stages=depth, align=2048)
         + hxl.vtcm_bytes((n_cout, W8A8_BIAS_BANK_BYTES), U8, align=256)
     )
+    return vtcm, h_ring
 
 
 def conv2d_3x3_layout(
@@ -107,10 +136,11 @@ def conv2d_3x3_layout(
     c_out: int,
     *,
     h_strip: int | None = None,
-    depth: int = 3,
+    depth: int = 2,
+    full_shift: bool | None = None,
     budget: int | None = None,
 ) -> Conv2dW8A8Layout:
-    """Plan a 3-stage shared VTCM strip layout for static W8A8 Conv2d 3x3 (stride=1, pad=1)."""
+    """Plan a zero-halo VTCM strip layout for static W8A8 Conv2d 3x3 (stride=1, pad=1)."""
     if h <= 0:
         raise ValueError(f"h={h} must be positive")
     if w <= 0 or w % W8A8_ROW_TILE:
@@ -119,8 +149,8 @@ def conv2d_3x3_layout(
         raise ValueError(f"c_in={c_in} must be a positive multiple of {W8A8_COL_TILE}")
     if c_out <= 0 or c_out % (2 * W8A8_COL_TILE):
         raise ValueError(f"c_out={c_out} must be a positive multiple of {2 * W8A8_COL_TILE}")
-    if depth < 3:
-        raise ValueError(f"depth={depth} must be >= 3 for a 2-stage shared HMX stream")
+    if depth < 2:
+        raise ValueError(f"depth={depth} must be >= 2")
 
     n_w64 = w // W8A8_ROW_TILE
     n_cin = c_in // W8A8_COL_TILE
@@ -135,38 +165,47 @@ def conv2d_3x3_layout(
         raise ValueError(f"weight tile rows {n_cout * 9 * n_cin} exceed UDMA limit")
 
     budget = hxl.vtcm_budget() if budget is None else budget
+    modes = [full_shift] if full_shift is not None else [True, False]
+
     if h_strip is not None:
         if h_strip <= 0 or h % h_strip:
             raise ValueError(f"h_strip={h_strip} must evenly divide h={h}")
-        vtcm = _conv2d_3x3_vtcm(w, c_in, c_out, h_strip, depth)
-        if vtcm > budget:
-            raise ValueError(f"h_strip={h_strip} needs {vtcm} B > budget {budget} B")
-        return Conv2dW8A8Layout(h_strip=h_strip, n_strips=h // h_strip, depth=depth, vtcm=vtcm)
+        for fs in modes:
+            vtcm, h_ring = _conv2d_3x3_vtcm(h, w, c_in, c_out, h_strip, depth, full_shift=fs)
+            if vtcm <= budget:
+                return Conv2dW8A8Layout(
+                    h_strip=h_strip,
+                    n_strips=h // h_strip,
+                    depth=depth,
+                    vtcm=vtcm,
+                    full_shift=fs,
+                    h_ring=h_ring,
+                )
+        raise ValueError(f"h_strip={h_strip} exceeds VTCM budget {budget} B")
 
-    feasible = [
-        hs
-        for hs in _CONV_H_STRIP_CHOICES
-        if hs <= h and h % hs == 0 and _conv2d_3x3_vtcm(w, c_in, c_out, hs, depth) <= budget
-    ]
-    if not feasible:
-        raise ValueError(f"conv2d_3x3 ({h}, {w}, {c_in}, {c_out}) cannot fit VTCM {budget} B")
+    for fs in modes:
+        choices = _CONV_FULL_STRIP_CHOICES if fs else _CONV_RING_STRIP_CHOICES
+        feasible = []
+        for hs in choices:
+            if hs <= h and h % hs == 0:
+                vtcm, h_ring = _conv2d_3x3_vtcm(h, w, c_in, c_out, hs, depth, full_shift=fs)
+                if vtcm <= budget:
+                    feasible.append((hs, vtcm, h_ring))
+        if not feasible:
+            continue
+        for min_strips in (8, 4, 2, 1):
+            for hs, vtcm, h_ring in feasible:
+                if h // hs >= min_strips:
+                    return Conv2dW8A8Layout(
+                        h_strip=hs,
+                        n_strips=h // hs,
+                        depth=depth,
+                        vtcm=vtcm,
+                        full_shift=fs,
+                        h_ring=h_ring,
+                    )
 
-    chosen = None
-    for min_strips in (8, 4, 2, 1):
-        for hs in feasible:
-            if h // hs >= min_strips:
-                chosen = hs
-                break
-        if chosen is not None:
-            break
-    if chosen is None:
-        chosen = feasible[0]
-    return Conv2dW8A8Layout(
-        h_strip=chosen,
-        n_strips=h // chosen,
-        depth=depth,
-        vtcm=_conv2d_3x3_vtcm(w, c_in, c_out, chosen, depth),
-    )
+    raise ValueError(f"conv2d_3x3 ({h}, {w}, {c_in}, {c_out}) cannot fit VTCM {budget} B")
 
 
 def _emit_dot_w8a8_64c_offset(act, act_row_base, wt, wt_row_base, nk: int) -> None:
@@ -198,8 +237,9 @@ def make_conv2d_3x3_kernel(
     *,
     pad_val: int = 0,
     h_strip: int | None = None,
-    workers: int = 6,
-    depth: int = 3,
+    workers: int = 1,
+    depth: int = 2,
+    full_shift: bool | None = None,
     budget: int | None = None,
 ):
     """Static pre-quantized W8A8 Conv2d 3x3 (stride=1, pad=1) using HVX shift + Inline HMX IR.
@@ -213,9 +253,20 @@ def make_conv2d_3x3_kernel(
     """
     if not 0 <= pad_val <= 255:
         raise ValueError(f"pad_val={pad_val} must be in [0, 255]")
-    plan = conv2d_3x3_layout(h, w, c_in, c_out, h_strip=h_strip, depth=depth, budget=budget)
+    plan = conv2d_3x3_layout(
+        h,
+        w,
+        c_in,
+        c_out,
+        h_strip=h_strip,
+        depth=depth,
+        full_shift=full_shift,
+        budget=budget,
+    )
     hs = plan.h_strip
     n_strips = plan.n_strips
+    use_full = plan.full_shift
+    h_ring = plan.h_ring
     n_w64 = w // W8A8_ROW_TILE
     n_cin = c_in // W8A8_COL_TILE
     n_cout = c_out // W8A8_COL_TILE
@@ -227,9 +278,12 @@ def make_conv2d_3x3_kernel(
     x_row_b = n_w64 * n_cin * act_b
     y_row_b = n_w64 * n_cout * act_b
     wt_rows = n_cout * 3 * nk_row
-    shift_rows = (hs + 2) * n_w64 * nk_row
+    x_raw_rows = h if n_strips == 1 else hs + 1
+    shift_tiles = n_w64 * (h + 2) * nk_row if use_full else (h_ring + 1) * n_w64 * nk_row
     tiles_per_row = n_w64 * n_cin
-    total_shift_tasks = (hs + 2) * tiles_per_row
+    split_wt = n_strips >= 2 and n_cout_pairs >= 2
+    p_mid = n_cout_pairs // 2
+    wt_mid = p_mid * 3 * nk_row * 2
 
     H = hxl.hvx
     c_p = hxl.hmx.cvt_ctrl(0, frac_only=0, sat_mode=0, retain_acc=0)
@@ -246,149 +300,257 @@ def make_conv2d_3x3_kernel(
         Y: hxl.Tensor((h, y_row_b), U8),
     ):
         wt = hxl.vtcm((wt_rows, wt_b), I8, align=2048, name="wt")
-        x_slots = hxl.vtcm((hs + 2, x_row_b), U8, stages=depth, align=2048, name="x_raw")
-        x_shift = hxl.vtcm((shift_rows, act_b), U8, stages=depth, align=2048, name="x_shift")
+        x_slots = hxl.vtcm((x_raw_rows, x_row_b), U8, stages=depth, align=2048, name="x_raw")
+        x_shift = hxl.vtcm((shift_tiles, act_b), U8, align=2048, name="x_shift")
         y_slots = hxl.vtcm((hs, y_row_b), U8, stages=depth, align=2048, name="y_out")
         bias = hxl.vtcm((n_cout, bias_b), U8, align=256, name="bias")
         hxl.device_entry(workers=workers)
 
-        with hxl.leader():
-            hi.copy(hxl.rows(wt, 0, wt_rows), hxl.rows(W, 0, wt_rows))
-            hi.copy(hxl.rows(bias, 0, n_cout), hxl.rows(B, 0, n_cout))
-        hxl.barrier()
+        def fill_pad_rows():
+            pad_tiles = (2 if use_full else 1) * n_w64 * nk_row
+            with hxl.parallel(pad_tiles, outline=True) as task:
+                pad_v = hi.let(make_pad_vec(), name="padv")
+                if use_full:
+                    half = n_w64 * nk_row
+                    is_bot = task // half
+                    rem = task % half
+                    w64 = rem // nk_row if n_w64 > 1 else 0
+                    k_idx = rem % nk_row if n_w64 > 1 else rem
+                    row_idx = prim.if_then_else(is_bot == 0, _i32(0), _i32(h + 1))
+                    dst = (w64 * (h + 2) + row_idx) * nk_row + k_idx
+                else:
+                    w64 = task // nk_row if n_w64 > 1 else 0
+                    k_idx = task % nk_row if n_w64 > 1 else task
+                    dst = (h_ring * n_w64 + w64) * nk_row + k_idx
+                with hxl.serial(16, unroll=False, pipeline=False) as vi:
+                    x_shift.vstore(dst, vi * 128, pad_v)
 
-        def load_x(t):
-            if isinstance(t, int):
-                r0 = max(0, t * hs - 1)
-                r1 = min(h, (t + 1) * hs + 1)
-                return hxl.rows(X, r0, r1 - r0)
-            has_top = prim.if_then_else(t > 0, _i32(1), _i32(0))
-            has_bot = prim.if_then_else(t < n_strips - 1, _i32(1), _i32(0))
-            r0 = t * hs - has_top
-            return hxl.rows(X, r0, hs + has_top + has_bot)
-
-        def store_y(t):
-            return hxl.rows(Y, t * hs, hs)
-
-        def shift_x(t, ins, _outs):
-            x_raw = ins[0]
-            xs = x_shift[t % depth]
-            with hxl.parallel(total_shift_tasks, outline=True) as task:
+        def shift_valid_rows(x_raw, start_g, n_rows):
+            with hxl.parallel(n_rows * tiles_per_row, outline=True) as task:
                 lr = task // tiles_per_row
                 rem = task % tiles_per_row
                 w64 = rem // n_cin if n_w64 > 1 else 0
                 ct = rem % n_cin if n_w64 > 1 else rem
-                g = t * hs - 1 + lr
-                dst0 = (lr * n_w64 + w64) * nk_row + ct
+                g = start_g + lr
+                if use_full:
+                    dst0 = (w64 * (h + 2) + g + 1) * nk_row + ct
+                else:
+                    dst0 = ((g % h_ring) * n_w64 + w64) * nk_row + ct
                 dst1 = dst0 + n_cin
                 dst2 = dst0 + 2 * n_cin
-                with hxl.if_(tirx.And(g >= 0, g < h)):
-                    with hxl.then_():
-                        src_r = lr - prim.if_then_else(t > 0, _i32(0), _i32(1))
-                        src_off = (w64 * n_cin + ct) * act_b
-                        v_prev = hxl.local((128,), U8, name="vp")
-                        v_cur = hxl.local((128,), U8, name="vc")
-                        if n_w64 == 1:
-                            v_left_v = hi.let(make_pad_vec(), name="vleft")
-                            v_right_v = v_left_v
-                        else:
-                            v_left_loc = hxl.local((128,), U8, name="vl")
-                            v_right_loc = hxl.local((128,), U8, name="vr")
-                            with hxl.if_(w64 > 0):
-                                with hxl.then_():
-                                    left_off = ((w64 - 1) * n_cin + ct) * act_b + 15 * 128
-                                    v_left_loc.vstore(0, x_raw.vload(src_r, left_off))
-                                with hxl.else_():
-                                    v_left_loc.vstore(0, make_pad_vec())
-                            with hxl.if_(w64 < n_w64 - 1):
-                                with hxl.then_():
-                                    right_off = ((w64 + 1) * n_cin + ct) * act_b
-                                    v_right_loc.vstore(0, x_raw.vload(src_r, right_off))
-                                with hxl.else_():
-                                    v_right_loc.vstore(0, make_pad_vec())
-                            v_left_v = v_left_loc.vload(0)
-                            v_right_v = v_right_loc.vload(0)
-                        v0 = hi.let(x_raw.vload(src_r, src_off), name="v0")
-                        v1 = hi.let(x_raw.vload(src_r, src_off + 128), name="v1")
-                        xs.vstore(dst0, 0, H.V_valign_VVR(v0, v_left_v, 96))
-                        xs.vstore(dst1, 0, v0)
-                        xs.vstore(dst2, 0, H.V_valign_VVR(v1, v0, 32))
-                        v_prev.vstore(0, v0)
-                        v_cur.vstore(0, v1)
-                        with hxl.serial(14) as vi:
-                            vp = hi.let(v_prev.vload(0))
-                            vc = hi.let(v_cur.vload(0))
-                            vn = hi.let(x_raw.vload(src_r, src_off + (vi + 2) * 128))
-                            off = (vi + 1) * 128
-                            xs.vstore(dst0, off, H.V_valign_VVR(vc, vp, 96))
-                            xs.vstore(dst1, off, vc)
-                            xs.vstore(dst2, off, H.V_valign_VVR(vn, vc, 32))
-                            v_prev.vstore(0, vc)
-                            v_cur.vstore(0, vn)
-                        vp_end = hi.let(v_prev.vload(0))
-                        vc_end = hi.let(v_cur.vload(0))
-                        xs.vstore(dst0, 15 * 128, H.V_valign_VVR(vc_end, vp_end, 96))
-                        xs.vstore(dst1, 15 * 128, vc_end)
-                        xs.vstore(dst2, 15 * 128, H.V_valign_VVR(v_right_v, vc_end, 32))
-                    with hxl.else_():
-                        pad_v = hi.let(make_pad_vec(), name="padv")
-                        with hxl.serial(16) as vi:
-                            off = vi * 128
-                            xs.vstore(dst0, off, pad_v)
-                            xs.vstore(dst1, off, pad_v)
-                            xs.vstore(dst2, off, pad_v)
+                src_off = (w64 * n_cin + ct) * act_b
+                v_prev = hxl.local((128,), U8, name="vp")
+                v_cur = hxl.local((128,), U8, name="vc")
+                if n_w64 == 1:
+                    v_left_v = hi.let(make_pad_vec(), name="vleft")
+                    v_right_v = v_left_v
+                else:
+                    v_left_loc = hxl.local((128,), U8, name="vl")
+                    v_right_loc = hxl.local((128,), U8, name="vr")
+                    with hxl.if_(w64 > 0):
+                        with hxl.then_():
+                            left_off = ((w64 - 1) * n_cin + ct) * act_b + 15 * 128
+                            v_left_loc.vstore(0, x_raw.vload(lr, left_off))
+                        with hxl.else_():
+                            v_left_loc.vstore(0, make_pad_vec())
+                    with hxl.if_(w64 < n_w64 - 1):
+                        with hxl.then_():
+                            right_off = ((w64 + 1) * n_cin + ct) * act_b
+                            v_right_loc.vstore(0, x_raw.vload(lr, right_off))
+                        with hxl.else_():
+                            v_right_loc.vstore(0, make_pad_vec())
+                    v_left_v = v_left_loc.vload(0)
+                    v_right_v = v_right_loc.vload(0)
+                v0 = hi.let(x_raw.vload(lr, src_off), name="v0")
+                v1 = hi.let(x_raw.vload(lr, src_off + 128), name="v1")
+                x_shift.vstore(dst0, 0, H.V_valign_VVR(v0, v_left_v, 96))
+                x_shift.vstore(dst1, 0, v0)
+                x_shift.vstore(dst2, 0, H.V_valign_VVR(v1, v0, 32))
+                v_prev.vstore(0, v0)
+                v_cur.vstore(0, v1)
+                with hxl.serial(14, unroll=False, pipeline=False) as vi:
+                    vp = hi.let(v_prev.vload(0))
+                    vc = hi.let(v_cur.vload(0))
+                    vn = hi.let(x_raw.vload(lr, src_off + (vi + 2) * 128))
+                    off = (vi + 1) * 128
+                    x_shift.vstore(dst0, off, H.V_valign_VVR(vc, vp, 96))
+                    x_shift.vstore(dst1, off, vc)
+                    x_shift.vstore(dst2, off, H.V_valign_VVR(vn, vc, 32))
+                    v_prev.vstore(0, vc)
+                    v_cur.vstore(0, vn)
+                vp_end = hi.let(v_prev.vload(0))
+                vc_end = hi.let(v_cur.vload(0))
+                x_shift.vstore(dst0, 15 * 128, H.V_valign_VVR(vc_end, vp_end, 96))
+                x_shift.vstore(dst1, 15 * 128, vc_end)
+                x_shift.vstore(dst2, 15 * 128, H.V_valign_VVR(v_right_v, vc_end, 32))
 
-        def push_hmx(t, _ins, outs):
-            xs = x_shift[t % depth]
-            out = outs[0]
+        def push_hmx(strip_idx, out, p_lo: int, p_hi: int):
+            p_cnt = p_hi - p_lo
             with hxl.hmx_task():
-                with hxl.serial(n_cout_pairs) as p:
+                with hxl.serial(p_cnt) as dp:
+                    p = p_lo + dp
                     j = p * 2
                     hxl.hmx.bias_i8(bias.ptr(j + 0, 0), 0)
                     hxl.hmx.bias_i8(bias.ptr(j + 1, 0), 2)
                     with hxl.serial(hs) as hr:
                         if n_w64 == 1:
                             hxl.hmx.clear_i8()
-                            with hxl.serial(3) as kh:
+                            if use_full:
                                 _emit_dot_w8a8_64c_offset(
-                                    xs,
-                                    (hr + kh) * nk_row,
+                                    x_shift,
+                                    (strip_idx * hs + hr) * nk_row,
                                     wt,
-                                    (p * 3 + kh) * nk_row * 2,
-                                    nk_row,
+                                    p * 3 * nk_row * 2,
+                                    3 * nk_row,
                                 )
+                            else:
+                                with hxl.serial(3) as kh:
+                                    g_in = strip_idx * hs + hr + kh - 1
+                                    slot = prim.if_then_else(
+                                        tirx.And(g_in >= 0, g_in < h),
+                                        g_in % h_ring,
+                                        _i32(h_ring),
+                                    )
+                                    _emit_dot_w8a8_64c_offset(
+                                        x_shift,
+                                        slot * nk_row,
+                                        wt,
+                                        (p * 3 + kh) * nk_row * 2,
+                                        nk_row,
+                                    )
                             out_off = j * act_b
                             hxl.hmx.cvt_store_u8(out.ptr(hr, out_off), c_p)
                             hxl.hmx.cvt_store_u8(out.ptr(hr, out_off + act_b), c_s)
                         else:
                             with hxl.serial(n_w64) as w64:
                                 hxl.hmx.clear_i8()
-                                with hxl.serial(3) as kh:
+                                if use_full:
                                     _emit_dot_w8a8_64c_offset(
-                                        xs,
-                                        ((hr + kh) * n_w64 + w64) * nk_row,
+                                        x_shift,
+                                        (w64 * (h + 2) + strip_idx * hs + hr) * nk_row,
                                         wt,
-                                        (p * 3 + kh) * nk_row * 2,
-                                        nk_row,
+                                        p * 3 * nk_row * 2,
+                                        3 * nk_row,
                                     )
+                                else:
+                                    with hxl.serial(3) as kh:
+                                        g_in = strip_idx * hs + hr + kh - 1
+                                        slot = prim.if_then_else(
+                                            tirx.And(g_in >= 0, g_in < h),
+                                            g_in % h_ring,
+                                            _i32(h_ring),
+                                        )
+                                        _emit_dot_w8a8_64c_offset(
+                                            x_shift,
+                                            (slot * n_w64 + w64) * nk_row,
+                                            wt,
+                                            (p * 3 + kh) * nk_row * 2,
+                                            nk_row,
+                                        )
                                 out_off = (w64 * n_cout + j) * act_b
                                 hxl.hmx.cvt_store_u8(out.ptr(hr, out_off), c_p)
                                 hxl.hmx.cvt_store_u8(out.ptr(hr, out_off + act_b), c_s)
 
-        def pop_hmx(_t, _ins, _outs):
-            hxl.hmx_pop()
+        if n_strips == 1:
+            with hxl.leader():
+                hxl.dma(hxl.rows(x_slots[0], 0, h), hxl.rows(X, 0, h))
+                hxl.dma(hxl.rows(bias, 0, n_cout), hxl.rows(B, 0, n_cout))
+                hxl.dma(hxl.rows(wt, 0, wt_rows), hxl.rows(W, 0, wt_rows))
+                hxl.hexagon.dma_pop()  # x_slots[0]
+            hxl.barrier()
+            fill_pad_rows()
+            shift_valid_rows(x_slots[0], 0, h)
+            hxl.barrier()
+            with hxl.leader():
+                hxl.hexagon.dma_pop()  # bias
+                hxl.hexagon.dma_pop()  # wt
+                push_hmx(0, y_slots[0], 0, n_cout_pairs)
+                hxl.hmx_pop()
+                hxl.dma(hxl.rows(Y, 0, h), hxl.rows(y_slots[0], 0, h))
+                hxl.hexagon.dma_flush()
+            hxl.barrier()
+        else:
+            s1_rows = hs if n_strips > 2 else hs - 1
+            s1_r0 = hs + 1 if s1_rows > 0 else 0
+            with hxl.leader():
+                hxl.dma(hxl.rows(x_slots[0], 0, hs + 1), hxl.rows(X, 0, hs + 1))
+                hxl.dma(hxl.rows(bias, 0, n_cout), hxl.rows(B, 0, n_cout))
+                if split_wt:
+                    hxl.dma(hxl.rows(wt, 0, wt_mid), hxl.rows(W, 0, wt_mid))
+                    hxl.dma(
+                        hxl.rows(wt, wt_mid, wt_rows - wt_mid),
+                        hxl.rows(W, wt_mid, wt_rows - wt_mid),
+                    )
+                else:
+                    hxl.dma(hxl.rows(wt, 0, wt_rows), hxl.rows(W, 0, wt_rows))
+                hxl.dma(hxl.rows(x_slots[1], 0, s1_rows), hxl.rows(X, s1_r0, s1_rows))
+                hxl.hexagon.dma_pop()  # x_slots[0]
+            hxl.barrier()
+            fill_pad_rows()
+            shift_valid_rows(x_slots[0], 0, hs + 1)
+            hxl.barrier()
+            with hxl.leader():
+                hxl.hexagon.dma_pop()  # bias
+                if split_wt:
+                    hxl.hexagon.dma_pop()  # wt_lo
+                    push_hmx(0, y_slots[0], 0, p_mid)
+                    hxl.hexagon.dma_pop()  # wt_hi
+                    push_hmx(0, y_slots[0], p_mid, n_cout_pairs)
+                else:
+                    hxl.hexagon.dma_pop()  # wt
+                    push_hmx(0, y_slots[0], 0, n_cout_pairs)
+                hxl.hexagon.dma_pop()  # x_slots[1]
+            hxl.barrier()
 
-        hxl.stream(
-            n_strips,
-            loads=[(x_slots, load_x)],
-            stores=[(y_slots, store_y)],
-            stages=[
-                hxl.stage(shift_x, after=push_hmx),
-                hxl.stage(None, before=pop_hmx),
-            ],
-            depth=depth,
-            shared=True,
-        )
+            with hxl.serial(n_strips - 1) as it:
+                t = it + 1
+                cur_rows = (
+                    _i32(hs - 1)
+                    if n_strips == 2
+                    else prim.if_then_else(t < n_strips - 1, _i32(hs), _i32(hs - 1))
+                )
+                shift_valid_rows(x_slots[t % 2], t * hs + 1, cur_rows)
+                hxl.barrier()
+                with hxl.leader():
+                    hxl.hmx_pop()
+                    if split_wt:
+                        with hxl.if_(t == 1):
+                            with hxl.then_():
+                                hxl.hmx_pop()
+                    if n_strips >= 3:
+                        with hxl.if_(t >= 2):
+                            with hxl.then_():
+                                hxl.hexagon.dma_pop()  # store_y(t - 2)
+                    push_hmx(t, y_slots[t % 2], 0, n_cout_pairs)
+                    if n_strips >= 3:
+                        with hxl.if_(t + 1 < n_strips):
+                            with hxl.then_():
+                                nxt_rows = prim.if_then_else(
+                                    t + 1 < n_strips - 1,
+                                    _i32(hs),
+                                    _i32(hs - 1),
+                                )
+                                nxt_r0 = prim.if_then_else(nxt_rows > 0, (t + 1) * hs + 1, _i32(0))
+                                hxl.dma(
+                                    hxl.rows(x_slots[(t + 1) % 2], 0, nxt_rows),
+                                    hxl.rows(X, nxt_r0, nxt_rows),
+                                )
+                    hxl.dma(
+                        hxl.rows(Y, (t - 1) * hs, hs),
+                        hxl.rows(y_slots[(t - 1) % 2], 0, hs),
+                    )
+                    if n_strips >= 3:
+                        with hxl.if_(t + 1 < n_strips):
+                            with hxl.then_():
+                                hxl.hexagon.dma_pop()  # load_x(t + 1)
+                hxl.barrier()
+
+            last_s = n_strips - 1
+            with hxl.leader():
+                hxl.hmx_pop()
+                hxl.dma(hxl.rows(Y, last_s * hs, hs), hxl.rows(y_slots[last_s % 2], 0, hs))
+                hxl.hexagon.dma_flush()
+            hxl.barrier()
 
     return conv2d_3x3_w8a8
 
