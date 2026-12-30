@@ -36,8 +36,8 @@ tensor ABI:
    ``512x4096x14336`` where ``A`` (7 MiB) fits in VTCM but ``A + 2*W`` does not,
    keeps ``A`` resident (``blocks=1``) and streams double-buffered ``W``
    K-chunks once from DDR (100% minimum DDR traffic), extracting exact 4-byte
-   partial sums from HMX and folding them on HVX in parallel on 1 worker
-   (zero cross-worker barriers).
+   partial sums from HMX and folding them across 6 HVX workers in parallel
+   with HMX and UDMA.
 
 Also provides pure-VTCM HMX peak microbenchmarks (W8A8 int8 and FP16) that
 repeat HMX compute inside VTCM with zero inner-loop DDR traffic, allowing
@@ -371,8 +371,15 @@ def _emit_unpack_4bytes_to_i32(raw, tile, vi):
     return H.V_lo_W(w01), H.V_hi_W(w01), H.V_lo_W(w23), H.V_hi_W(w23)
 
 
-def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
-    """Build A-resident 1-worker Split-K static W8A8 kernel (100% min DDR, zero barriers)."""
+def _make_splitk_w8a8_kernel(
+    m: int,
+    n: int,
+    k: int,
+    plan: StaticW8A8Layout,
+    *,
+    workers: int = 6,
+):
+    """Build A-resident 6-worker Split-K static W8A8 kernel (100% min DDR, 6-way HVX fold)."""
     nr64 = m // W8A8_ROW_TILE
     n_col_tiles = n // W8A8_COL_TILE
     n_pairs = n_col_tiles // 2
@@ -380,6 +387,7 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
     k_splits = plan.k_splits
     nk_chunk = nk // k_splits
     n_tasks = n_pairs * k_splits
+    n_fold_quarters = nr64 * 2 * 4
     act_b = W8A8_ACT_TILE_BYTES
     wt_b = W8A8_WT_TILE_BYTES
     bias_b = W8A8_BIAS_BANK_BYTES
@@ -407,19 +415,7 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
         bias_all = hxl.vtcm((n_col_tiles, bias_b), U8, align=256, name="bias")
         bias_i32 = bias_all.view_as((n_col_tiles, 64), I32, align=256, name="bias_i32")
         ext_bias = hxl.vtcm((4, 64), I32, align=256, name="ext_bias")
-        hxl.device_entry(workers=1)
-
-        # Initialize constant 4-byte extraction bias banks inside an outlined block (PM-024).
-        with hxl.outlined():
-            v_off = hi.let(H.V_vsplat_R(SPLITK_OFFSET))
-            ext_bias.vstore(0, 0, H.V_vzero())
-            ext_bias.vstore(0, 32, v_off)
-            ext_bias.vstore(1, 0, H.V_vsplat_R(8 << 10))
-            ext_bias.vstore(1, 32, v_off)
-            ext_bias.vstore(2, 0, H.V_vsplat_R(16 << 10))
-            ext_bias.vstore(2, 32, v_off)
-            ext_bias.vstore(3, 0, H.V_vsplat_R(24 << 10))
-            ext_bias.vstore(3, 32, v_off)
+        hxl.device_entry(workers=workers)
 
         def load_w_chunk(task_idx):
             p_idx = task_idx // k_splits
@@ -450,9 +446,12 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
                     hxl.hmx.cvt_store_u8(raw.ptr((r * 2 + 1) * 4 + 0, 0), c_b0)
 
         def emit_fold_first(raw):
-            with hxl.serial(nr64 * 2, unroll=False, pipeline=False, outline=True) as tile:
+            with hxl.parallel(n_fold_quarters, outline=True) as task:
+                tile = task // 4
+                vi_base = (task % 4) * 4
                 v_off = hi.let(H.V_vsplat_R(SPLITK_OFFSET))
-                with hxl.serial(16, unroll=False, pipeline=False) as vi:
+                with hxl.serial(4, unroll=False, pipeline=False) as dv:
+                    vi = vi_base + dv
                     w0, w1, w2, w3 = _emit_unpack_4bytes_to_i32(raw, tile, vi)
                     base = tile * 64 + vi * 4
                     y_i32.vstore(base + 0, 0, H.Vw_vsub_VwVw(w0, v_off))
@@ -461,9 +460,12 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
                     y_i32.vstore(base + 3, 0, H.Vw_vsub_VwVw(w3, v_off))
 
         def emit_fold_add(raw):
-            with hxl.serial(nr64 * 2, unroll=False, pipeline=False, outline=True) as tile:
+            with hxl.parallel(n_fold_quarters, outline=True) as task:
+                tile = task // 4
+                vi_base = (task % 4) * 4
                 v_off = hi.let(H.V_vsplat_R(SPLITK_OFFSET))
-                with hxl.serial(16, unroll=False, pipeline=False) as vi:
+                with hxl.serial(4, unroll=False, pipeline=False) as dv:
+                    vi = vi_base + dv
                     w0, w1, w2, w3 = _emit_unpack_4bytes_to_i32(raw, tile, vi)
                     base = tile * 64 + vi * 4
                     for q, wq in enumerate((w0, w1, w2, w3)):
@@ -474,7 +476,9 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
                         )
 
         def emit_fold_final(raw, out, pair_idx):
-            with hxl.serial(nr64 * 2, unroll=False, pipeline=False, outline=True) as tile:
+            with hxl.parallel(n_fold_quarters, outline=True) as task:
+                tile = task // 4
+                vi_base = (task % 4) * 4
                 r = tile // 2
                 sub = tile % 2
                 col_tile = pair_idx * 2 + sub
@@ -485,7 +489,8 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
                 v_off = hi.let(H.V_vsplat_R(SPLITK_OFFSET))
                 v_zero = hi.let(H.V_vzero())
                 v_255 = hi.let(H.V_vsplat_R(255))
-                with hxl.serial(16, unroll=False, pipeline=False) as vi:
+                with hxl.serial(4, unroll=False, pipeline=False) as dv:
+                    vi = vi_base + dv
                     w0, w1, w2, w3 = _emit_unpack_4bytes_to_i32(raw, tile, vi)
                     base = tile * 64 + vi * 4
                     a0 = H.Vw_vadd_VwVw(y_i32.vload(base + 0, 0), H.Vw_vsub_VwVw(w0, v_off))
@@ -504,28 +509,50 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
                     h23 = hi.let(H.Vh_vpacke_VwVw(c3, c2))
                     out.vstore(sub, r * act_b + vi * 128, H.Vb_vpacke_VhVh(h23, h01))
 
-        # Back-to-back prologue: B, A, W[0], W[1] with zero blocking flush between them.
-        hxl.dma(hxl.rows(bias_all, 0, n_col_tiles), hxl.rows(B, 0, n_col_tiles))
-        hxl.dma(hxl.rows(act, 0, nr64 * nk), hxl.rows(A, 0, nr64 * nk))
-        hxl.dma(hxl.rows(wt_slots[0], 0, 2 * nk_chunk), load_w_chunk(0))
-        hxl.dma(hxl.rows(wt_slots[1], 0, 2 * nk_chunk), load_w_chunk(1))
-        hxl.hexagon.dma_pop()  # bias_all
-        hxl.hexagon.dma_pop()  # act
+        # Back-to-back prologue: init ext_bias, load B, A, W[0], W[1].
+        with hxl.leader():
+            with hxl.outlined():
+                v_off = hi.let(H.V_vsplat_R(SPLITK_OFFSET))
+                ext_bias.vstore(0, 0, H.V_vzero())
+                ext_bias.vstore(0, 32, v_off)
+                ext_bias.vstore(1, 0, H.V_vsplat_R(8 << 10))
+                ext_bias.vstore(1, 32, v_off)
+                ext_bias.vstore(2, 0, H.V_vsplat_R(16 << 10))
+                ext_bias.vstore(2, 32, v_off)
+                ext_bias.vstore(3, 0, H.V_vsplat_R(24 << 10))
+                ext_bias.vstore(3, 32, v_off)
+            hxl.dma(hxl.rows(bias_all, 0, n_col_tiles), hxl.rows(B, 0, n_col_tiles))
+            hxl.dma(hxl.rows(act, 0, nr64 * nk), hxl.rows(A, 0, nr64 * nk))
+            hxl.dma(hxl.rows(wt_slots[0], 0, 2 * nk_chunk), load_w_chunk(0))
+            hxl.dma(hxl.rows(wt_slots[1], 0, 2 * nk_chunk), load_w_chunk(1))
+            hxl.hexagon.dma_pop()  # bias_all
+            hxl.hexagon.dma_pop()  # act
+        hxl.barrier()
 
         with hxl.serial(n_tasks) as t:
-            with hxl.if_(t >= 2):
-                with hxl.then_():
-                    with hxl.if_((t - 2) % k_splits == k_splits - 1):
-                        with hxl.then_():
-                            hxl.hexagon.dma_pop()  # store_y((t - 2) // k_splits)
-            hxl.hexagon.dma_pop()  # wt_slots[t % 2]
-            push_hmx(t)
+            with hxl.leader():
+                hxl.hexagon.dma_pop()  # wt_slots[t % 2]
+                with hxl.if_(t >= 2):
+                    with hxl.then_():
+                        with hxl.if_((t - 2) % k_splits == k_splits - 1):
+                            with hxl.then_():
+                                hxl.hexagon.dma_pop()  # store_y((t - 2) // k_splits)
+                push_hmx(t)
+                with hxl.if_(t >= 1):
+                    with hxl.then_():
+                        hxl.hmx_pop()
+                        with hxl.if_(t + 1 < n_tasks):
+                            with hxl.then_():
+                                hxl.dma(
+                                    hxl.rows(wt_slots[(t - 1) % 2], 0, 2 * nk_chunk),
+                                    load_w_chunk(t + 1),
+                                )
+            hxl.barrier()
             with hxl.if_(t >= 1):
                 with hxl.then_():
                     prev = t - 1
                     prev_pair = prev // k_splits
                     prev_ks = prev % k_splits
-                    hxl.hmx_pop()
                     with hxl.if_(prev_ks == 0):
                         with hxl.then_():
                             emit_fold_first(raw_slots[prev % 2])
@@ -546,26 +573,31 @@ def _make_splitk_w8a8_kernel(m: int, n: int, k: int, plan: StaticW8A8Layout):
                                             out_slots[prev_pair % 2],
                                             prev_pair,
                                         )
-                    with hxl.if_(prev_ks == k_splits - 1):
-                        with hxl.then_():
-                            hxl.dma(
-                                hxl.rows(Y, prev_pair * 2, 2),
-                                hxl.rows(out_slots[prev_pair % 2], 0, 2),
-                            )
-                    with hxl.if_(prev + 2 < n_tasks):
-                        with hxl.then_():
-                            hxl.dma(
-                                hxl.rows(wt_slots[prev % 2], 0, 2 * nk_chunk),
-                                load_w_chunk(prev + 2),
-                            )
+            hxl.barrier()
+            with hxl.leader():
+                with hxl.if_(t >= 1):
+                    with hxl.then_():
+                        prev = t - 1
+                        with hxl.if_(prev % k_splits == k_splits - 1):
+                            with hxl.then_():
+                                prev_pair = prev // k_splits
+                                hxl.dma(
+                                    hxl.rows(Y, prev_pair * 2, 2),
+                                    hxl.rows(out_slots[prev_pair % 2], 0, 2),
+                                )
 
         # Epilogue: retire final HMX task (always ks == k_splits - 1 of last pair).
         last_t = n_tasks - 1
         last_pair = n_pairs - 1
-        hxl.hmx_pop()
+        with hxl.leader():
+            hxl.hmx_pop()
+        hxl.barrier()
         emit_fold_final(raw_slots[last_t % 2], out_slots[last_pair % 2], last_pair)
-        hxl.dma(hxl.rows(Y, last_pair * 2, 2), hxl.rows(out_slots[last_pair % 2], 0, 2))
-        hxl.hexagon.dma_flush()
+        hxl.barrier()
+        with hxl.leader():
+            hxl.dma(hxl.rows(Y, last_pair * 2, 2), hxl.rows(out_slots[last_pair % 2], 0, 2))
+            hxl.hexagon.dma_flush()
+        hxl.barrier()
 
     return static_w8a8_mm
 

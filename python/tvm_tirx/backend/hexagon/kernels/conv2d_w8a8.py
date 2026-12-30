@@ -28,11 +28,11 @@ Roofline-oriented zero-halo pipeline pairing:
    * ``full_shift=False``: uses a power-of-two rolling ring ``h_ring >= 2*hs + 2``
      plus one pre-filled constant pad row for large feature maps (e.g.
      ``128x128x256->256``) while keeping 0% halo duplication.
-3. **1-worker zero-barrier default + split-weight prologue overlap**: runs on
-   ``workers=1`` by default (eliminating cross-worker launch and barrier
-   overhead while HVX shift stays hidden behind HMX/DMA), and splits the
-   initial weight load in half on strip 0 when ``C_out >= 128`` so HMX starts
-   before the second half of weights finishes loading.
+3. **6-worker HVX parallelism + split-weight prologue overlap**: runs HVX
+   shifts across all 6 barrel-SMT HVX hardware threads (full aggregate HVX
+   throughput, hidden behind HMX/DMA), and splits the initial weight load in
+   half on strip 0 when ``C_out >= 128`` so HMX starts before the second half
+   of weights finishes loading.
 
 Input ``X`` and output ``Y`` share the exact same depth-32 row-tiled DDR layout
 ``(H, (W // 64) * (C // 32) * 2048)`` ``uint8`` so consecutive Conv2d layers
@@ -62,8 +62,8 @@ W8A8_BIAS_BANK_BYTES = static_w8a8.W8A8_BIAS_BANK_BYTES  # 256
 HMX_DEEP_LOAD_CAP = static_w8a8.HMX_DEEP_LOAD_CAP  # 32
 MAX_UDMA_BYTES = static_w8a8.MAX_UDMA_BYTES  # 65535
 
-_CONV_FULL_STRIP_CHOICES = (8, 4, 16, 2, 1)
-_CONV_RING_STRIP_CHOICES = (4, 8, 2, 16, 1)
+_CONV_FULL_STRIP_CHOICES = (16, 8, 4, 2, 1)
+_CONV_RING_STRIP_CHOICES = (8, 4, 16, 2, 1)
 
 
 def _i32(val: int) -> IntImm:
@@ -237,7 +237,7 @@ def make_conv2d_3x3_kernel(
     *,
     pad_val: int = 0,
     h_strip: int | None = None,
-    workers: int = 1,
+    workers: int = 6,
     depth: int = 2,
     full_shift: bool | None = None,
     budget: int | None = None,

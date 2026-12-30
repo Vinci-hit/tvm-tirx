@@ -55,8 +55,10 @@ def test_conv2d_3x3_layout_fits_sm8750_budget():
         assert plan.depth == 2
     p_small = conv2d_w8a8.conv2d_3x3_layout(64, 64, 128, 128, budget=budget)
     assert (p_small.h_strip, p_small.full_shift) == (8, True)
+    p_mid = conv2d_w8a8.conv2d_3x3_layout(128, 128, 128, 128, budget=budget)
+    assert (p_mid.h_strip, p_mid.full_shift) == (16, True)
     p_large = conv2d_w8a8.conv2d_3x3_layout(128, 128, 256, 256, budget=budget)
-    assert (p_large.h_strip, p_large.full_shift, p_large.h_ring) == (4, False, 16)
+    assert (p_large.h_strip, p_large.full_shift, p_large.h_ring) == (8, False, 32)
 
 
 @pytest.mark.parametrize(
